@@ -14,7 +14,10 @@ public enum FieldClass
     /// <summary>A field of the definition whose type has a page-table column and a value in <c>values</c>.</summary>
     Data,
 
-    /// <summary>A field of the definition whose type is label, group or unsupported; it has no value.</summary>
+    /// <summary>
+    /// A label, group or unsupported field, or a name that two or more definition fields share ignoring case;
+    /// the name has no addressable value.
+    /// </summary>
     NonData,
 
     /// <summary>
@@ -49,9 +52,9 @@ public sealed record FieldResolution(FieldClass Class, string StoredName, FieldD
 /// </para>
 /// <para>
 /// Pages and fields are walked in the order the definition gives them, which is page position, then tab
-/// index. When two fields share a name ignoring case, the first one walked is the only one that can resolve.
-/// A blank name or one shadowed by a system name is also unreachable. The builder uses this same rule to
-/// keep unreachable rows visible without publishing them as data fields.
+/// index. When fields share a name ignoring case, it resolves as non-data with the first row for diagnostics,
+/// not to any row's value. A blank name or one shadowed by a system name never resolves to a definition row.
+/// The builder uses these same rules to keep affected rows visible without publishing them as data fields.
 /// </para>
 /// </remarks>
 public sealed class FormIndex
@@ -78,7 +81,7 @@ public sealed class FormIndex
         byName = new Dictionary<string, FieldResolution>(StringComparer.OrdinalIgnoreCase);
         holders = new Dictionary<FieldDef, PageDef>();
         var dataFields = new List<FieldDef>();
-        var names = new FieldNames();
+        var names = new FieldNames(definition.Pages.SelectMany(page => page.Fields).Select(field => field.Name));
 
         foreach (var page in definition.Pages)
         {
@@ -86,12 +89,13 @@ public sealed class FormIndex
             {
                 holders.TryAdd(field, page);
 
-                if (names.Claim(field.Name) is not null)
+                var problem = names.GetProblem(field.Name, out var resolvesToField);
+                if (!resolvesToField || byName.ContainsKey(field.Name))
                 {
                     continue;
                 }
 
-                var isData = FieldTypeMapper.IsDataType(field.FieldType);
+                var isData = problem is null && FieldTypeMapper.IsDataType(field.FieldType);
                 var resolution = new FieldResolution(isData ? FieldClass.Data : FieldClass.NonData, field.Name, field, page);
                 byName.Add(field.Name, resolution);
                 if (isData)
@@ -118,10 +122,9 @@ public sealed class FormIndex
     /// page position, then tab index, order.
     /// </summary>
     /// <remarks>
-    /// Exactly the data fields a name can resolve to are listed, so every entry's <see cref="FieldDef.Name"/>
-    /// resolves back to that entry and no stored name appears twice. A data field made unreachable by an
-    /// earlier case-insensitive namesake or by a system name is left out, because no caller can supply its
-    /// value and the validator and field-event service key their output by stored name.
+    /// Exactly the addressable data fields are listed, so every entry's <see cref="FieldDef.Name"/> resolves
+    /// back to that entry and no stored name appears twice. Blank names, names shadowed by system names, and
+    /// every member of a case-insensitive collision are left out, because no caller can supply their values.
     /// </remarks>
     public IReadOnlyList<FieldDef> DataFields { get; }
 
@@ -130,9 +133,9 @@ public sealed class FormIndex
     /// <returns>
     /// <see cref="FieldClass.System"/> with the canonical spelling when the name is a system name, whatever the
     /// definition holds; otherwise <see cref="FieldClass.Data"/> or <see cref="FieldClass.NonData"/> with the
-    /// stored name, field and page when it names a field of the definition; otherwise
-    /// <see cref="FieldClass.Unknown"/> with <paramref name="suppliedName"/> unchanged. Empty or white-space text
-    /// is unknown.
+    /// stored name, field and page when it names a field of the definition. An ambiguous name resolves to
+    /// <see cref="FieldClass.NonData"/> with those details from the first matching row. Any other name, including
+    /// empty or white-space text, returns <see cref="FieldClass.Unknown"/> with <paramref name="suppliedName"/> unchanged.
     /// </returns>
     /// <exception cref="ArgumentNullException"><paramref name="suppliedName"/> is null.</exception>
     public FieldResolution Resolve(string suppliedName)
@@ -180,14 +183,16 @@ public sealed class FormIndex
         throw new ArgumentException("The field is not a field of this form definition.", nameof(field));
     }
 
-    // A form walk claims names for all field types so a non-data row can still shadow a later row.
-    internal sealed class FieldNames
+    // Inventory every field name before classifying any row. Even a non-data row can make a name ambiguous.
+    internal sealed class FieldNames(IEnumerable<string> names)
     {
-        private readonly HashSet<string> claimed = new(StringComparer.OrdinalIgnoreCase);
+        private readonly ILookup<string, string> byName = names.ToLookup(name => name, StringComparer.OrdinalIgnoreCase);
 
-        // Returns why the name is unreachable, or null if this row claims it.
-        internal string? Claim(string name)
+        // Returns why the name cannot address a data field, or null if the name is usable. Ambiguous names
+        // still resolve to a definition field for diagnostics; blank and system names do not.
+        internal string? GetProblem(string name, out bool resolvesToField)
         {
+            resolvesToField = false;
             if (string.IsNullOrWhiteSpace(name))
             {
                 return "has a blank name and cannot be addressed";
@@ -198,13 +203,30 @@ public sealed class FormIndex
                 return $"is shadowed by system name '{systemName}'";
             }
 
-            if (claimed.TryGetValue(name, out var first))
+            resolvesToField = true;
+            var group = byName[name];
+            if (!group.Skip(1).Any())
             {
-                return $"is shadowed by earlier field '{first}'";
+                return null;
             }
 
-            claimed.Add(name);
-            return null;
+            var others = new List<string>();
+            var skippedOwnSpelling = false;
+            foreach (var spelling in group)
+            {
+                // Skip exactly one occurrence of this spelling; a second row may have the same spelling.
+                if (!skippedOwnSpelling && spelling == name)
+                {
+                    skippedOwnSpelling = true;
+                    continue;
+                }
+
+                others.Add($"'{spelling}'");
+            }
+
+            return others.Count == 1
+                ? $"shares its name, ignoring case, with field {others[0]}"
+                : $"shares its name, ignoring case, with fields {string.Join(", ", others)}";
         }
     }
 }

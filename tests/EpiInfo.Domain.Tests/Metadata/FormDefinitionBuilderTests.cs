@@ -116,34 +116,91 @@ public sealed class FormDefinitionBuilderTests
     }
 
     [Theory]
-    [InlineData("pROBE")]
-    [InlineData(Probe)]
-    public void ANameClaimedOnAnEarlierPageDemotesTheLaterDataField(string laterName)
+    [InlineData("pROBE", false)]
+    [InlineData(Probe, false)]
+    [InlineData("pROBE", true)]
+    public void SharedNamesDemoteDataFieldsOnBothPages(string laterName, bool includeUnique)
     {
-        var result = Build(
-            Field(laterName, tabIndex: 1, pageId: SecondPageId, isRequired: true, fieldId: 2),
-            Field(Probe, tabIndex: 2, fieldId: 1));
+        const string uniqueName = "OtherField";
+        var firstRow = Field(Probe, tabIndex: 2, fieldId: 1);
+        var laterRow = Field(laterName, tabIndex: 1, pageId: SecondPageId, isRequired: true, fieldId: 2);
+        var result = includeUnique
+            ? Build(laterRow, firstRow, Field(uniqueName, tabIndex: 2, pageId: SecondPageId, fieldId: 3))
+            : Build(laterRow, firstRow);
         var definition = result.Definition;
-        var first = Assert.Single(definition.Pages[0].Fields);
-        var later = Assert.Single(definition.Pages[1].Fields);
+        var firstPage = definition.Pages[0];
+        var secondPage = definition.Pages[1];
+        var first = Assert.Single(firstPage.Fields);
+        var later = Assert.Single(secondPage.Fields, field => field.Name == laterName);
         var index = AssertGridAndIndexAgree(definition);
 
-        Assert.Equal(FieldType.Text, first.FieldType);
-        Assert.Equal(laterName, later.Name);
-        Assert.Equal(FieldType.Unsupported, later.FieldType);
-        Assert.True(later.Unsupported);
-        Assert.Equal("Text", later.UnsupportedType);
-        Assert.Equal(new FieldValidation(false, false, null, null, null, null), later.Validation);
-        Assert.Null(later.Options);
-        Assert.Same(first, index.Resolve(laterName).Field);
-        Assert.Equal(Probe, index.Resolve(laterName).StoredName);
-        Assert.Equal(Probe, Assert.Single(definition.GridColumns));
-        var note = Assert.Single(result.Notes, entry => entry.Section == MetadataNote.SeededSchema);
-        Assert.Equal(laterName, note.Field);
-        Assert.Contains($"earlier field '{Probe}'", note.Message, StringComparison.Ordinal);
-        Assert.Contains("unsupported", note.Message, StringComparison.Ordinal);
+        Assert.Equal(Probe, first.Name);
+        Assert.All(new[] { first, later }, field =>
+        {
+            Assert.Equal(FieldType.Unsupported, field.FieldType);
+            Assert.True(field.Unsupported);
+            Assert.Equal("Text", field.UnsupportedType);
+            Assert.Equal(new FieldValidation(false, false, null, null, null, null), field.Validation);
+            Assert.Null(field.Options);
+        });
+        Assert.All(new[] { Probe, "pROBE", "PROBE" }, name =>
+        {
+            var resolution = index.Resolve(name);
+            Assert.Equal(FieldClass.NonData, resolution.Class);
+            Assert.Equal(Probe, resolution.StoredName);
+            Assert.Same(first, resolution.Field);
+            Assert.Same(firstPage, resolution.Page);
+        });
+        Assert.Equal(new FieldResolution(FieldClass.System, "RecStatus", null, null), index.Resolve("recstatus"));
+
+        if (includeUnique)
+        {
+            var unique = Assert.Single(secondPage.Fields, field => field.Name == uniqueName);
+            Assert.Equal(uniqueName, Assert.Single(definition.GridColumns));
+            Assert.Same(unique, Assert.Single(index.DataFields));
+            var resolution = index.Resolve("otherfield");
+            Assert.Equal(FieldClass.Data, resolution.Class);
+            Assert.Equal(uniqueName, resolution.StoredName);
+            Assert.Same(unique, resolution.Field);
+        }
+        else
+        {
+            Assert.Empty(definition.GridColumns);
+            Assert.Empty(index.DataFields);
+        }
+
+        MetadataNote[] expected =
+        [
+            new(MetadataNote.SeededSchema, FormName, Probe,
+                $"Field '{Probe}' shares its name, ignoring case, with field '{laterName}'. The field is unsupported."),
+            new(MetadataNote.SeededSchema, FormName, laterName,
+                $"Field '{laterName}' shares its name, ignoring case, with field '{Probe}'. The field is unsupported."),
+        ];
+        Assert.Equal(expected, result.Notes.Where(note => note.Section == MetadataNote.SeededSchema));
         Assert.Contains(result.Notes, entry => entry.Section == MetadataNote.FieldTypes
             && entry.Message == "Text \u2192 unsupported");
+    }
+
+    [Theory]
+    [InlineData("Code")]
+    [InlineData("code")]
+    [InlineData("CODE")]
+    public void IndexRejectsSharedNamesEvenWhenTheDefinitionTypesBothRowsAsData(string suppliedName)
+    {
+        var validation = new FieldValidation(false, false, null, null, null, null);
+        var first = new FieldDef("Code", FieldType.Text, null, 2, FirstPageId, false, null, validation, null);
+        var later = new FieldDef("code", FieldType.Text, null, 1, SecondPageId, false, null, validation, null);
+        var firstPage = new PageDef(FirstPageId, "First", 0, [first]);
+        var secondPage = new PageDef(SecondPageId, "Second", 1, [later]);
+        var definition = new FormDefinition(ViewId, FormName, [firstPage, secondPage], [], []);
+        var index = new FormIndex(definition);
+
+        var resolution = index.Resolve(suppliedName);
+        Assert.Equal(FieldClass.NonData, resolution.Class);
+        Assert.Equal("Code", resolution.StoredName);
+        Assert.Same(first, resolution.Field);
+        Assert.Same(firstPage, resolution.Page);
+        Assert.Empty(index.DataFields);
     }
 
     [Theory]
@@ -176,35 +233,35 @@ public sealed class FormDefinitionBuilderTests
     [InlineData("Label/Title", FieldType.Label)]
     [InlineData("Group", FieldType.Group)]
     [InlineData("Grid", FieldType.Unsupported)]
-    public void EarlierNonDataFieldsShadowLaterFieldsWithoutChangingTheirNonDataTypes(
-        string typeName, FieldType nonDataType)
+    public void SharedNamesAreNotedWithoutChangingNonDataTypes(string typeName, FieldType nonDataType)
     {
         var result = Build(
-            Field("pROBE", tabIndex: 2, fieldId: 2),
+            Field("pROBE", tabIndex: 1, fieldId: 2),
             Field("PROBE", typeName, tabIndex: 3, column: PhysicalColumn.NotApplicable, fieldId: 3),
-            Field(Probe, typeName, tabIndex: 1, column: PhysicalColumn.NotApplicable, fieldId: 1));
+            Field(Probe, typeName, tabIndex: 2, column: PhysicalColumn.NotApplicable, fieldId: 1));
         var definition = result.Definition;
         var index = AssertGridAndIndexAgree(definition);
 
         Assert.Equal(nonDataType, FieldNamed(definition, Probe).FieldType);
-        Assert.Equal(FieldType.Unsupported, FieldNamed(definition, "pROBE").FieldType);
+        var first = FieldNamed(definition, "pROBE");
+        Assert.Equal(FieldType.Unsupported, first.FieldType);
         Assert.Equal(nonDataType, FieldNamed(definition, "PROBE").FieldType);
-        Assert.Equal(FieldClass.NonData, index.Resolve("pROBE").Class);
-        Assert.Equal(Probe, index.Resolve("pROBE").StoredName);
+        var resolution = index.Resolve(Probe);
+        Assert.Equal(FieldClass.NonData, resolution.Class);
+        Assert.Equal("pROBE", resolution.StoredName);
+        Assert.Same(first, resolution.Field);
         Assert.Empty(definition.GridColumns);
-        Assert.Collection(
-            result.Notes.Where(note => note.Section == MetadataNote.SeededSchema),
-            note =>
-            {
-                Assert.Equal("pROBE", note.Field);
-                Assert.Contains($"earlier field '{Probe}'", note.Message, StringComparison.Ordinal);
-                Assert.Contains("unsupported", note.Message, StringComparison.Ordinal);
-            },
-            note =>
-            {
-                Assert.Equal("PROBE", note.Field);
-                Assert.Contains($"earlier field '{Probe}'", note.Message, StringComparison.Ordinal);
-            });
+
+        MetadataNote[] expected =
+        [
+            new(MetadataNote.SeededSchema, FormName, "pROBE",
+                "Field 'pROBE' shares its name, ignoring case, with fields 'PROBE', 'Probe'. The field is unsupported."),
+            new(MetadataNote.SeededSchema, FormName, Probe,
+                "Field 'Probe' shares its name, ignoring case, with fields 'pROBE', 'PROBE'."),
+            new(MetadataNote.SeededSchema, FormName, "PROBE",
+                "Field 'PROBE' shares its name, ignoring case, with fields 'pROBE', 'Probe'."),
+        ];
+        Assert.Equal(expected, result.Notes.Where(note => note.Section == MetadataNote.SeededSchema));
     }
 
     private static FormIndex AssertGridAndIndexAgree(FormDefinition definition)
@@ -358,25 +415,31 @@ public sealed class FormDefinitionBuilderTests
     }
 
     [Theory]
-    [InlineData("PROBE", "is shadowed by earlier field 'pROBE'")]
-    [InlineData("recstatus", "is shadowed by system name 'RecStatus'")]
-    [InlineData("", "has a blank name and cannot be addressed")]
+    [InlineData("PROBE", "shares its name, ignoring case, with field 'pROBE'", true)]
+    [InlineData("recstatus", "is shadowed by system name 'RecStatus'", false)]
+    [InlineData("", "has a blank name and cannot be addressed", false)]
     public void AlternateColumnNotesSayTheColumnIsNotUsedWhenTheFieldNameIsUnaddressable(
-        string name, string problem)
+        string name, string problem, bool collides)
     {
         var result = Build(
             Field("pROBE", fieldId: 1),
             Field(name, pageId: SecondPageId, column: Col("varchar", 20), fieldId: 2));
 
         Assert.Equal(FieldType.Unsupported, FieldNamed(result.Definition, name).FieldType);
-        MetadataNote[] expected =
-        [
-            new(MetadataNote.SeededSchema, FormName, name,
-                $"Column for {name} has SQL type varchar, not the legacy type nvarchar; "
-                + "the field is unsupported, so the column is not used."),
-            new(MetadataNote.SeededSchema, FormName, name, $"Field '{name}' {problem}. The field is unsupported."),
-        ];
-        Assert.Equal(expected, result.Notes.Where(note => note.Field == name));
+        Assert.Equal(collides ? FieldType.Unsupported : FieldType.Text, FieldNamed(result.Definition, "pROBE").FieldType);
+        var expected = new List<MetadataNote>();
+        if (collides)
+        {
+            expected.Add(new MetadataNote(MetadataNote.SeededSchema, FormName, "pROBE",
+                "Field 'pROBE' shares its name, ignoring case, with field 'PROBE'. The field is unsupported."));
+        }
+
+        expected.Add(new MetadataNote(MetadataNote.SeededSchema, FormName, name,
+            $"Column for {name} has SQL type varchar, not the legacy type nvarchar; "
+            + "the field is unsupported, so the column is not used."));
+        expected.Add(new MetadataNote(
+            MetadataNote.SeededSchema, FormName, name, $"Field '{name}' {problem}. The field is unsupported."));
+        Assert.Equal(expected, result.Notes.Where(note => note.Section == MetadataNote.SeededSchema));
     }
 
     [Fact]
@@ -578,24 +641,36 @@ public sealed class FormDefinitionBuilderTests
     }
 
     /// <summary>
-    /// A bound that does not parse: the field type, its pattern, the raw lower and upper bounds, and the expected
-    /// normalised lower and upper bounds. Exactly one of the two bounds is unparseable.
+    /// A bound that does not parse: field type, pattern, invalid bound side and raw text, raw text of the other
+    /// bound, expected normalised lower and upper bounds, and the note's explanation.
     /// </summary>
-    public static TheoryData<string, string?, string?, string?, object?, object?> UnparseableBounds => new()
+    public static TheoryData<string, string, string, string, string, object?, object?, string> UnparseableBounds => new()
     {
-        { "Date", "MM-DD-YYYY", "13-45-2011", "12-31-2012", null, "2012-12-31" },
+        {
+            "Date", "MM-DD-YYYY", "Lower", "13-45-2011", "12-31-2012", null, "2012-12-31",
+            "does not parse as a date with the pattern MM-DD-YYYY; ignored."
+        },
         // No ISO fallback: legacy DateField.GetRange parses a bound only with the field's pattern.
-        { "Date", "MM-DD-YYYY", "2011-01-15", "12-31-2012", null, "2012-12-31" },
-        { "Date", "MM-DD-YYYY", "01-15-2011", "2012-12-31", "2011-01-15", null },
-        { "Number", "###", "abc", "120", null, 120d },
-        { "Number", "###", "0", "abc", 0d, null },
+        {
+            "Date", "MM-DD-YYYY", "Lower", "2011-01-15", "12-31-2012", null, "2012-12-31",
+            "does not parse as a date with the pattern MM-DD-YYYY; ignored."
+        },
+        {
+            "Date", "MM-DD-YYYY", "Upper", "2012-12-31", "01-15-2011", "2011-01-15", null,
+            "does not parse as a date with the pattern MM-DD-YYYY; ignored."
+        },
+        { "Number", "###", "Lower", "abc", "120", null, 120d, "does not parse as a number; ignored." },
+        { "Number", "###", "Upper", "abc", "0", 0d, null, "does not parse as a number; ignored." },
     };
 
     [Theory]
     [MemberData(nameof(UnparseableBounds))]
     public void UnparseableBoundsBecomeNullAndAreNotedWithoutTouchingTheOtherBound(
-        string typeName, string? pattern, string? lower, string? upper, object? expectedLower, object? expectedUpper)
+        string typeName, string pattern, string invalidSide, string invalidText, string otherText,
+        object? expectedLower, object? expectedUpper, string explanation)
     {
+        var lower = invalidSide == "Lower" ? invalidText : otherText;
+        var upper = invalidSide == "Lower" ? otherText : invalidText;
         var result = Build(
             Field(Probe, typeName, column: ColumnFor(typeName), lower: lower, upper: upper, pattern: pattern));
         var validation = FieldNamed(result.Definition, Probe).Validation;
@@ -604,8 +679,9 @@ public sealed class FormDefinitionBuilderTests
         Assert.Equal(expectedUpper, validation.Upper);
 
         var note = Assert.Single(result.Notes, entry => entry.Field == Probe);
-        Assert.Equal("Seeded schema", note.Section);
-        Assert.Equal(FormName, note.Form);
+        Assert.Equal(new MetadataNote(
+            MetadataNote.SeededSchema, FormName, Probe, $"Bound {invalidSide} '{invalidText}' of {Probe} {explanation}"),
+            note);
     }
 
     [Theory]
@@ -651,15 +727,19 @@ public sealed class FormDefinitionBuilderTests
         Assert.DoesNotContain(result.Notes, note => note.Field == Probe);
     }
 
-    [Fact]
-    public void AnUnenforcedPatternIsKeptAndNoted()
+    [Theory]
+    [InlineData("Number", "#.#.#", "number")]
+    [InlineData("Text", "999-9999", "text")]
+    [InlineData("Date", "MM-DD", "date")]
+    public void AnUnenforcedPatternIsKeptAndNoted(string typeName, string pattern, string wireName)
     {
-        var result = Build(Field(Probe, "Number", column: ColumnFor("Number"), pattern: "#.#.#"));
+        var result = Build(Field(Probe, typeName, column: ColumnFor(typeName), pattern: pattern));
 
-        Assert.Equal("#.#.#", FieldNamed(result.Definition, Probe).Validation.Pattern);
+        Assert.Equal(pattern, FieldNamed(result.Definition, Probe).Validation.Pattern);
         var note = Assert.Single(result.Notes, entry => entry.Field == Probe);
-        Assert.Equal(MetadataNote.SeededSchema, note.Section);
-        Assert.Equal(FormName, note.Form);
+        Assert.Equal(new MetadataNote(
+            MetadataNote.SeededSchema, FormName, Probe, $"Pattern '{pattern}' on {Probe} ({wireName}) is not enforced."),
+            note);
     }
 
     [Theory]
@@ -742,11 +822,10 @@ public sealed class FormDefinitionBuilderTests
             Assert.Equal("Option", field.UnsupportedType);
             Assert.Equal(new FieldValidation(false, false, null, null, null, null), field.Validation);
             Assert.Null(field.Options);
-            string[] expectedGrid = earlierName is null ? [] : [earlierName];
-            Assert.Equal(expectedGrid, definition.GridColumns);
-            Assert.Equal(expectedGrid, index.DataFields.Select(dataField => dataField.Name));
+            Assert.Empty(definition.GridColumns);
+            Assert.Empty(index.DataFields);
 
-            var nameProblem = earlierName is null ? "" : $"is shadowed by earlier field '{earlierName}' and ";
+            var nameProblem = earlierName is null ? "" : $"shares its name, ignoring case, with field '{earlierName}' and ";
             var rangeProblem = $"has {count} options, more than can be stored as {indexType} indexes";
             expectedNotes.Add(new MetadataNote(
                 MetadataNote.SeededSchema, FormName, Probe,

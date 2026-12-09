@@ -101,7 +101,8 @@ public static class FormDefinitionBuilder
     /// </description></item>
     /// <item><description>
     /// Each page holds every non-system row with its <c>PageId</c>, labels, groups and unsupported fields
-    /// included, ordered by <c>TabIndex</c> (null last), then <c>FieldId</c>.
+    /// included, ordered by <c>TabIndex</c> (null last), then <c>FieldId</c>. Rows with blank, system or shared
+    /// case-insensitive names remain on their pages but are not published as data fields.
     /// </description></item>
     /// <item><description>
     /// <see cref="FormDefinition.GridColumns"/> holds the first 8 data fields in that order.
@@ -174,7 +175,7 @@ public static class FormDefinitionBuilder
         var pageDefs = new List<PageDef>(pages.Count);
         var gridColumns = new List<string>(GridColumnCount);
         var definitionRows = new List<MappedRow>();
-        var fieldNames = new FormIndex.FieldNames();
+        var fieldNames = new FormIndex.FieldNames(rowsByPage.Values.SelectMany(rows => rows).Select(row => row.Field.Name));
         var notedPageTables = new HashSet<int>();
 
         foreach (var page in pages)
@@ -189,7 +190,7 @@ public static class FormDefinitionBuilder
             for (var i = 0; i < ordered.Length; i++)
             {
                 var row = ordered[i];
-                var problem = fieldNames.Claim(row.Field.Name);
+                var problem = fieldNames.GetProblem(row.Field.Name, out _);
                 string[] optionLabels = [];
                 if (row.Mapping.Type == FieldType.Option)
                 {
