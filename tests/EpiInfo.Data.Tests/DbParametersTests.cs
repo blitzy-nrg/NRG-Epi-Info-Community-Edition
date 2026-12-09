@@ -5,6 +5,7 @@ using EpiInfo.Data.Metadata;
 using EpiInfo.Data.Sql;
 using EpiInfo.Domain.Contracts;
 using EpiInfo.Domain.Metadata;
+using EpiInfo.Domain.Search;
 using EpiInfo.Domain.Values;
 using Xunit;
 
@@ -12,8 +13,8 @@ namespace EpiInfo.Data.Tests;
 
 /// <summary>
 /// Database-free tests of the value/type seam between a field's column family and SQL Server: the
-/// <see cref="DbType"/>, size and representability rules <see cref="DbParameters"/> applies when it binds a
-/// value, and the numeric values a query row carries back.
+/// <see cref="DbType"/>, size, representability and naming rules <see cref="DbParameters"/> applies when it binds
+/// a value, the Dapper parameter object it builds, and the numeric values a query row carries back.
 /// </summary>
 public sealed class DbParametersTests
 {
@@ -242,7 +243,199 @@ public sealed class DbParametersTests
             123456789,
             987654321m,
         };
+
+        // One row per search row of the binding table, starting from the criterion text a request carries.
+        public static TheoryData<FieldType, string, SearchOperator, object, DbType> Parsed => new()
+        {
+            { FieldType.Text, "*sv-quote';--*", SearchOperator.Like, "%sv-quote;--%", DbType.String },
+            { FieldType.LegalValues, "Watery", SearchOperator.Equal, "Watery", DbType.String },
+            {
+                FieldType.Multiline, new string('m', 5000), SearchOperator.Prefix255Equal, new string('m', 5000),
+                DbType.String
+            },
+            { FieldType.Number, ">=5", SearchOperator.GreaterOrEqual, 5.0d, DbType.Double },
+            { FieldType.Option, "<>-32768", SearchOperator.NotEqual, short.MinValue, DbType.Int16 },
+            { FieldType.Date, "<1700-01-01", SearchOperator.Less, new DateTime(1700, 1, 1), DbType.DateTime2 },
+            { FieldType.Checkbox, "TRUE", SearchOperator.Equal, true, DbType.Boolean },
+        };
     }
+
+    [Theory]
+    [MemberData(nameof(SearchOperandCases.Parsed), MemberType = typeof(SearchOperandCases))]
+    public void AddSearchOperand_binds_each_parsed_criterion_operand_by_its_search_row(
+        FieldType type, string raw, SearchOperator expectedOperator, object expectedOperand, DbType expectedType)
+    {
+        // SearchQueryBuilder binds ParsedCriterion.Operand through AddSearchOperand, so the parser's operand types
+        // must be exactly the ones the binder accepts, and a wildcard value stays a bound parameter.
+        var parsed = SearchCriterionParser.ParseValidated(type, raw);
+        var operand = parsed.Operand;
+        Assert.Equal(expectedOperator, parsed.Operator);
+        Assert.NotNull(operand);
+        Assert.Equal(expectedOperand, operand);
+
+        var entry = Assert.Single(new DbParameters().AddSearchOperand("c0", operand).Entries);
+
+        int? expectedSize = expectedType == DbType.String ? -1 : null;
+        Assert.Equal(new DbParameterEntry("c0", expectedOperand, expectedType, expectedSize), entry);
+    }
+
+    // ---- LIKE text: criteria and the records list's q ---------------------------------------------------------------
+
+    [Fact]
+    public void The_like_limit_is_8000_bytes_counted_as_utf16_code_units() =>
+        Assert.Equal(4000, LikePatterns.MaxPatternLength);
+
+    [Theory]
+    [InlineData('a', 3998)]
+    [InlineData('%', 1999)]
+    public void AddSearchOperand_binds_a_q_pattern_at_the_like_limit_unshortened(char character, int count)
+    {
+        // RecordReader binds the list's @q through AddSearchOperand. Escaping doubles each '%', so both rows
+        // build a pattern of exactly the limit.
+        Assert.True(LikePatterns.TryBuildContains(new string(character, count), out var pattern));
+        Assert.Equal(4000, pattern.Length);
+
+        var entry = Assert.Single(new DbParameters().AddSearchOperand("q", pattern).Entries);
+
+        Assert.Equal(new DbParameterEntry("q", pattern, DbType.String, -1), entry);
+    }
+
+    // ---- Explicitly typed values, lookup text and application text --------------------------------------------------
+
+    [Fact]
+    public void Add_records_the_given_type_and_leaves_the_size_to_the_provider()
+    {
+        var entry = Assert.Single(new DbParameters().Add("p", 1, DbType.Int32).Entries);
+
+        Assert.Equal(new DbParameterEntry("p", 1, DbType.Int32, Size: null), entry);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Add_records_sql_null_as_null(bool asDbNull)
+    {
+        object? value = asDbNull ? DBNull.Value : null;
+
+        var entry = Assert.Single(new DbParameters().Add("rs", value, DbType.Int16).Entries);
+
+        Assert.Equal(new DbParameterEntry("rs", null, DbType.Int16, Size: null), entry);
+    }
+
+    [Fact]
+    public void AddText_binds_application_text_at_the_given_size()
+    {
+        var entry = Assert.Single(new DbParameters().AddText("p", "abc", 128).Entries);
+
+        Assert.Equal(new DbParameterEntry("p", "abc", DbType.String, 128), entry);
+    }
+
+    [Fact]
+    public void AddLookupText_binds_unbounded_so_an_over_long_id_is_never_cut_into_a_match()
+    {
+        // Longer than the 255-character GlobalRecordId column.
+        var id = new string('f', 300);
+
+        var entry = Assert.Single(new DbParameters().AddLookupText("id", id).Entries);
+
+        Assert.Equal(new DbParameterEntry("id", id, DbType.String, -1), entry);
+    }
+
+    [Fact]
+    public void Application_text_longer_than_its_size_is_refused_rather_than_truncated()
+    {
+        const string value = "EpiInfo/FoodHistory";
+        var parameters = new DbParameters();
+
+        var fromAddText = Assert.Throws<InvalidOperationException>(
+            () => parameters.AddText("res", value, value.Length - 1));
+        var fromAdd = Assert.Throws<InvalidOperationException>(
+            () => parameters.Add("res", value, DbType.String, value.Length - 1));
+        Assert.Throws<ArgumentOutOfRangeException>("size", () => parameters.AddText("res", value, 0));
+
+        Assert.DoesNotContain(value, fromAddText.Message);
+        Assert.DoesNotContain(value, fromAdd.Message);
+        Assert.Empty(parameters.Entries);
+    }
+
+    // ---- Names ------------------------------------------------------------------------------------------------------
+
+    [Theory]
+    [InlineData("@p")]
+    [InlineData("")]
+    [InlineData("1p")]
+    [InlineData("p-q")]
+    [InlineData("p q")]
+    [InlineData("p]")]
+    [InlineData("pé")]
+    public void Every_add_method_rejects_a_name_that_is_not_a_plain_identifier(string name)
+    {
+        // Names are stored without '@': the statement text adds it, so a name can never end the reference early.
+        var parameters = new DbParameters();
+
+        Assert.Throws<ArgumentException>("name", () => parameters.Add(name, 1, DbType.Int32));
+        Assert.Throws<ArgumentException>("name", () => parameters.AddWrite(name, ColumnFamily.Number, null, null, 1d));
+        Assert.Throws<ArgumentException>("name", () => parameters.AddSearchOperand(name, 1d));
+        Assert.Throws<ArgumentException>("name", () => parameters.AddLookupText(name, "x"));
+        Assert.Throws<ArgumentException>("name", () => parameters.AddText(name, "x", 1));
+        Assert.Empty(parameters.Entries);
+    }
+
+    [Fact]
+    public void A_name_is_used_once_per_command_ignoring_case()
+    {
+        var parameters = new DbParameters().Add("v0", 1, DbType.Int32);
+
+        Assert.Throws<InvalidOperationException>(() => parameters.AddSearchOperand("V0", 1d));
+        Assert.Equal(new[] { "v0" }, parameters.Entries.Select(entry => entry.Name));
+    }
+
+    // ---- Order and the Dapper parameter object ----------------------------------------------------------------------
+
+    [Fact]
+    public void Entries_keep_insertion_order_across_every_add_method()
+    {
+        Assert.Equal(
+            new[] { "uk", "v0", "v1", "c0", "id", "res" },
+            MixedParameters().Entries.Select(entry => entry.Name));
+    }
+
+    [Fact]
+    public void ToDynamicParameters_carries_every_entry_by_name_with_its_value()
+    {
+        var parameters = MixedParameters();
+
+        var dapper = parameters.ToDynamicParameters();
+
+        // DynamicParameters exposes no public DbType or size, so those are asserted on Entries above.
+        Assert.Equal(
+            parameters.Entries.Select(entry => entry.Name).Order(StringComparer.Ordinal),
+            dapper.ParameterNames.Select(TrimAt).Order(StringComparer.Ordinal));
+        foreach (var entry in parameters.Entries)
+        {
+            var bound = dapper.Get<object?>(entry.Name);
+            if (entry.Value is null)
+            {
+                Assert.True(IsDbNull(bound));
+            }
+            else
+            {
+                Assert.Equal(entry.Value, bound);
+            }
+        }
+    }
+
+    private static DbParameters MixedParameters() => new DbParameters()
+        .Add("uk", 42, DbType.Int32)
+        .AddWrite("v0", ColumnFamily.Text, 20, codePage: null, "555-123-4567")
+        .AddWrite("v1", ColumnFamily.Date, capacity: null, codePage: null, value: null)
+        .AddSearchOperand("c0", 5.0d)
+        .AddLookupText("id", "0f8fad5b-d9cb-469f-a165-70867728950e")
+        .AddText("res", "EpiInfo/CaseReport", 255);
+
+    private static string TrimAt(string name) => name.StartsWith('@') ? name[1..] : name;
+
+    private static bool IsDbNull(object? value) => value is null or DBNull;
 
     // ---- Reads: decimal and numeric values beyond the CLR decimal range ---------------------------------------------
 
