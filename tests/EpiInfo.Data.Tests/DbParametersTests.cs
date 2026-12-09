@@ -1,0 +1,262 @@
+using System.Data;
+using System.Data.SqlTypes;
+using System.Globalization;
+using EpiInfo.Data.Metadata;
+using EpiInfo.Data.Sql;
+using EpiInfo.Domain.Contracts;
+using EpiInfo.Domain.Metadata;
+using EpiInfo.Domain.Values;
+using Xunit;
+
+namespace EpiInfo.Data.Tests;
+
+/// <summary>
+/// Database-free tests of the value/type seam between a field's column family and SQL Server: the
+/// <see cref="DbType"/>, size and representability rules <see cref="DbParameters"/> applies when it binds a
+/// value, and the numeric values a query row carries back.
+/// </summary>
+public sealed class DbParametersTests
+{
+    // ---- Writes: type, size and code page per column family ---------------------------------------------------------
+
+    [Theory]
+    [InlineData(ColumnFamily.Text, 4000, 4000, 4000)]
+    [InlineData(ColumnFamily.Text, 20, 5, 20)]
+    [InlineData(ColumnFamily.Text, 255, 5, 255)]
+    [InlineData(ColumnFamily.Text, 10, 5, 10)]
+    [InlineData(ColumnFamily.Text, -1, 5, -1)]
+    [InlineData(ColumnFamily.Text, null, 5, -1)]
+    [InlineData(ColumnFamily.Text, 20, null, 20)]
+    [InlineData(ColumnFamily.Text, -1, null, -1)]
+    [InlineData(ColumnFamily.LongText, 255, 255, 255)]
+    [InlineData(ColumnFamily.LongText, -1, 4001, -1)]
+    [InlineData(ColumnFamily.LongText, null, 5, -1)]
+    [InlineData(ColumnFamily.LongText, 255, null, 255)]
+    [InlineData(ColumnFamily.LongText, -1, null, -1)]
+    public void AddWrite_binds_text_at_the_physical_capacity(
+        ColumnFamily family, int? capacity, int? length, int expectedSize)
+    {
+        var value = length is int count ? new string('x', count) : null;
+        var parameters = new DbParameters().AddWrite("v0", family, capacity, codePage: null, value);
+
+        Assert.Equal(new DbParameterEntry("v0", value, DbType.String, expectedSize), Assert.Single(parameters.Entries));
+    }
+
+    [Theory]
+    [InlineData(ColumnFamily.Text, 20)]
+    [InlineData(ColumnFamily.LongText, 255)]
+    public void AddWrite_rejects_text_above_the_physical_capacity(ColumnFamily family, int capacity)
+    {
+        var value = new string('x', capacity + 1);
+        var parameters = new DbParameters();
+
+        Assert.Throws<InvalidOperationException>(() => parameters.AddWrite("v0", family, capacity, codePage: null, value));
+        Assert.Empty(parameters.Entries);
+    }
+
+    [Theory]
+    [InlineData(ColumnFamily.Number, DbType.Double, false, null)]
+    [InlineData(ColumnFamily.Number, DbType.Double, false, 1252)]
+    [InlineData(ColumnFamily.Number, DbType.Double, true, null)]
+    [InlineData(ColumnFamily.Int16, DbType.Int16, false, null)]
+    [InlineData(ColumnFamily.Int16, DbType.Int16, false, 1252)]
+    [InlineData(ColumnFamily.Int16, DbType.Int16, true, null)]
+    [InlineData(ColumnFamily.Boolean, DbType.Boolean, false, null)]
+    [InlineData(ColumnFamily.Boolean, DbType.Boolean, false, 1252)]
+    [InlineData(ColumnFamily.Boolean, DbType.Boolean, true, null)]
+    [InlineData(ColumnFamily.Date, DbType.DateTime, false, null)]
+    [InlineData(ColumnFamily.Date, DbType.DateTime, false, 1252)]
+    [InlineData(ColumnFamily.Date, DbType.DateTime, true, null)]
+    public void AddWrite_binds_non_text_by_family_regardless_of_code_page(
+        ColumnFamily family, DbType expectedType, bool isNull, int? codePage)
+    {
+        object? value = isNull ? null : family switch
+        {
+            ColumnFamily.Number => 98.25d,
+            ColumnFamily.Int16 => (short)2,
+            ColumnFamily.Boolean => true,
+            ColumnFamily.Date => new DateTime(2012, 12, 31),
+            _ => throw new ArgumentOutOfRangeException(nameof(family)),
+        };
+        var parameters = new DbParameters().AddWrite("v0", family, capacity: null, codePage, value);
+
+        Assert.Equal(new DbParameterEntry("v0", value, expectedType, Size: null), Assert.Single(parameters.Entries));
+    }
+
+    [Theory]
+    [InlineData(ColumnFamily.Text, 1252, "é€", true)]
+    [InlineData(ColumnFamily.Text, 1252, "ł", false)]
+    [InlineData(ColumnFamily.Text, 1252, "Ā", false)]
+    [InlineData(ColumnFamily.Text, 1252, "\U0001F600", false)]
+    [InlineData(ColumnFamily.Text, 1252, "", false, true)]
+    [InlineData(ColumnFamily.LongText, 65001, "\U0001F600", true)]
+    [InlineData(ColumnFamily.Text, 65001, "", false, true)]
+    [InlineData(ColumnFamily.Text, 20127, "é", false)]
+    [InlineData(ColumnFamily.Text, 0, "field value", false)]
+    [InlineData(ColumnFamily.Text, 65535, "field value", false)]
+    [InlineData(ColumnFamily.Text, null, "é€łĀ\U0001F600", true, true)]
+    [InlineData(ColumnFamily.LongText, 1252, "é€", true)]
+    [InlineData(ColumnFamily.LongText, 1252, "ł", false)]
+    public void AddWrite_rejects_text_the_target_code_page_cannot_represent(
+        ColumnFamily family, int? codePage, string text, bool accepted, bool appendLoneSurrogate = false)
+    {
+        // Synthesize the lone surrogate so test attribute decoding cannot replace it.
+        var value = appendLoneSurrogate ? text + '\uD800' : text;
+        var capacity = family == ColumnFamily.LongText ? -1 : value.Length;
+        var parameters = new DbParameters();
+
+        if (accepted)
+        {
+            parameters.AddWrite("v0", family, capacity, codePage, value);
+            Assert.Equal(new DbParameterEntry("v0", value, DbType.String, capacity), Assert.Single(parameters.Entries));
+        }
+        else
+        {
+            var error = Assert.Throws<InvalidOperationException>(
+                () => parameters.AddWrite("v0", family, capacity, codePage, value));
+            Assert.Contains($"code page {codePage.GetValueOrDefault().ToString(CultureInfo.InvariantCulture)}", error.Message);
+            Assert.DoesNotContain(value, error.Message);
+            Assert.Null(error.InnerException);
+            Assert.Empty(parameters.Entries);
+        }
+    }
+
+    [Theory]
+    [InlineData(ColumnFamily.Text, 65001, 4, "\U0001F600 ", false)]
+    [InlineData(ColumnFamily.Text, 65001, 4, "\U0001F600", true)]
+    [InlineData(ColumnFamily.Text, 65001, 4, "éé", true)]
+    [InlineData(ColumnFamily.Text, 65001, 4, "ééé", false)]
+    [InlineData(ColumnFamily.Text, 1252, 4, "é€ab", true)]
+    [InlineData(ColumnFamily.LongText, 932, 4, "日本語", false)]
+    [InlineData(ColumnFamily.Text, null, 4, "\U0001F600 ", true)]
+    [InlineData(ColumnFamily.Text, 65001, -1, "é\U0001F600", true, 2000)]
+    public void AddWrite_enforces_the_target_code_page_byte_limit_when_bounded(
+        ColumnFamily family, int? codePage, int capacity, string text, bool accepted, int repetitions = 1)
+    {
+        var value = string.Concat(Enumerable.Repeat(text, repetitions));
+        var parameters = new DbParameters();
+
+        if (accepted)
+        {
+            parameters.AddWrite("v0", family, capacity, codePage, value);
+            Assert.Equal(new DbParameterEntry("v0", value, DbType.String, capacity), Assert.Single(parameters.Entries));
+        }
+        else
+        {
+            var error = Assert.Throws<InvalidOperationException>(
+                () => parameters.AddWrite("v0", family, capacity, codePage, value));
+            Assert.Contains($"{capacity.ToString(CultureInfo.InvariantCulture)} bytes", error.Message);
+            Assert.Contains($"code page {codePage.GetValueOrDefault().ToString(CultureInfo.InvariantCulture)}", error.Message);
+            Assert.DoesNotContain(value, error.Message);
+            Assert.Null(error.InnerException);
+            Assert.Empty(parameters.Entries);
+        }
+    }
+
+    [Theory]
+    [InlineData("varchar", (short)20, 1252, 20, 1252)]
+    [InlineData("VARCHAR", (short)-1, 65001, -1, 65001)]
+    [InlineData("char", (short)10, 932, 10, 932)]
+    [InlineData("text", (short)16, 1252, -1, 1252)]
+    [InlineData("varchar", (short)20, null, 20, 20127)]
+    [InlineData("char", (short)10, 0, 10, 20127)]
+    [InlineData("text", (short)16, 0, -1, 20127)]
+    [InlineData("nvarchar", (short)510, 1252, 255, null)]
+    [InlineData("nchar", (short)20, 1252, 10, null)]
+    [InlineData("ntext", (short)16, 1252, -1, null)]
+    [InlineData("float", (short)8, null, null, null)]
+    public void Resolve_retains_the_physical_capacity_and_only_ansi_code_pages(
+        string sqlType, short maxLength, int? catalogCodePage, int? expectedCapacity, int? expectedCodePage)
+    {
+        var field = new RawField(
+            FieldId: 1, Name: "Notes", PromptText: null, TabIndex: 1, PageId: 1, FieldTypeName: "Multiline",
+            IsRequired: false, IsReadOnly: false, IsEncrypted: false, MaxLength: null, Lower: null, Upper: null,
+            Pattern: null, SourceTableName: null, TextColumnName: null, Sort: false, List: null,
+            Column: PhysicalColumn.Missing, CodeList: null);
+        var raw = new RawFormMetadata(new RawView(1, "Form"), [new RawPage(1, "Page", 1)], [field]);
+        CatalogRow[] catalog =
+        [
+            new("Form", null, null, null),
+            new("Form1", "GlobalRecordId", "nvarchar", 510, 1252),
+            new("Form1", "Notes", sqlType, maxLength, catalogCodePage),
+        ];
+
+        var column = Assert.Single(PhysicalSchema.Resolve(catalog, raw).Raw.Fields).Column;
+
+        Assert.Equal(new PhysicalColumn(ColumnStatus.Resolved, "Notes", sqlType, expectedCapacity, expectedCodePage), column);
+    }
+
+    // ---- Search operands: type, size and unchanged values -----------------------------------------------------------
+
+    [Theory]
+    [MemberData(nameof(SearchOperandCases.Supported), MemberType = typeof(SearchOperandCases))]
+    public void AddSearchOperand_binds_the_expected_type_and_size_without_changing_the_value(
+        object operand, DbType expectedType, int? expectedSize)
+    {
+        var parameters = new DbParameters().AddSearchOperand("c0", operand);
+
+        var entry = Assert.Single(parameters.Entries);
+        Assert.Equal(new DbParameterEntry("c0", operand, expectedType, expectedSize), entry);
+        if (entry.Value is DateTime date)
+        {
+            Assert.Equal(TimeSpan.Zero, date.TimeOfDay);
+        }
+    }
+
+    [Theory]
+    [MemberData(nameof(SearchOperandCases.Rejected), MemberType = typeof(SearchOperandCases))]
+    public void AddSearchOperand_rejects_null_and_unsupported_types_without_adding_an_entry(object? operand)
+    {
+        var parameters = new DbParameters();
+
+        if (operand is null)
+        {
+            Assert.Throws<ArgumentNullException>("operand", () => parameters.AddSearchOperand("c0", operand!));
+        }
+        else
+        {
+            var error = Assert.Throws<InvalidOperationException>(() => parameters.AddSearchOperand("c0", operand));
+            Assert.DoesNotContain($"{operand}", error.Message);
+        }
+
+        Assert.Empty(parameters.Entries);
+    }
+
+    private static class SearchOperandCases
+    {
+        public static TheoryData<object, DbType, int?> Supported => new()
+        {
+            { new string('x', 5000), DbType.String, -1 },
+            { "%sv-quote;--%", DbType.String, -1 },
+            { 5.0d, DbType.Double, null },
+            { short.MinValue, DbType.Int16, null },
+            { short.MaxValue, DbType.Int16, null },
+            { new DateTime(1700, 1, 1), DbType.DateTime2, null },
+            { new DateTime(1, 1, 1), DbType.DateTime2, null },
+            { false, DbType.Boolean, null },
+        };
+
+        public static TheoryData<object?> Rejected => new()
+        {
+            null,
+            123456789,
+            987654321m,
+        };
+    }
+
+    // ---- Reads: decimal and numeric values beyond the CLR decimal range ---------------------------------------------
+
+    [Theory]
+    [InlineData("99999999999999999999999999999999999999", 1E+38)]
+    [InlineData("-99999999999999999999999999999999999999", -1E+38)]
+    [InlineData("79228162514264337593543950336", 7.922816251426434E+28)]
+    [InlineData("0.123456789012345678901234567891", 0.12345678901234568)]
+    public void SqlDecimalToDouble_projects_values_outside_clr_decimal_as_finite_numbers(string sqlValue, double expected)
+    {
+        var number = SqlCommandRunner.SqlDecimalToDouble(SqlDecimal.Parse(sqlValue));
+
+        Assert.Equal(expected, number);
+        Assert.True(double.IsFinite(number));
+        Assert.Equal(number, Assert.IsType<double>(FieldValueCodec.ToScalar(FieldType.Number, number)));
+    }
+}

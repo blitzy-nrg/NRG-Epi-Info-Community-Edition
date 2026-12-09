@@ -1,5 +1,7 @@
+using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
 using System.Data;
+using System.Text;
 using Dapper;
 using EpiInfo.Domain.Values;
 
@@ -24,9 +26,9 @@ internal readonly record struct DbParameterEntry(string Name, object? Value, DbT
 /// </summary>
 /// <remarks>
 /// <para>
-/// Values reaching this class have already passed the request-shape and field-rule checks, so it only binds:
-/// it checks that each value has the CLR type its binding expects and refuses a string that a sized
-/// parameter would truncate, but it never validates, converts or shortens a value.
+/// Values reaching this class have already passed the request-shape and field-rule checks. This class checks
+/// binding-specific constraints: CLR type, parameter size, and text that a target code page cannot represent
+/// or that would exceed a bounded ANSI column's byte limit. It never converts or shortens a value.
 /// </para>
 /// <para>
 /// Parameter names are positional and chosen by the statement builders (<c>v0</c>, <c>c0</c>, <c>id</c>,
@@ -43,6 +45,8 @@ internal sealed class DbParameters
 {
     // The unbounded size: nvarchar(max) for DbType.String.
     private const int Unbounded = -1;
+
+    private static readonly ConcurrentDictionary<int, Encoding> StrictWriteEncodings = new();
 
     private readonly List<DbParameterEntry> _entries = [];
     private readonly HashSet<string> _names = new(StringComparer.OrdinalIgnoreCase);
@@ -88,13 +92,11 @@ internal sealed class DbParameters
     /// </summary>
     /// <remarks>
     /// <list type="table">
-    /// <item><term><see cref="ColumnFamily.Text"/></term><description><see cref="string"/> as
-    /// <see cref="DbType.String"/>, sized to <paramref name="capacity"/> when it is positive (the character
-    /// capacity of <c>nchar(n)</c>/<c>nvarchar(n)</c>, or <c>n</c> of <c>char(n)</c>/<c>varchar(n)</c>), and
-    /// <c>-1</c> otherwise (<c>nvarchar(max)</c>, <c>varchar(max)</c>).</description></item>
-    /// <item><term><see cref="ColumnFamily.LongText"/></term><description><see cref="string"/> as
-    /// <see cref="DbType.String"/> with size <c>-1</c> whatever the capacity, because an <c>ntext</c> or
-    /// <c>text</c> column has no character limit.</description></item>
+    /// <item><term><see cref="ColumnFamily.Text"/> and <see cref="ColumnFamily.LongText"/></term>
+    /// <description><see cref="string"/> as <see cref="DbType.String"/>, sized to <paramref name="capacity"/>
+    /// when positive (the character capacity of <c>nchar(n)</c>/<c>nvarchar(n)</c>, or <c>n</c> of
+    /// <c>char(n)</c>/<c>varchar(n)</c>), and <c>-1</c> otherwise (including <c>nvarchar(max)</c>,
+    /// <c>varchar(max)</c>, <c>ntext</c> and <c>text</c>).</description></item>
     /// <item><term><see cref="ColumnFamily.Number"/></term><description><see cref="double"/> as
     /// <see cref="DbType.Double"/>; every seeded number column is <c>float</c>.</description></item>
     /// <item><term><see cref="ColumnFamily.Int16"/></term><description><see cref="short"/> as
@@ -105,25 +107,30 @@ internal sealed class DbParameters
     /// <see cref="DbType.DateTime"/>, the type of the <c>datetime</c> column; validation keeps written dates
     /// within its range.</description></item>
     /// </list>
+    /// A positive size limits the UTF-16 length of the Unicode parameter. When <paramref name="codePage"/>
+    /// is supplied, text must also be representable in that code page and, for a bounded ANSI column, fit
+    /// within its byte limit. Text is still bound as Unicode.
     /// A null value binds SQL NULL with the same type and size, so a supplied null stores NULL.
     /// </remarks>
     /// <param name="name">The positional parameter name, without <c>@</c>.</param>
     /// <param name="family">The column's family.</param>
-    /// <param name="capacity">The column's character capacity; <c>-1</c> or null when unbounded or not a character column.</param>
+    /// <param name="capacity">The physical capacity; <c>-1</c> for max/LOB types or null when not supplied.</param>
+    /// <param name="codePage">The target ANSI column's code page, or null for other column types.</param>
     /// <param name="value">The value, already validated and of the family's CLR type, or null.</param>
     /// <returns>This instance, for chaining.</returns>
     /// <exception cref="ArgumentException"><paramref name="name"/> is not a valid parameter name.</exception>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="family"/> is not a defined family.</exception>
     /// <exception cref="InvalidOperationException">
-    /// The name is already used, the value's CLR type does not match the family, or a text value is longer
-    /// than the column's capacity.
+    /// The name is already used, the value's CLR type does not match the family, or a text value exceeds
+    /// the parameter's UTF-16 length limit or the column's byte limit, or cannot be represented by the
+    /// supplied code page, including when the encoding is unavailable.
     /// </exception>
-    internal DbParameters AddWrite(string name, ColumnFamily family, int? capacity, object? value)
+    internal DbParameters AddWrite(string name, ColumnFamily family, int? capacity, int? codePage, object? value)
     {
         var (dbType, size, expected) = family switch
         {
-            ColumnFamily.Text => (DbType.String, capacity is > 0 ? capacity.Value : Unbounded, typeof(string)),
-            ColumnFamily.LongText => (DbType.String, Unbounded, typeof(string)),
+            ColumnFamily.Text or ColumnFamily.LongText =>
+                (DbType.String, capacity is > 0 ? capacity.Value : Unbounded, typeof(string)),
             ColumnFamily.Number => (DbType.Double, (int?)null, typeof(double)),
             ColumnFamily.Int16 => (DbType.Int16, (int?)null, typeof(short)),
             ColumnFamily.Boolean => (DbType.Boolean, (int?)null, typeof(bool)),
@@ -137,9 +144,17 @@ internal sealed class DbParameters
                 $"A value of type {value.GetType().Name} cannot be written to a column of family {family}.");
         }
 
-        if (value is string text && size is > 0)
+        if (value is string text)
         {
-            EnsureFits(text, size.Value);
+            if (size is > 0)
+            {
+                EnsureFits(text, size.Value);
+            }
+
+            if (codePage is int targetCodePage)
+            {
+                EnsureAnsiTextFits(text, targetCodePage, size);
+            }
         }
 
         return Append(name, value, dbType, size);
@@ -281,6 +296,49 @@ internal sealed class DbParameters
             throw new ArgumentException(
                 "A parameter name must start with a letter or '_' and hold only letters, digits and '_'.",
                 nameof(name));
+        }
+    }
+
+    private static void EnsureAnsiTextFits(string value, int codePage, int? size)
+    {
+        var encoding = StrictWriteEncodings.GetOrAdd(codePage, CreateStrictEncoding);
+        int byteCount;
+        try
+        {
+            // Check representability and byte length without allocating an encoded copy.
+            byteCount = encoding.GetByteCount(value);
+        }
+        catch (EncoderFallbackException)
+        {
+            // The fallback exception can quote a character from the value; do not retain it.
+            throw new InvalidOperationException($"A text value cannot be represented in code page {codePage}.");
+        }
+
+        // SQL Server may silently trim trailing spaces instead of reporting truncation.
+        if (size is > 0 && byteCount > size.Value)
+        {
+            throw new InvalidOperationException(
+                $"A text value exceeds the column limit of {size.Value} bytes in code page {codePage}.");
+        }
+    }
+
+    private static Encoding CreateStrictEncoding(int codePage)
+    {
+        // Code page 0 asks .NET for a default encoding rather than the column's actual encoding.
+        if (codePage <= 0)
+        {
+            throw new InvalidOperationException($"The encoding for code page {codePage} is unavailable.");
+        }
+
+        try
+        {
+            return CodePagesEncodingProvider.Instance.GetEncoding(
+                       codePage, EncoderFallback.ExceptionFallback, DecoderFallback.ExceptionFallback)
+                   ?? Encoding.GetEncoding(codePage, EncoderFallback.ExceptionFallback, DecoderFallback.ExceptionFallback);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException)
+        {
+            throw new InvalidOperationException($"The encoding for code page {codePage} is unavailable.");
         }
     }
 

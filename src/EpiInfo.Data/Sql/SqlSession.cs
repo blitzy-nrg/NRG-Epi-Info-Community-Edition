@@ -1,4 +1,7 @@
 using System.Data;
+using System.Data.Common;
+using System.Data.SqlTypes;
+using System.Globalization;
 using Dapper;
 using EpiInfo.Domain.Exceptions;
 using Microsoft.Data.SqlClient;
@@ -259,45 +262,71 @@ internal sealed class SqlCommandRunner
     /// Runs a query over tables whose columns are known only at run time and returns every row as a
     /// dictionary from column name to value, in column order.
     /// </summary>
+    /// <remarks>
+    /// SQL <c>decimal</c> and <c>numeric</c> values that overflow CLR <see cref="decimal"/> are returned
+    /// as finite <see cref="double"/> values. Values SqlClient can represent as <see cref="decimal"/>
+    /// keep that type. Later result sets are consumed so any errors in them still propagate.
+    /// </remarks>
     /// <param name="sql">The statement text: quoted identifiers, keywords and parameter references only.</param>
     /// <param name="p">The bound parameters, or null for none.</param>
     /// <returns>
-    /// The rows in result order. Keys are the result's column names, compared ordinally; SQL NULL is null.
+    /// The first result set's rows in order. Keys are the result's column names, compared ordinally;
+    /// SQL NULL is null.
     /// </returns>
     /// <exception cref="InvalidOperationException">
     /// A row names the same column twice; statements that join tables alias the joined columns.
     /// </exception>
+    /// <exception cref="OperationCanceledException">The call's token was cancelled.</exception>
     internal async Task<IReadOnlyList<IReadOnlyDictionary<string, object?>>> QueryRowsAsync(
         string sql,
         DbParameters? p = null)
     {
-        IEnumerable<object> rows = await Connection.QueryAsync(Command(sql, p));
+        await using var reader = await Connection.ExecuteReaderAsync(Command(sql, p));
 
         var result = new List<IReadOnlyDictionary<string, object?>>();
-        foreach (var row in rows)
+        while (await reader.ReadAsync(Token))
         {
-            // Dapper's untyped rows implement IDictionary<string, object>, enumerated in column order with
-            // one entry per column, so a repeated column name shows up as a second entry.
-            if (row is not IDictionary<string, object?> columns)
+            var row = new Dictionary<string, object?>(reader.FieldCount, StringComparer.Ordinal);
+            for (var i = 0; i < reader.FieldCount; i++)
             {
-                throw new InvalidOperationException("A query row could not be read by column name.");
-            }
-
-            var copy = new Dictionary<string, object?>(columns.Count, StringComparer.Ordinal);
-            foreach (var (name, value) in columns)
-            {
-                if (!copy.TryAdd(name, value is DBNull ? null : value))
+                if (!row.TryAdd(reader.GetName(i), ReadValue(reader, i)))
                 {
                     throw new InvalidOperationException(
                         "A query returned the same column name twice; joined columns must be aliased.");
                 }
             }
 
-            result.Add(copy);
+            result.Add(row);
+        }
+
+        // Preserve Dapper's buffered-query behavior: discard later result sets, but not their errors.
+        while (await reader.NextResultAsync(Token))
+        {
+            Token.ThrowIfCancellationRequested();
         }
 
         return result;
     }
+
+    private static object? ReadValue(DbDataReader reader, int ordinal)
+    {
+        try
+        {
+            var value = reader.GetValue(ordinal);
+            return value is DBNull ? null : value;
+        }
+        catch (OverflowException) when (reader.GetFieldType(ordinal) == typeof(decimal))
+        {
+            // The non-sequential reader can revisit this column without narrowing it to CLR decimal.
+            return SqlDecimalToDouble(reader.GetFieldValue<SqlDecimal>(ordinal));
+        }
+    }
+
+    /// <summary>Converts a non-null SQL decimal to the nearest finite <see cref="double"/>.</summary>
+    /// <param name="value">The full-precision SQL value, before any CLR decimal conversion.</param>
+    /// <returns>The value rounded once to binary64.</returns>
+    internal static double SqlDecimalToDouble(SqlDecimal value) =>
+        double.Parse(value.ToString(), NumberStyles.Float, CultureInfo.InvariantCulture);
 
     /// <summary>Runs a query and maps every row to <typeparamref name="T"/>.</summary>
     /// <typeparam name="T">The row type, or a scalar type for a one-column result.</typeparam>

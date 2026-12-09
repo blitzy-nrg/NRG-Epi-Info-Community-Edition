@@ -61,8 +61,8 @@ public enum ColumnStatus
 /// <c>sys.types</c>, or the reason it did not resolve.
 /// </summary>
 /// <remarks>
-/// <see cref="CatalogName"/>, <see cref="SqlTypeName"/> and <see cref="CharacterCapacity"/> are set only
-/// when <see cref="Status"/> is <see cref="ColumnStatus.Resolved"/>, and are null otherwise.
+/// Column details are set only when <see cref="Status"/> is <see cref="ColumnStatus.Resolved"/>, and are
+/// null otherwise.
 /// </remarks>
 /// <param name="Status">How the resolution ended.</param>
 /// <param name="CatalogName">The column's spelling in the catalog, which every statement uses.</param>
@@ -78,7 +78,12 @@ public enum ColumnStatus
 /// <c>-1</c> marks unbounded <c>nvarchar(max)</c>, <c>varchar(max)</c>, <c>ntext</c> and <c>text</c>,
 /// regardless of the catalog length for <c>ntext</c> and <c>text</c>. Non-character types have null capacity.
 /// </param>
-public sealed record PhysicalColumn(ColumnStatus Status, string? CatalogName, string? SqlTypeName, int? CharacterCapacity)
+/// <param name="CodePage">
+/// The code page for <c>char</c>, <c>varchar</c> and <c>text</c> columns, or null for other types and
+/// unresolved columns.
+/// </param>
+public sealed record PhysicalColumn(
+    ColumnStatus Status, string? CatalogName, string? SqlTypeName, int? CharacterCapacity, int? CodePage = null)
 {
     /// <summary>A column that is not needed, with every detail null.</summary>
     public static PhysicalColumn NotApplicable { get; } = new(ColumnStatus.NotApplicable, null, null, null);

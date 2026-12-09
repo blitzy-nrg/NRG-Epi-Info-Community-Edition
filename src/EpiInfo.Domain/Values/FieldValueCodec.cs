@@ -438,10 +438,10 @@ public static class FieldValueCodec
     /// </summary>
     /// <remarks>
     /// Reads never recompute values: this only converts the stored value to its response representation.
-    /// A zero-length text-family string returns null, matching <see cref="Decode"/> treating <c>""</c> as empty.
-    /// Other strings are unchanged, including whitespace. Numbers of a type <see cref="TryWidenToDouble"/>
-    /// accepts become <see cref="double"/>, dates lose their time of day (date columns are written at 00:00:00),
-    /// and option indexes become <see cref="int"/>.
+    /// <see cref="ConvertSharedScalar"/> applies the same text, number and checkbox rules as
+    /// <see cref="TryToScalar"/>: zero-length text becomes null, other strings (including whitespace) and
+    /// booleans are unchanged, and supported numbers become finite <see cref="double"/> values.
+    /// Stored dates lose their time of day, and stored option indexes become <see cref="int"/>.
     /// </remarks>
     /// <param name="type">The field's type.</param>
     /// <param name="clrValue">The provider value; null or <see cref="DBNull.Value"/> for SQL NULL.</param>
@@ -461,31 +461,6 @@ public static class FieldValueCodec
 
         switch (family)
         {
-            case ColumnFamily.Text:
-            case ColumnFamily.LongText:
-                if (clrValue is string text)
-                {
-                    return text.Length == 0 ? null : text;
-                }
-
-                break;
-            case ColumnFamily.Number:
-                if (TryWidenToDouble(clrValue, out var number))
-                {
-                    return double.IsFinite(number)
-                        ? number
-                        : throw new InvalidOperationException(
-                            $"A stored {type} value of CLR type {clrValue.GetType().Name} is not a finite number.");
-                }
-
-                break;
-            case ColumnFamily.Boolean:
-                if (clrValue is bool flag)
-                {
-                    return flag;
-                }
-
-                break;
             case ColumnFamily.Date:
                 if (clrValue is DateTime date)
                 {
@@ -514,6 +489,20 @@ public static class FieldValueCodec
                 }
 
                 break;
+            default:
+                var status = ConvertSharedScalar(family, clrValue, out var scalar);
+                if (status == SharedScalarStatus.Success)
+                {
+                    return scalar;
+                }
+
+                if (status == SharedScalarStatus.NonFiniteNumber)
+                {
+                    throw new InvalidOperationException(
+                        $"A stored {type} value of CLR type {clrValue.GetType().Name} is not a finite number.");
+                }
+
+                break;
         }
 
         throw new InvalidOperationException(
@@ -525,11 +514,10 @@ public static class FieldValueCodec
     /// value fits the field.
     /// </summary>
     /// <remarks>
-    /// A false return makes the caller drop the assignment and report an error diagnostic. Text-family fields
-    /// take strings: a zero-length string succeeds with a null scalar, matching <see cref="Decode"/> treating
-    /// <c>""</c> as empty. Other strings are unchanged, including whitespace. Number fields take a finite
-    /// value of a type <see cref="TryWidenToDouble"/> accepts. Option fields take an integral value of such a
-    /// type within the <c>smallint</c> range, returned as <see cref="int"/>. Checkbox fields take booleans.
+    /// A false return makes the caller drop the assignment and report an error diagnostic.
+    /// <see cref="ConvertSharedScalar"/> applies the same text, number and checkbox rules as
+    /// <see cref="ToScalar"/>, including treating <c>""</c> as null. Option fields take integral values of a type
+    /// <see cref="TryWidenToDouble"/> accepts within the <c>smallint</c> range, returned as <see cref="int"/>.
     /// Date fields take a <see cref="DateTime"/>, or a <c>YYYY-MM-DD</c> string, whose date is not before
     /// <see cref="MinimumDate"/>, so the client never receives an assigned value that <see cref="Decode"/>
     /// would reject when it is saved.
@@ -557,35 +545,10 @@ public static class FieldValueCodec
 
         switch (family)
         {
-            case ColumnFamily.Text:
-            case ColumnFamily.LongText:
-                if (value is string text)
-                {
-                    scalar = text.Length == 0 ? null : text;
-                    return true;
-                }
-
-                return false;
-            case ColumnFamily.Number:
-                if (TryWidenToDouble(value, out var number) && double.IsFinite(number))
-                {
-                    scalar = number;
-                    return true;
-                }
-
-                return false;
             case ColumnFamily.Int16:
                 if (TryReadOptionIndex(value, out var index))
                 {
                     scalar = index;
-                    return true;
-                }
-
-                return false;
-            case ColumnFamily.Boolean:
-                if (value is bool flag)
-                {
-                    scalar = flag;
                     return true;
                 }
 
@@ -605,7 +568,38 @@ public static class FieldValueCodec
 
                 return false;
             default:
-                return false;
+                return ConvertSharedScalar(family, value, out scalar) == SharedScalarStatus.Success;
+        }
+    }
+
+    private enum SharedScalarStatus
+    {
+        Success,
+        TypeMismatch,
+        NonFiniteNumber,
+    }
+
+    private static SharedScalarStatus ConvertSharedScalar(ColumnFamily family, object value, out object? scalar)
+    {
+        scalar = null;
+        switch (family)
+        {
+            case ColumnFamily.Text or ColumnFamily.LongText when value is string text:
+                scalar = text.Length == 0 ? null : text;
+                return SharedScalarStatus.Success;
+            case ColumnFamily.Number when TryWidenToDouble(value, out var number):
+                if (!double.IsFinite(number))
+                {
+                    return SharedScalarStatus.NonFiniteNumber;
+                }
+
+                scalar = number;
+                return SharedScalarStatus.Success;
+            case ColumnFamily.Boolean when value is bool flag:
+                scalar = flag;
+                return SharedScalarStatus.Success;
+            default:
+                return SharedScalarStatus.TypeMismatch;
         }
     }
 

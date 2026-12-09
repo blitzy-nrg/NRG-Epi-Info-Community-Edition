@@ -328,6 +328,66 @@ public sealed class FieldValueCodecTests
         Assert.Throws<ArgumentException>(() => DecodeResult.Of(3));
     }
 
+    // ---- Decode to scalar: JSON values projected from the decoded CLR value ------------------------------------
+
+    public static TheoryData<FieldType, string, DecodeStatus, object?, object?> DecodedValuesAndTheirScalars => new()
+    {
+        { FieldType.Text, "\" padded \"", DecodeStatus.Value, " padded ", " padded " },
+        { FieldType.Text, "null", DecodeStatus.Empty, null, null },
+        { FieldType.Text, "\"\"", DecodeStatus.Empty, null, null },
+        { FieldType.Multiline, "\"paragraph\"", DecodeStatus.Value, "paragraph", "paragraph" },
+        { FieldType.Multiline, "null", DecodeStatus.Empty, null, null },
+        { FieldType.Multiline, "\"\"", DecodeStatus.Empty, null, null },
+        { FieldType.LegalValues, "\"Yes\"", DecodeStatus.Value, "Yes", "Yes" },
+        { FieldType.LegalValues, "null", DecodeStatus.Empty, null, null },
+        { FieldType.LegalValues, "\"\"", DecodeStatus.Empty, null, null },
+        { FieldType.Number, "98.25", DecodeStatus.Value, 98.25, 98.25 },
+        { FieldType.Number, "null", DecodeStatus.Empty, null, null },
+        { FieldType.Number, "\"\"", DecodeStatus.TypeMismatch, null, null },
+        { FieldType.Date, "\"2000-02-29\"", DecodeStatus.Value, new DateTime(2000, 2, 29), "2000-02-29" },
+        { FieldType.Date, "null", DecodeStatus.Empty, null, null },
+        { FieldType.Date, "\"\"", DecodeStatus.Empty, null, null },
+        { FieldType.Checkbox, "false", DecodeStatus.Value, false, false },
+        { FieldType.Checkbox, "null", DecodeStatus.Empty, null, null },
+        { FieldType.Checkbox, "\"\"", DecodeStatus.TypeMismatch, null, null },
+        { FieldType.Option, "2", DecodeStatus.Value, (short)2, 2 },
+        { FieldType.Option, "null", DecodeStatus.Empty, null, null },
+        { FieldType.Option, "\"\"", DecodeStatus.TypeMismatch, null, null },
+    };
+
+    [Theory]
+    [MemberData(nameof(DecodedValuesAndTheirScalars))]
+    public void DecodedJsonValuesRoundTripToScalars(
+        FieldType type, string token, DecodeStatus expectedStatus, object? expectedDecoded, object? expectedScalar)
+    {
+        var decoded = FieldValueCodec.Decode(type, Json(token));
+        if (expectedStatus == DecodeStatus.Value)
+        {
+            Assert.NotNull(expectedDecoded);
+            AssertDecodesTo(expectedDecoded, decoded);
+        }
+        else
+        {
+            AssertStatus(expectedStatus, decoded);
+        }
+
+        if (expectedStatus == DecodeStatus.TypeMismatch)
+        {
+            return;
+        }
+
+        var scalar = FieldValueCodec.ToScalar(type, decoded.Value);
+        if (expectedScalar is null)
+        {
+            Assert.Null(scalar);
+        }
+        else
+        {
+            Assert.IsType(expectedScalar.GetType(), scalar);
+            Assert.Equal(expectedScalar, scalar);
+        }
+    }
+
     // ---- ToScalar: stored values read back as DTO scalars ------------------------------------------------------
 
     [Theory]
@@ -716,11 +776,12 @@ public sealed class FieldValueCodecTests
             raw),
     };
 
-    private static T AssertDecodesTo<T>(T expected, DecodeResult result)
+    private static T AssertDecodesTo<T>(T expected, DecodeResult result) where T : notnull
     {
         Assert.Equal(DecodeStatus.Value, result.Status);
         Assert.True(result.HasValue);
-        var value = Assert.IsType<T>(result.Value);
+        Assert.IsType(expected.GetType(), result.Value);
+        var value = (T)result.Value;
         Assert.Equal(expected, value);
         return value;
     }

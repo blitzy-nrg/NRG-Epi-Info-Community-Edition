@@ -1,5 +1,8 @@
+using System.Globalization;
+using System.Text.RegularExpressions;
 using EpiInfo.Domain.Contracts;
 using EpiInfo.Domain.Metadata;
+using EpiInfo.Domain.Tests.Architecture;
 using EpiInfo.Domain.Values;
 using Xunit;
 
@@ -10,56 +13,67 @@ namespace EpiInfo.Domain.Tests.Metadata;
 /// column to the <see cref="FieldType"/> the form definition carries.
 /// </summary>
 /// <remarks>
-/// The seeded names are the 28 <c>metaFieldTypes</c> rows of <c>testdata/sql/02_reference_data.sql</c>
-/// (L17-45), typed here by hand. Each comes with the column a seeded field of that type has in the seed's data
-/// tables (<c>testdata/sql/05_data_tables.sql</c>); a type no seeded form uses gets the column the legacy SQL
-/// Server driver gives it, or none where legacy keeps no column for it. Every input is synthetic: nothing is read
-/// from disk or a database.
+/// The identity test reads <c>testdata/sql/02_reference_data.sql</c> at run time to check that the fixture covers
+/// the exact <c>metaFieldTypes</c> rows. The mapping cases keep independent expected types and use the column each
+/// type has in the seeded data tables (<c>testdata/sql/05_data_tables.sql</c>), or its legacy driver type when no
+/// seeded form uses it. No test queries a database.
 /// </remarks>
 public sealed class FieldTypeMapperTests
 {
-    /// <summary>
-    /// Every seeded type name in <c>FieldTypeId</c> order: the name, the column's <c>sys.types</c> name (null for
-    /// a type without a column), its character capacity, the expected type (null for a system row) and whether
-    /// the column rule decides it.
-    /// </summary>
-    public static TheoryData<string, string?, int?, FieldType?, bool> SeededFieldTypes => new()
+    // In FieldTypeId order. A null SQL type means there is no column; a null expected type marks a system row.
+    private static readonly (int Id, string Name, string? SqlType, int? Capacity, FieldType? Expected, bool ByColumnRule)[]
+        SeededFieldTypes =
+        [
+            (1, "Text", "nvarchar", 4000, FieldType.Text, false),
+            (2, "Label/Title", null, null, FieldType.Label, false),
+            (3, "Text (Uppercase)", "nvarchar", 4000, FieldType.Text, true),
+            (4, "Multiline", "ntext", -1, FieldType.Multiline, false),
+            (5, "Number", "float", null, FieldType.Number, false),
+            (6, "Phone Number", "nvarchar", 20, FieldType.Text, false),
+            (7, "Date", "datetime", null, FieldType.Date, false),
+            (8, "Time", "datetime", null, FieldType.Unsupported, false),
+            (9, "Date/Time", "datetime", null, FieldType.Unsupported, false),
+            (10, "Checkbox", "bit", null, FieldType.Checkbox, false),
+            (11, "Yes/No", "tinyint", null, FieldType.Unsupported, false),
+            (12, "Option", "smallint", null, FieldType.Option, false),
+            (13, "Command Button", null, null, FieldType.Unsupported, false),
+            (14, "Image", "image", null, FieldType.Unsupported, false),
+            (15, "Mirror", null, null, FieldType.Unsupported, false),
+            (16, "Grid", null, null, FieldType.Unsupported, false),
+            (17, "Legal Values", "nvarchar", 255, FieldType.LegalValues, false),
+            (18, "Codes", "nvarchar", 255, FieldType.Text, true),
+            // C-20: Comment Legal has no alias, so its nvarchar column makes it text with no option list; the
+            // option side is asserted by FormDefinitionBuilderTests.
+            (19, "Comment Legal", "nvarchar", 255, FieldType.Text, true),
+            (20, "Relate", null, null, FieldType.Unsupported, false),
+            (21, "Group", null, null, FieldType.Group, false),
+            (22, "RecStatus", null, null, null, false),
+            (23, "UniqueKey", null, null, null, false),
+            (24, "ForeignKey", null, null, null, false),
+            (25, "GUID", "uniqueidentifier", null, FieldType.Unsupported, false),
+            // The seed leaves metaFieldTypes.IsSystem 0 on GlobalRecordId; it is a system row all the same.
+            (26, "GlobalRecordId", null, null, null, false),
+            (27, "List", "nvarchar", 255, FieldType.Text, true),
+            (99, "Unknown", "nvarchar", 4000, FieldType.Text, true),
+        ];
+
+    /// <summary>The mapping cases for the seeded field types, without the seed IDs.</summary>
+    public static TheoryData<string, string?, int?, FieldType?, bool> SeededMappingCases
     {
-        { "Text", "nvarchar", 4000, FieldType.Text, false },                    // 1
-        { "Label/Title", null, null, FieldType.Label, false },                  // 2
-        { "Text (Uppercase)", "nvarchar", 4000, FieldType.Text, true },         // 3
-        { "Multiline", "ntext", -1, FieldType.Multiline, false },               // 4
-        { "Number", "float", null, FieldType.Number, false },                   // 5
-        { "Phone Number", "nvarchar", 20, FieldType.Text, false },              // 6
-        { "Date", "datetime", null, FieldType.Date, false },                    // 7
-        { "Time", "datetime", null, FieldType.Unsupported, false },             // 8
-        { "Date/Time", "datetime", null, FieldType.Unsupported, false },        // 9
-        { "Checkbox", "bit", null, FieldType.Checkbox, false },                 // 10
-        { "Yes/No", "tinyint", null, FieldType.Unsupported, false },            // 11
-        { "Option", "smallint", null, FieldType.Option, false },                // 12
-        { "Command Button", null, null, FieldType.Unsupported, false },         // 13
-        { "Image", "image", null, FieldType.Unsupported, false },               // 14
-        { "Mirror", null, null, FieldType.Unsupported, false },                 // 15
-        { "Grid", null, null, FieldType.Unsupported, false },                   // 16
-        { "Legal Values", "nvarchar", 255, FieldType.LegalValues, false },      // 17
-        { "Codes", "nvarchar", 255, FieldType.Text, true },                     // 18
-        // C-20: Comment Legal has no alias, so its nvarchar column makes it text with no option list; the
-        // option side is asserted by FormDefinitionBuilderTests.
-        { "Comment Legal", "nvarchar", 255, FieldType.Text, true },             // 19
-        { "Relate", null, null, FieldType.Unsupported, false },                 // 20
-        { "Group", null, null, FieldType.Group, false },                        // 21
-        { "RecStatus", null, null, null, false },                               // 22
-        { "UniqueKey", null, null, null, false },                               // 23
-        { "ForeignKey", null, null, null, false },                              // 24
-        { "GUID", "uniqueidentifier", null, FieldType.Unsupported, false },     // 25
-        // The seed leaves metaFieldTypes.IsSystem 0 on GlobalRecordId; it is a system row all the same.
-        { "GlobalRecordId", null, null, null, false },                          // 26
-        { "List", "nvarchar", 255, FieldType.Text, true },                      // 27
-        { "Unknown", "nvarchar", 4000, FieldType.Text, true },                  // 99
-    };
+        get
+        {
+            var cases = new TheoryData<string, string?, int?, FieldType?, bool>();
+            foreach (var row in SeededFieldTypes)
+            {
+                cases.Add(row.Name, row.SqlType, row.Capacity, row.Expected, row.ByColumnRule);
+            }
+
+            return cases;
+        }
+    }
 
     [Theory]
-    [MemberData(nameof(SeededFieldTypes))]
+    [MemberData(nameof(SeededMappingCases))]
     public void MapsEverySeededTypeName(
         string typeName, string? sqlType, int? capacity, FieldType? expected, bool byColumnRule)
     {
@@ -80,12 +94,32 @@ public sealed class FieldTypeMapperTests
     }
 
     [Fact]
-    public void SeededTypeNamesAreTheTwentyEightRowsOfTheSeed()
+    public void SeededTypeIdsAndNamesMatchTheReferenceSeedInOrder()
     {
-        var names = SeededFieldTypes.Select(row => row[0]).OfType<string>().ToList();
+        var seed = File.ReadAllText(Path.Combine(RepositoryRoot.Find(), "testdata", "sql", "02_reference_data.sql"));
+        const RegexOptions options = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
+        var insert = Regex.Match(seed,
+            @"^[ \t]*INSERT\s+INTO\s+\[dbo\]\.\[metaFieldTypes\]\s*\(\s*\[FieldTypeId\]\s*,\s*\[Name\]\s*,[^)]*\)\s*VALUES\s*(?<rows>(?:[^;']|'(?:[^']|'')*')+);",
+            options | RegexOptions.Multiline);
+        Assert.True(insert.Success, "The metaFieldTypes INSERT was not found in testdata/sql/02_reference_data.sql.");
 
-        Assert.Equal(28, names.Count);
-        Assert.Equal(28, names.Distinct(StringComparer.Ordinal).Count());
+        var rows = insert.Groups["rows"].Value;
+        var rowPattern = new Regex(
+            @"\G\s*\(\s*(?<id>[0-9]+)\s*,\s*N'(?<name>(?:[^']|'')*)'(?:\s*,\s*-?[0-9]+)+\s*\)\s*(?:,(?!\s*\z)|\z)",
+            options);
+        var identities = new List<(int Id, string Name)>();
+        var consumed = 0;
+        foreach (Match row in rowPattern.Matches(rows))
+        {
+            Assert.True(int.TryParse(row.Groups["id"].ValueSpan, NumberStyles.None, CultureInfo.InvariantCulture, out var id),
+                "The metaFieldTypes INSERT in 02_reference_data.sql has an invalid FieldTypeId.");
+            identities.Add((id, row.Groups["name"].Value.Replace("''", "'", StringComparison.Ordinal)));
+            consumed += row.Length;
+        }
+
+        Assert.True(consumed == rows.Length, "The metaFieldTypes INSERT in 02_reference_data.sql has an invalid VALUES row.");
+        Assert.True(identities.SequenceEqual(SeededFieldTypes.Select(row => (row.Id, row.Name))),
+            "The fixture's ordered field type IDs and names differ from 02_reference_data.sql.");
     }
 
     // The name decides, never metaFieldTypes.IsSystem, so these rows are system rows even on a page with a column.
@@ -143,6 +177,31 @@ public sealed class FieldTypeMapperTests
         var mapping = FieldTypeMapper.Map(Field(typeName, Resolved("nvarchar", 255)));
 
         Assert.Equal(Mapping(FieldType.Unsupported, typeName, byColumnRule: false), mapping);
+    }
+
+    [Theory]
+    [InlineData("char", true)]
+    [InlineData("nchar", true)]
+    [InlineData("varchar", true)]
+    [InlineData("nvarchar", true)]
+    [InlineData("ntext", false)]
+    [InlineData("text", false)]
+    [InlineData("float", false)]
+    [InlineData("smallint", false)]
+    [InlineData("bit", false)]
+    [InlineData("datetime", false)]
+    [InlineData("decimal", false)]
+    [InlineData("numeric", false)]
+    [InlineData("int", false)]
+    [InlineData("uniqueidentifier", false)]
+    [InlineData("VaRcHaR", true)]
+    [InlineData(" \t nvarchar (max) \t ", true)]
+    [InlineData(" \t TeXt \t ", false)]
+    [InlineData(" \t ", false)]
+    public void CharacterTypeMatchesTheTextColumnFamily(string sqlTypeName, bool expected)
+    {
+        Assert.Equal(expected, ColumnFamilies.FromSqlType(sqlTypeName) is ColumnFamily.Text);
+        Assert.Equal(expected, ColumnFamilies.IsCharacterType(sqlTypeName));
     }
 
     [Theory]

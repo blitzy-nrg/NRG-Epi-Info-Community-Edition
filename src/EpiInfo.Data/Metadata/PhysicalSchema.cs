@@ -21,7 +21,9 @@ namespace EpiInfo.Data.Metadata;
 /// For <c>ntext</c> and <c>text</c>, the value depends on the text-in-row setting and is not the
 /// logical capacity; the seeded catalog reports a 16-byte text pointer for <c>ntext</c>.
 /// </param>
-internal sealed record CatalogRow(string TableName, string? ColumnName, string? TypeName, short? MaxLength);
+/// <param name="CodePage">The collation's code page as reported by the catalog; null for columns without a collation.</param>
+internal sealed record CatalogRow(
+    string TableName, string? ColumnName, string? TypeName, short? MaxLength, int? CodePage = null);
 
 /// <summary>
 /// The metadata spellings of the base-table columns every Epi Info form carries; the catalog may spell
@@ -122,13 +124,16 @@ internal static class PhysicalSchema
     // A schema name is a sysname, which is nvarchar(128).
     private const int SysnameLength = 128;
 
+    private const int AsciiCodePage = 20127;
+
     private const string SchemaParameter = "schema";
 
     // No filter on a table or column name, and ordered by ids only, so collation plays no part.
     // Joining sys.types on user_type_id = system_type_id yields the base system type of an alias type.
     private const string CatalogQuery =
         """
-        SELECT t.[name] AS [TableName], c.[name] AS [ColumnName], ty.[name] AS [TypeName], c.[max_length] AS [MaxLength]
+        SELECT t.[name] AS [TableName], c.[name] AS [ColumnName], ty.[name] AS [TypeName], c.[max_length] AS [MaxLength],
+               CAST(COLLATIONPROPERTY(c.[collation_name], 'CodePage') AS int) AS [CodePage]
         FROM sys.tables AS t
         LEFT JOIN sys.columns AS c ON c.[object_id] = t.[object_id]
         LEFT JOIN sys.types AS ty ON ty.[user_type_id] = c.[system_type_id]
@@ -161,7 +166,7 @@ internal static class PhysicalSchema
         for (var i = 0; i < rows.Count; i++)
         {
             var row = rows[i];
-            catalog[i] = new CatalogRow(row.TableName, row.ColumnName, row.TypeName, row.MaxLength);
+            catalog[i] = new CatalogRow(row.TableName, row.ColumnName, row.TypeName, row.MaxLength, row.CodePage);
         }
 
         return Array.AsReadOnly(catalog);
@@ -473,7 +478,7 @@ internal static class PhysicalSchema
 
             if (!string.IsNullOrEmpty(row.ColumnName))
             {
-                columns.Add(new CatalogColumn(row.ColumnName, row.TypeName, row.MaxLength));
+                columns.Add(new CatalogColumn(row.ColumnName, row.TypeName, row.MaxLength, row.CodePage));
             }
         }
 
@@ -525,7 +530,23 @@ internal static class PhysicalSchema
     }
 
     private static PhysicalColumn Resolved(CatalogColumn column) =>
-        new(ColumnStatus.Resolved, column.Name, column.TypeName, CharacterCapacity(column.TypeName, column.MaxLength));
+        new(
+            ColumnStatus.Resolved,
+            column.Name,
+            column.TypeName,
+            CharacterCapacity(column.TypeName, column.MaxLength),
+            AnsiCodePage(column.TypeName, column.CodePage));
+
+    private static int? AnsiCodePage(string? typeName, int? codePage)
+    {
+        if (!IsType(typeName, "char") && !IsType(typeName, "varchar") && !IsType(typeName, "text"))
+        {
+            return null;
+        }
+
+        // If the catalog has no usable ANSI code page, allow only the ASCII subset rather than guessing.
+        return codePage is null or 0 ? AsciiCodePage : codePage;
+    }
 
     // Halve sys.columns.max_length for bounded nchar and nvarchar to get UTF-16 code units, which the
     // length validator also counts (two per supplementary character). For bounded char and varchar,
@@ -571,7 +592,7 @@ internal static class PhysicalSchema
     private readonly record struct NameMatch<T>(MatchKind Kind, T? Value)
         where T : class;
 
-    private sealed record CatalogColumn(string Name, string? TypeName, short? MaxLength);
+    private sealed record CatalogColumn(string Name, string? TypeName, short? MaxLength, int? CodePage);
 
     private sealed record CatalogTable(string Name, IReadOnlyList<CatalogColumn> Columns);
 
@@ -585,6 +606,8 @@ internal static class PhysicalSchema
         public string? TypeName { get; set; }
 
         public short? MaxLength { get; set; }
+
+        public int? CodePage { get; set; }
     }
 
     // Collects the "Seeded schema" findings of one form in the order they are found.

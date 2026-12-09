@@ -83,14 +83,13 @@ public static class ColumnFamilies
     /// <c>varchar</c> and <c>nvarchar</c>, which decide the column rule for field types without an alias.
     /// </summary>
     /// <remarks>
-    /// The name is normalised as in <see cref="FromSqlType"/>. The long-text types <c>ntext</c> and
-    /// <c>text</c> are not character types under the column rule, which names exactly these four.
+    /// This predicate uses the <see cref="FromSqlType"/> classification. The types <c>ntext</c> and
+    /// <c>text</c> classify as <see cref="ColumnFamily.LongText"/> and are excluded from the column rule.
     /// </remarks>
     /// <param name="sqlTypeName">A <c>sys.types</c> name, optionally followed by a parenthesised suffix.</param>
-    /// <returns>True for the four character types, otherwise false.</returns>
+    /// <returns>True if the name classifies as <see cref="ColumnFamily.Text"/>, otherwise false.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="sqlTypeName"/> is null.</exception>
-    public static bool IsCharacterType(string sqlTypeName) =>
-        Normalise(sqlTypeName) is "char" or "nchar" or "varchar" or "nvarchar";
+    public static bool IsCharacterType(string sqlTypeName) => FromSqlType(sqlTypeName) == ColumnFamily.Text;
 
     /// <summary>
     /// Returns the family whose CLR type carries the values of a field type, or null for a field type that has
