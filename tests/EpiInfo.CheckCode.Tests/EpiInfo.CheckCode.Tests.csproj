@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <WarningsAsErrors>nullable</WarningsAsErrors>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <!-- Versions come from the root Directory.Packages.props (central package management
+       for src/ and tests/); an inline Version here fails restore with NU1008. -->
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\EpiInfo.CheckCode\EpiInfo.CheckCode.csproj" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="xunit" />
+    <PackageReference Include="xunit.runner.visualstudio">
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+      <PrivateAssets>all</PrivateAssets>
+    </PackageReference>
+    <!-- Report-only line coverage. A coverage run instruments bin/EpiInfo.CheckCode.dll in place and injects
+         a tracker that references System.IO, so a compiled-reference scan of that copy sees those references. -->
+    <PackageReference Include="coverlet.collector">
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+      <PrivateAssets>all</PrivateAssets>
+    </PackageReference>
+    <!-- The one compiled-reference scanner lives in EpiInfo.Domain.Tests; link it, never copy it. -->
+    <Compile Include="..\EpiInfo.Domain.Tests\Architecture\ReferenceScanner.cs" Link="ReferenceScanner.cs" />
+  </ItemGroup>
+
+</Project>
