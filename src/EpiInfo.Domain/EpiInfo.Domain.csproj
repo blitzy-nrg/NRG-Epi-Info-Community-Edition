@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- The domain layer references no project and no package: ProjectReferenceTests and the
+       compiled-reference guard fail on any reference item here, and EpiInfo.CheckCode's guard
+       allows this assembly only under the name EpiInfo.Domain. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <WarningsAsErrors>nullable</WarningsAsErrors>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>EpiInfo.Domain</RootNamespace>
+    <AssemblyName>EpiInfo.Domain</AssemblyName>
+  </PropertyGroup>
+
+</Project>
