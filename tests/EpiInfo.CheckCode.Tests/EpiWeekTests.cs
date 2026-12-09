@@ -12,10 +12,10 @@ namespace EpiInfo.CheckCode.Tests;
 /// statelessly (C-22). Every case is database-free.
 /// </summary>
 /// <remarks>
-/// Every expected value is the legacy rule as ported by <c>testdata/tools/epi_functions.py</c>
-/// (<c>_mmwr_start_year</c>, <c>_mmwr_start</c>, <c>epiweek</c>); none is fitted to the implementation. The
-/// internal first day of <see cref="EpiWeek.Week"/> and <see cref="EpiWeek.MmwrStart(int, int)"/> is 0-based
-/// (0 = Sunday), while the script's second argument <c>n</c> is 1-based and becomes <c>n - 1</c>.
+/// Whole-date arithmetic expectations use the legacy rule as ported by <c>testdata/tools/epi_functions.py</c>
+/// (<c>_mmwr_start_year</c>, <c>_mmwr_start</c>, <c>epiweek</c>). Culture-dependent cases set the culture
+/// explicitly. The internal first day of <see cref="EpiWeek.Week"/> and <see cref="EpiWeek.MmwrStart(int, int)"/>
+/// is 0-based (0 = Sunday), while the script's second argument <c>n</c> is 1-based and becomes <c>n - 1</c>.
 /// </remarks>
 public sealed class EpiWeekTests
 {
@@ -114,6 +114,28 @@ public sealed class EpiWeekTests
         Assert.Equal(start, EpiWeek.MmwrStart(day.Year + yearOffset, 0));
     }
 
+    // These rows follow legacy TimeSpan.Days truncation (Rule_EPIWEEK.cs GetMMWRStart L128-135, Execute L69-70).
+    // testdata/tools/epi_functions.py covers whole dates only: it floors negative timedelta days and gives
+    // week 0 for 2011-01-01 12:00, so it is not the source for these rows.
+    [Theory]
+    [InlineData("2011-01-01T00:00:00", "2010-01-03", 52)]
+    [InlineData("2011-01-01T00:00:01", "2011-01-02", 1)]
+    [InlineData("2011-01-01T12:00:00", "2011-01-02", 1)]
+    [InlineData("2011-01-01T23:59:59", "2011-01-02", 1)]
+    [InlineData("2011-01-02T00:00:00", "2011-01-02", 1)]
+    [InlineData("2011-12-31T00:00:00", "2011-01-02", 52)]
+    [InlineData("2011-12-31T12:00:00", "2012-01-01", 1)]
+    [InlineData("2011-12-31T23:59:59", "2012-01-01", 1)]
+    [InlineData("2012-01-01T00:00:00", "2012-01-01", 1)]
+    public void TimeOfDayCountsInWholeDaysOnly(string dateTime, string expectedStart, int expectedWeek)
+    {
+        DateTime day = ParseDateTime(dateTime);
+
+        Assert.Equal(ParseDate(expectedStart), EpiWeek.MmwrStart(day, 0));
+        Assert.Equal(expectedWeek, EpiWeek.Week(day, 0));
+        Assert.Equal<int?>(expectedWeek, EpiWeek.Compute(day, null));
+    }
+
     [Theory]
     // A supplied first day keeps the legacy arithmetic of L110-116, from epi_functions.py _mmwr_start_year(y, fdow).
     // Internal 1 (n = 2): 2011 moves forward by 7 - 1 - 6 = 0 to Saturday 2011-01-01, not to a Monday.
@@ -164,6 +186,21 @@ public sealed class EpiWeekTests
         Assert.Equal<int?>(FirstDayProbeSundayWeek, EpiWeek.Compute(ParseDate(FirstDayProbeDate), secondArgument));
     }
 
+    [Theory]
+    // epi_functions.py epiweek(d, n - 1) for integral n; legacy keeps Sunday for 2.5.
+    [InlineData(1, 52)]
+    [InlineData(2, 1)]
+    [InlineData(3, 1)]
+    [InlineData(4, 1)]
+    [InlineData(5, 1)]
+    [InlineData(6, 1)]
+    [InlineData(7, 1)]
+    [InlineData(2.5, 52)]
+    public void JanuaryFirst2011WithEachSecondArgument(double secondArgument, int expectedWeek)
+    {
+        Assert.Equal<int?>(expectedWeek, EpiWeek.Compute(new DateTime(2011, 1, 1), secondArgument));
+    }
+
     [Fact]
     public void EveryCallStartsFromSunday()
     {
@@ -175,13 +212,121 @@ public sealed class EpiWeekTests
     }
 
     [Theory]
-    // Execute L44 parses the argument's text as a date; EpiWeek.Compute documents the invariant culture, whose
-    // short date is MM/dd/yyyy, in place of the workstation culture.
-    [InlineData("2011-05-04")]
-    [InlineData("05/04/2011")]
-    public void DateTextIsParsedWithTheInvariantCulture(string dateText)
+    // Legacy Execute L44 reads in the current culture. Expected weeks are from epi_functions.py epiweek(d).
+    [InlineData("en-GB", "05/04/2011", 14)]
+    [InlineData("en-US", "05/04/2011", 18)]
+    [InlineData("de-DE", "05.04.2011", 14)]
+    [InlineData("", "05/04/2011", 18)]
+    [InlineData("en-US", "05/04/11", 18)]
+    [InlineData("en-GB", "2011-05-04", 18)]
+    [InlineData("en-US", "2011-05-04", 18)]
+    [InlineData("de-DE", "2011-05-04", 18)]
+    [InlineData("", "2011-01-02", 1)]
+    [InlineData("en-GB", "2011-01-02", 1)]
+    // Thai calendar years.
+    [InlineData("th-TH", "2554-05-04", 18)]
+    public void DateTextIsReadInTheCurrentCulture(string cultureName, string dateText, int expectedWeek)
     {
-        Assert.Equal<int?>(18, EpiWeek.Compute(dateText, null));
+        InCulture(cultureName, () => AssertLegacyWeek(dateText, expectedWeek));
+    }
+
+    [Theory]
+    // ar-SA defaults to Um Al-Qura on Windows and to Gregorian under ICU, so the calendar is set explicitly. Um Al-Qura
+    // covers 1900-2077 only, so the year of the 1600 timestamp is read as Gregorian.
+    [InlineData("ar-SA", nameof(UmAlQuraCalendar), "1432/06/01", 18)]
+    [InlineData("ar-SA", nameof(UmAlQuraCalendar), "1600-05-04T10:30:00", 18)]
+    // Outside the Hebrew calendar, legacy reads the Hebrew-numeral year 771 as written: 0771-08-30 Gregorian and
+    // 771-08-30 Buddhist Era (0228-08-30).
+    [InlineData("he-IL", nameof(HebrewCalendar), "ל'.ח'.תשע\"א", 18)]
+    [InlineData("he-IL", nameof(GregorianCalendar), "ל'.ח'.תשע\"א", 35)]
+    [InlineData("th-TH", nameof(ThaiBuddhistCalendar), "ל'.ח'.תשע\"א", 35)]
+    [InlineData("ja-JP", nameof(JapaneseCalendar), "平成23年5月4日", 18)]
+    [InlineData("ja-JP", nameof(JapaneseCalendar), "令和7年5月4日", 19)]
+    [InlineData("ja-JP", nameof(GregorianCalendar), "平成23年5月4日", 18)]
+    [InlineData("ja-JP", nameof(JapaneseCalendar), "05/04/11", 15)]
+    [InlineData("ja-JP", nameof(JapaneseCalendar), "11-05-04", 18)]
+    [InlineData("ja-JP", nameof(JapaneseCalendar), "05.04.11", 15)]
+    [InlineData("zh-TW", nameof(TaiwanCalendar), "99/5/4", 18)]
+    [InlineData("zh-TW", nameof(TaiwanCalendar), "05/04/11", 15)]
+    [InlineData("zh-TW", nameof(TaiwanCalendar), "11-05-04", 18)]
+    [InlineData("zh-TW", nameof(TaiwanCalendar), "05.04.11", 15)]
+    [InlineData("zh-TW", nameof(TaiwanCalendar), "11/05/04 10:30", 18)]
+    public void DateTextIsReadInTheSelectedCalendar(string cultureName, string calendarName, string dateText, int expectedWeek)
+    {
+        InCulture(WithCalendar(cultureName, calendarName), () => AssertLegacyWeek(dateText, expectedWeek));
+    }
+
+    [Theory]
+    [InlineData("ja-JP", nameof(JapaneseCalendar), "5月4日")]
+    [InlineData("zh-TW", nameof(TaiwanCalendar), "5/4")]
+    [InlineData("he-IL", nameof(HebrewCalendar), "ד' תשרי")]
+    public void DateTextThatOmitsTheSelectedCalendarsYearGivesNull(string cultureName, string calendarName, string text)
+    {
+        InCulture(WithCalendar(cultureName, calendarName), () =>
+        {
+            Assert.True(DateTime.TryParse(text, CultureInfo.CurrentCulture, DateTimeStyles.None, out _));
+            Assert.Null(EpiWeek.Compute(text, null));
+        });
+    }
+
+    [Theory]
+    [InlineData("en-GB", "05/04")]
+    [InlineData("en-US", "05/04")]
+    [InlineData("en-US", "May 4")]
+    [InlineData("de-DE", "4. Mai")]
+    [InlineData("ja-JP", "5月4日")]
+    [InlineData("fi-FI", "05.04.11")]
+    [InlineData("", "10:30")]
+    [InlineData("", "10:30 PM")]
+    public void TextThatDoesNotStateItsYearGivesNull(string cultureName, string text)
+    {
+        InCulture(cultureName, () =>
+        {
+            Assert.True(DateTime.TryParse(text, CultureInfo.CurrentCulture, DateTimeStyles.None, out _));
+            Assert.Null(EpiWeek.Compute(text, null));
+        });
+    }
+
+    [Theory]
+    [InlineData("", "10:30:00.")]
+    [InlineData("fi-FI", "10.30.00.")]
+    [InlineData("fi-FI", "10:30.00,")]
+    public void FractionalSecondsAreNotAYear(string cultureName, string timePrefix)
+    {
+        InCulture(cultureName, () =>
+        {
+            // Use the UTC year so the fraction matches the year the parser would fill in.
+            string text = timePrefix + DateTime.UtcNow.Year.ToString(CultureInfo.InvariantCulture);
+            Assert.True(DateTime.TryParse(text, CultureInfo.CurrentCulture, DateTimeStyles.None, out _));
+            Assert.Null(EpiWeek.Compute(text, null));
+        });
+    }
+
+    [Theory]
+    [InlineData("zh-TW", nameof(TaiwanCalendar))]
+    [InlineData("ja-JP", nameof(JapaneseCalendar))]
+    public void CompactOffsetIsNotAYear(string cultureName, string calendarName)
+    {
+        CultureInfo culture = WithCalendar(cultureName, calendarName);
+        InCulture(culture, () =>
+        {
+            // Match the year that the parser would supply to this time-only text.
+            int year = culture.DateTimeFormat.Calendar.GetYear(DateTime.UtcNow);
+            string text = "10:30:01 -" + year.ToString("D4", CultureInfo.InvariantCulture);
+            Assert.True(DateTime.TryParse(text, CultureInfo.CurrentCulture, DateTimeStyles.None, out _));
+            Assert.Null(EpiWeek.Compute(text, null));
+        });
+    }
+
+    [Theory]
+    // Converting the January 8 and 9 inputs to any single zone changes the week of at least one of them.
+    [InlineData("2011-01-08T23:30:00-05:00", 1)]
+    [InlineData("2011-01-09T00:30:00+05:00", 2)]
+    [InlineData("2011-01-02T00:30:00+05:00", 1)]
+    [InlineData("2011-01-02T00:00:00Z", 1)]
+    public void OffsetTextKeepsItsWrittenClockTime(string text, int expectedWeek)
+    {
+        InCulture("", () => Assert.Equal<int?>(expectedWeek, EpiWeek.Compute(text, null)));
     }
 
     [Theory]
@@ -191,7 +336,16 @@ public sealed class EpiWeekTests
     [InlineData("")]
     public void UnparseableDateGivesNull(string dateText)
     {
-        Assert.Null(EpiWeek.Compute(dateText, null));
+        InCulture("", () => Assert.Null(EpiWeek.Compute(dateText, null)));
+    }
+
+    [Theory]
+    // One of the adjacent MMWR years falls outside the DateTime range.
+    [InlineData(1)]
+    [InlineData(9999)]
+    public void WeekThrowsInTheFirstAndLastYears(int year)
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() => EpiWeek.Week(new DateTime(year, 6, 1), 0));
     }
 
     [Fact]
@@ -241,6 +395,18 @@ public sealed class EpiWeekTests
     }
 
     [Fact]
+    public void LocalizedDateTextAssignsTheWeekWithoutAnError()
+    {
+        InCulture("en-GB", () =>
+        {
+            FieldEventResponse response = RunOnsetDateAfter(OnsetDate, "05/04/2011");
+
+            Assert.Empty(response.Diagnostics);
+            Assert.Equal(14, Assert.IsType<int>(response.Assigned[OnsetWeek]));
+        });
+    }
+
+    [Fact]
     public void UnparseableDateTextAssignsNullWithoutError()
     {
         // A null result of a present argument is a value, unlike a missing date: OnsetWeek is assigned null.
@@ -251,6 +417,47 @@ public sealed class EpiWeekTests
         Assert.Null(week);
         Assert.Empty(response.Cleared);
         Assert.Equal(SurroundingFields, response.Enabled);
+    }
+
+    /// <summary>Checks that the legacy parse in the current culture and the port give the same week.</summary>
+    private static void AssertLegacyWeek(string dateText, int expectedWeek)
+    {
+        Assert.True(DateTime.TryParse(dateText, CultureInfo.CurrentCulture, DateTimeStyles.None, out var legacy));
+        Assert.Equal(expectedWeek, EpiWeek.Week(legacy, 0));
+        Assert.Equal<int?>(expectedWeek, EpiWeek.Compute(dateText, null));
+    }
+
+    /// <summary>Clones the named culture with the selected optional calendar.</summary>
+    private static CultureInfo WithCalendar(string cultureName, string calendarName)
+    {
+        var culture = (CultureInfo)CultureInfo.GetCultureInfo(cultureName).Clone();
+        culture.DateTimeFormat.Calendar = Array.Find(culture.OptionalCalendars, calendar => calendar.GetType().Name == calendarName)
+            ?? throw new ArgumentException($"{calendarName} is not an optional calendar of {cultureName}.", nameof(calendarName));
+        return culture;
+    }
+
+    /// <summary>Runs a case under the named culture and restores both thread cultures afterwards.</summary>
+    private static void InCulture(string cultureName, Action action)
+    {
+        InCulture(CultureInfo.GetCultureInfo(cultureName), action);
+    }
+
+    /// <summary>Runs a case under the given culture and restores both thread cultures afterwards.</summary>
+    private static void InCulture(CultureInfo culture, Action action)
+    {
+        CultureInfo originalCulture = CultureInfo.CurrentCulture;
+        CultureInfo originalUiCulture = CultureInfo.CurrentUICulture;
+        try
+        {
+            CultureInfo.CurrentCulture = culture;
+            CultureInfo.CurrentUICulture = culture;
+            action();
+        }
+        finally
+        {
+            CultureInfo.CurrentCulture = originalCulture;
+            CultureInfo.CurrentUICulture = originalUiCulture;
+        }
     }
 
     // The FoodHistory OnsetDate After block of testdata/sql/03_forms.sql, with an ENABLE before and after the ASSIGN so
@@ -281,4 +488,7 @@ public sealed class EpiWeekTests
 
     private static DateTime ParseDate(string date) =>
         DateTime.ParseExact(date, "yyyy-MM-dd", CultureInfo.InvariantCulture);
+
+    private static DateTime ParseDateTime(string value) =>
+        DateTime.ParseExact(value, "yyyy-MM-ddTHH:mm:ss", CultureInfo.InvariantCulture);
 }
