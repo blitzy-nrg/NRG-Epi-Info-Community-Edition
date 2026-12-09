@@ -2,7 +2,9 @@ namespace EpiInfo.Data.Sql;
 
 /// <summary>
 /// The one rule for writing SQL Server identifiers into statement text. Every schema, table and column
-/// name in a statement of this project is written through this class.
+/// name resolved from metadata or catalog rows is written through this class. Fixed SQL over the metadata
+/// and system catalog tables keeps its static identifiers, and a schema name used as a value, such as the
+/// argument of <c>SCHEMA_ID</c>, is bound as a typed parameter like any other value.
 /// </summary>
 /// <remarks>
 /// <para>

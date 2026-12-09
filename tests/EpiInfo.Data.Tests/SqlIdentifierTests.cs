@@ -49,6 +49,15 @@ public sealed class SqlIdentifierTests
         Assert.Equal(SqlIdentifier.Table("x"), SqlIdentifier.Qualified(SqlIdentifier.Schema, "x"));
     }
 
+    [Theory]
+    [InlineData("audit", "Weird]Name", "[audit].[Weird]]Name]")]
+    [InlineData("Select", "Order", "[Select].[Order]")]
+    [InlineData("a]b", "CaseReport1", "[a]]b].[CaseReport1]")]
+    public void Qualified_quotes_and_keeps_a_schema_other_than_dbo(string schema, string name, string expected)
+    {
+        Assert.Equal(expected, SqlIdentifier.Qualified(schema, name));
+    }
+
     [Fact]
     public void Schema_is_dbo()
     {
