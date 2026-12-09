@@ -1,0 +1,596 @@
+using System.Collections.ObjectModel;
+using System.Globalization;
+using EpiInfo.Data.Sql;
+using EpiInfo.Domain.Metadata;
+
+namespace EpiInfo.Data.Metadata;
+
+/// <summary>
+/// One row of the catalog read: a table of schema <c>dbo</c> with one of its columns, exactly as
+/// <c>sys.tables</c>, <c>sys.columns</c> and <c>sys.types</c> return them.
+/// </summary>
+/// <param name="TableName">The table's catalog spelling.</param>
+/// <param name="ColumnName">The column's catalog spelling; null only when the outer join found no column.</param>
+/// <param name="TypeName">
+/// The base system type name in lower case (<c>nvarchar</c>, <c>ntext</c>, <c>float</c> and so on); an alias
+/// type reports its base type, and a CLR type such as <c>geography</c> reports null.
+/// </param>
+/// <param name="MaxLength">
+/// The raw <c>sys.columns.max_length</c> in bytes: 40 for <c>nvarchar(20)</c>, 8000 for
+/// <c>nvarchar(4000)</c>, -1 for <c>nvarchar(max)</c>, 16 for <c>ntext</c>, 8 for <c>float</c>.
+/// </param>
+internal sealed record CatalogRow(string TableName, string? ColumnName, string? TypeName, short? MaxLength);
+
+/// <summary>
+/// The metadata spellings of the base-table columns every Epi Info form carries; the catalog may spell
+/// them differently, and <see cref="SchemaResolution.BaseColumns"/> is keyed by these constants.
+/// </summary>
+internal static class BaseColumnNames
+{
+    /// <summary>The identity key; record order and positions follow it.</summary>
+    internal const string UniqueKey = "UniqueKey";
+
+    /// <summary>1 for an active record, 0 for a soft-deleted one.</summary>
+    internal const string RecStatus = "RecStatus";
+
+    /// <summary>The record id that keys the base row and every page row.</summary>
+    internal const string GlobalRecordId = "GlobalRecordId";
+
+    /// <summary>The parent key, NULL for a form with no parent.</summary>
+    internal const string ForeignKey = "FKEY";
+
+    /// <summary>The logon name stamped when the record is first saved.</summary>
+    internal const string FirstSaveLogonName = "FirstSaveLogonName";
+
+    /// <summary>The time stamped when the record is first saved.</summary>
+    internal const string FirstSaveTime = "FirstSaveTime";
+
+    /// <summary>The logon name stamped on every save.</summary>
+    internal const string LastSaveLogonName = "LastSaveLogonName";
+
+    /// <summary>The time stamped on every save.</summary>
+    internal const string LastSaveTime = "LastSaveTime";
+
+    /// <summary>The columns without which the form cannot be read or written.</summary>
+    internal static IReadOnlyList<string> Required { get; } =
+        Array.AsReadOnly([UniqueKey, RecStatus, GlobalRecordId, ForeignKey]);
+
+    /// <summary>The save stamps; each is written only when its column exists, independently of the others.</summary>
+    internal static IReadOnlyList<string> Stamps { get; } =
+        Array.AsReadOnly([FirstSaveLogonName, FirstSaveTime, LastSaveLogonName, LastSaveTime]);
+}
+
+/// <summary>The physical table of one <c>metaPages</c> row of the view.</summary>
+/// <param name="PageId"><c>metaPages.PageId</c>.</param>
+/// <param name="Position"><c>metaPages.Position</c>.</param>
+/// <param name="Table">
+/// The page table's catalog spelling; null when the table is missing, ambiguous ignoring case, or has no
+/// <c>GlobalRecordId</c> column, in which case the page is left out of every read and write.
+/// </param>
+/// <param name="GlobalRecordIdColumn">
+/// The catalog spelling of the page table's key column; null exactly when <paramref name="Table"/> is.
+/// </param>
+internal sealed record ResolvedPage(int PageId, int Position, string? Table, string? GlobalRecordIdColumn);
+
+/// <summary>The resolved code table of a legal-values field, in catalog spellings.</summary>
+/// <param name="Table">The code table, matched from <c>metaFields.SourceTableName</c>.</param>
+/// <param name="Column">The displayed and stored column, matched from <c>metaFields.TextColumnName</c>.</param>
+/// <param name="SqlTypeName">The column's base system type name, or empty when the catalog reports none.</param>
+internal sealed record CodeTableRef(string Table, string Column, string SqlTypeName);
+
+/// <summary>The outcome of <see cref="PhysicalSchema.Resolve"/> for one form.</summary>
+/// <param name="Raw">The input metadata with every field's <see cref="RawField.Column"/> filled.</param>
+/// <param name="BaseTable">The base table's catalog spelling, or null when it is missing or ambiguous.</param>
+/// <param name="BaseColumns">
+/// The resolved base columns only, keyed by the <see cref="BaseColumnNames"/> constants, ignoring case.
+/// </param>
+/// <param name="Pages">One entry per <c>metaPages</c> row, in the order of <see cref="RawFormMetadata.Pages"/>.</param>
+/// <param name="CodeTables">The resolved code tables only, keyed by <c>metaFields.FieldId</c>.</param>
+/// <param name="Notes">
+/// The "Seeded schema" findings in a fixed order: base table, base columns, pages, fields, code tables.
+/// </param>
+internal sealed record SchemaResolution(
+    RawFormMetadata Raw,
+    string? BaseTable,
+    IReadOnlyDictionary<string, PhysicalColumn> BaseColumns,
+    IReadOnlyList<ResolvedPage> Pages,
+    IReadOnlyDictionary<int, CodeTableRef> CodeTables,
+    IReadOnlyList<MetadataNote> Notes);
+
+/// <summary>
+/// Maps the metadata names of one form to the catalog spellings of real objects of schema <c>dbo</c>: the
+/// only place a metadata name becomes a table or column name that a statement may use.
+/// </summary>
+/// <remarks>
+/// <para>
+/// The catalog is read whole and matched in memory, first ordinally and then ignoring case, so the
+/// database collation never decides a match: the metadata spelling <c>LooseStoolsPerDay</c> finds the column
+/// <c>loosestoolsperday</c> under any collation. Legacy <c>SqlDatabase.TableExists</c> compared names in SQL
+/// (<c>O.Name = @Name</c>), so the collation decided.
+/// </para>
+/// <para>
+/// A missing or ambiguous object never throws here: it becomes a <see cref="ColumnStatus"/>, a null entry
+/// and a note, and the consumers decide what it costs (a 500 for the base table, an unsupported field for a
+/// column). Field typing is not decided here; <c>FieldTypeMapper</c> reads the filled column later.
+/// Notes name objects only, never a record value.
+/// </para>
+/// </remarks>
+internal static class PhysicalSchema
+{
+    // A schema name is a sysname, which is nvarchar(128).
+    private const int SysnameLength = 128;
+
+    private const string SchemaParameter = "schema";
+
+    // No filter on a table or column name, and ordered by ids only, so collation plays no part.
+    // Joining sys.types on user_type_id = system_type_id yields the base system type of an alias type.
+    private const string CatalogQuery =
+        """
+        SELECT t.[name] AS [TableName], c.[name] AS [ColumnName], ty.[name] AS [TypeName], c.[max_length] AS [MaxLength]
+        FROM sys.tables AS t
+        LEFT JOIN sys.columns AS c ON c.[object_id] = t.[object_id]
+        LEFT JOIN sys.types AS ty ON ty.[user_type_id] = c.[system_type_id]
+        WHERE t.[schema_id] = SCHEMA_ID(@schema)
+        ORDER BY t.[object_id], c.[column_id]
+        """;
+
+    private static readonly PhysicalColumn NoPageTableColumn = new(ColumnStatus.NoPageTable, null, null, null);
+
+    private static readonly PhysicalColumn AmbiguousColumn = new(ColumnStatus.Ambiguous, null, null, null);
+
+    private static readonly Func<CatalogTable, string> TableNameOf = static table => table.Name;
+
+    private static readonly Func<CatalogColumn, string> ColumnNameOf = static column => column.Name;
+
+    /// <summary>
+    /// Reads every table of schema <c>dbo</c> with its columns and their types, in one parameterised query.
+    /// </summary>
+    /// <param name="runner">The call's runner, which carries its transaction, timeout and cancellation token.</param>
+    /// <returns>The catalog rows, ordered by table id, then column id.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="runner"/> is null.</exception>
+    internal static async Task<IReadOnlyList<CatalogRow>> ReadCatalogAsync(SqlCommandRunner runner)
+    {
+        ArgumentNullException.ThrowIfNull(runner);
+
+        var parameters = new DbParameters().AddText(SchemaParameter, SqlIdentifier.Schema, SysnameLength);
+        var rows = await runner.QueryAsync<CatalogRowData>(CatalogQuery, parameters);
+
+        var catalog = new CatalogRow[rows.Count];
+        for (var i = 0; i < rows.Count; i++)
+        {
+            var row = rows[i];
+            catalog[i] = new CatalogRow(row.TableName, row.ColumnName, row.TypeName, row.MaxLength);
+        }
+
+        return Array.AsReadOnly(catalog);
+    }
+
+    /// <summary>
+    /// Resolves the base table, its key and stamp columns, every page table, every field's column and every
+    /// code table of one form against the catalog rows. Pure and deterministic; it does no I/O.
+    /// </summary>
+    /// <remarks>
+    /// <list type="bullet">
+    /// <item><description>A name resolves to the catalog spelling of the one candidate equal to it ordinally,
+    /// or, when none is, of the one candidate equal to it ignoring case. Two or more candidates on the step
+    /// that decides are an ambiguity, which only a case-sensitive collation allows; the object is treated as
+    /// missing and noted.</description></item>
+    /// <item><description>The base table is <c>metaViews.Name</c>; a page table is <c>metaViews.Name</c>
+    /// followed by <c>metaPages.PageId</c>, never <c>metaFields.DataTableName</c>, which holds the base-table
+    /// name in the seeded metadata.</description></item>
+    /// <item><description>A field without a page (a system row) gets
+    /// <see cref="ColumnStatus.NotApplicable"/>; a field whose page has no usable table gets
+    /// <see cref="ColumnStatus.NoPageTable"/>; otherwise its name is matched among its page table's columns.
+    /// A plain missing column is not noted, because labels and groups have none by design.</description></item>
+    /// </list>
+    /// </remarks>
+    /// <param name="catalog">The rows <see cref="ReadCatalogAsync"/> returned, or synthetic rows of that shape.</param>
+    /// <param name="raw">The form's metadata; the incoming <see cref="RawField.Column"/> values are ignored.</param>
+    /// <returns>The resolution, with every field's column filled.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="catalog"/> or <paramref name="raw"/> is null.</exception>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="raw"/> lacks its view or a list, or a list or the catalog holds a null entry.
+    /// </exception>
+    internal static SchemaResolution Resolve(IReadOnlyList<CatalogRow> catalog, RawFormMetadata raw)
+    {
+        ArgumentNullException.ThrowIfNull(catalog);
+        ArgumentNullException.ThrowIfNull(raw);
+        if (raw.View is null || raw.Pages is null || raw.Fields is null)
+        {
+            throw new ArgumentException("The metadata must hold a view, a page list and a field list.", nameof(raw));
+        }
+
+        if (raw.Pages.Any(page => page is null) || raw.Fields.Any(field => field is null))
+        {
+            throw new ArgumentException("The page and field lists must not hold a null entry.", nameof(raw));
+        }
+
+        var tables = IndexCatalog(catalog);
+        var notes = new NoteList(raw.View.Name);
+
+        var baseEntry = ResolveBaseTable(tables, raw.View.Name, notes);
+        var baseColumns = new Dictionary<string, PhysicalColumn>(StringComparer.OrdinalIgnoreCase);
+        if (baseEntry is not null)
+        {
+            ResolveBaseColumns(baseEntry, baseColumns, notes);
+        }
+
+        var pageTables = new Dictionary<int, CatalogTable>();
+        var pages = ResolvePages(tables, raw, pageTables, notes);
+        var fields = ResolveFields(raw.Fields, pageTables, notes);
+        var codeTables = ResolveCodeTables(tables, fields, notes);
+
+        return new SchemaResolution(
+            raw with { Fields = Array.AsReadOnly(fields) },
+            baseEntry?.Name,
+            new ReadOnlyDictionary<string, PhysicalColumn>(baseColumns),
+            Array.AsReadOnly(pages),
+            new ReadOnlyDictionary<int, CodeTableRef>(codeTables),
+            notes.ToReadOnly());
+    }
+
+    private static CatalogTable? ResolveBaseTable(IReadOnlyList<CatalogTable> tables, string formName, NoteList notes)
+    {
+        var match = Match(tables, formName, TableNameOf);
+        switch (match)
+        {
+            case { Value: { } table }:
+                return table;
+
+            case { Kind: MatchKind.Ambiguous }:
+                notes.Add(null, $"Base table {formName} is ambiguous ignoring case; the form cannot be read.");
+                return null;
+
+            default:
+                notes.Add(null, $"Base table {formName} was not found in schema dbo; the form cannot be read.");
+                return null;
+        }
+    }
+
+    private static void ResolveBaseColumns(
+        CatalogTable baseTable, Dictionary<string, PhysicalColumn> baseColumns, NoteList notes)
+    {
+        foreach (var name in BaseColumnNames.Required)
+        {
+            var column = ResolveBaseColumn(baseTable, name, "the form cannot be read", notes);
+            if (column is null)
+            {
+                continue;
+            }
+
+            baseColumns.Add(name, column);
+            if (name == BaseColumnNames.RecStatus
+                && !string.Equals(column.SqlTypeName, "smallint", StringComparison.OrdinalIgnoreCase))
+            {
+                var type = column.SqlTypeName ?? "of an unreported type";
+                notes.Add(
+                    null,
+                    $"Column {column.CatalogName} of base table {baseTable.Name} is {type}, not smallint; "
+                    + "it is kept and read as an integer.");
+            }
+        }
+
+        foreach (var name in BaseColumnNames.Stamps)
+        {
+            var column = ResolveBaseColumn(baseTable, name, "that stamp is not written", notes);
+            if (column is not null)
+            {
+                baseColumns.Add(name, column);
+            }
+        }
+    }
+
+    private static PhysicalColumn? ResolveBaseColumn(
+        CatalogTable baseTable, string name, string consequence, NoteList notes)
+    {
+        var match = Match(baseTable.Columns, name, ColumnNameOf);
+        switch (match)
+        {
+            case { Value: { } column }:
+                return Resolved(column);
+
+            case { Kind: MatchKind.Ambiguous }:
+                notes.Add(
+                    null, $"Column {name} of base table {baseTable.Name} is ambiguous ignoring case; {consequence}.");
+                return null;
+
+            default:
+                notes.Add(null, $"Base table {baseTable.Name} has no {name} column; {consequence}.");
+                return null;
+        }
+    }
+
+    private static ResolvedPage[] ResolvePages(
+        IReadOnlyList<CatalogTable> tables,
+        RawFormMetadata raw,
+        Dictionary<int, CatalogTable> pageTables,
+        NoteList notes)
+    {
+        var pages = new ResolvedPage[raw.Pages.Count];
+        for (var i = 0; i < pages.Length; i++)
+        {
+            var page = raw.Pages[i];
+            var pageId = page.PageId.ToString(CultureInfo.InvariantCulture);
+            var expected = raw.View.Name + pageId;
+            const string LeftOut = "the page is left out of reads and writes";
+
+            pages[i] = new ResolvedPage(page.PageId, page.Position, null, null);
+            switch (Match(tables, expected, TableNameOf))
+            {
+                case { Value: { } table }:
+                    switch (Match(table.Columns, BaseColumnNames.GlobalRecordId, ColumnNameOf))
+                    {
+                        case { Value: { } key }:
+                            pages[i] = new ResolvedPage(page.PageId, page.Position, table.Name, key.Name);
+                            pageTables.TryAdd(page.PageId, table);
+                            break;
+
+                        case { Kind: MatchKind.Ambiguous }:
+                            notes.Add(
+                                null,
+                                $"Column GlobalRecordId of page table {table.Name} is ambiguous ignoring case; "
+                                + $"{LeftOut}.");
+                            break;
+
+                        default:
+                            notes.Add(null, $"Page table {table.Name} has no GlobalRecordId column; {LeftOut}.");
+                            break;
+                    }
+
+                    break;
+
+                case { Kind: MatchKind.Ambiguous }:
+                    notes.Add(
+                        null,
+                        $"Page table {expected} for page {pageId} is ambiguous ignoring case; {LeftOut}.");
+                    break;
+
+                default:
+                    notes.Add(null, $"Page table {expected} for page {pageId} was not found in schema dbo; {LeftOut}.");
+                    break;
+            }
+        }
+
+        return pages;
+    }
+
+    private static RawField[] ResolveFields(
+        IReadOnlyList<RawField> rawFields, Dictionary<int, CatalogTable> pageTables, NoteList notes)
+    {
+        var fields = new RawField[rawFields.Count];
+        for (var i = 0; i < fields.Length; i++)
+        {
+            var field = rawFields[i];
+
+            PhysicalColumn column;
+            if (field.PageId is not int pageId)
+            {
+                column = PhysicalColumn.NotApplicable;
+            }
+            else if (!pageTables.TryGetValue(pageId, out var table))
+            {
+                column = NoPageTableColumn;
+            }
+            else
+            {
+                switch (Match(table.Columns, field.Name, ColumnNameOf))
+                {
+                    case { Value: { } match }:
+                        column = Resolved(match);
+                        break;
+
+                    case { Kind: MatchKind.Ambiguous }:
+                        column = AmbiguousColumn;
+                        notes.Add(
+                            field.Name,
+                            $"Column {field.Name} of page table {table.Name} is ambiguous ignoring case; "
+                            + "it is left unresolved.");
+                        break;
+
+                    default:
+                        column = PhysicalColumn.Missing;
+                        break;
+                }
+            }
+
+            fields[i] = field with { Column = column };
+        }
+
+        return fields;
+    }
+
+    private static Dictionary<int, CodeTableRef> ResolveCodeTables(
+        IReadOnlyList<CatalogTable> tables, RawField[] fields, NoteList notes)
+    {
+        const string NotRead = "its option list is not read";
+        var codeTables = new Dictionary<int, CodeTableRef>();
+        foreach (var field in fields)
+        {
+            if (string.IsNullOrWhiteSpace(field.SourceTableName) || string.IsNullOrWhiteSpace(field.TextColumnName))
+            {
+                continue;
+            }
+
+            // A plain missing code table is noted by the metadata reader, and only for legal-values fields,
+            // the one type whose behaviour it changes.
+            switch (Match(tables, field.SourceTableName, TableNameOf))
+            {
+                case { Value: { } table }:
+                    switch (Match(table.Columns, field.TextColumnName, ColumnNameOf))
+                    {
+                        case { Value: { } column }:
+                            var reference = new CodeTableRef(table.Name, column.Name, column.TypeName ?? string.Empty);
+                            codeTables.TryAdd(field.FieldId, reference);
+                            break;
+
+                        case { Kind: MatchKind.Ambiguous }:
+                            notes.Add(
+                                field.Name,
+                                $"Column {field.TextColumnName} of code table {table.Name} for {field.Name} "
+                                + $"is ambiguous ignoring case; {NotRead}.");
+                            break;
+                    }
+
+                    break;
+
+                case { Kind: MatchKind.Ambiguous }:
+                    notes.Add(
+                        field.Name,
+                        $"Code table {field.SourceTableName} of {field.Name} is ambiguous ignoring case; {NotRead}.");
+                    break;
+            }
+        }
+
+        return codeTables;
+    }
+
+
+    // Groups the rows by table, ordinally, keeping the catalog order of tables and of their columns.
+    private static CatalogTable[] IndexCatalog(IReadOnlyList<CatalogRow> catalog)
+    {
+        var columnsByTable = new Dictionary<string, List<CatalogColumn>>(StringComparer.Ordinal);
+        var tableOrder = new List<string>();
+        foreach (var row in catalog)
+        {
+            if (row is null)
+            {
+                throw new ArgumentException("The catalog must not hold a null row.", nameof(catalog));
+            }
+
+            if (string.IsNullOrEmpty(row.TableName))
+            {
+                continue;
+            }
+
+            if (!columnsByTable.TryGetValue(row.TableName, out var columns))
+            {
+                columns = [];
+                columnsByTable.Add(row.TableName, columns);
+                tableOrder.Add(row.TableName);
+            }
+
+            if (!string.IsNullOrEmpty(row.ColumnName))
+            {
+                columns.Add(new CatalogColumn(row.ColumnName, row.TypeName, row.MaxLength));
+            }
+        }
+
+        return tableOrder
+            .Select(name => new CatalogTable(name, columnsByTable[name].AsReadOnly()))
+            .ToArray();
+    }
+
+    // The one matching rule for tables, columns and code tables: the ordinal candidates decide when there are
+    // any, otherwise the case-insensitive ones; exactly one candidate resolves, more than one is ambiguous.
+    private static NameMatch<T> Match<T>(IReadOnlyList<T> candidates, string? name, Func<T, string> nameOf)
+        where T : class
+    {
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return default;
+        }
+
+        var match = Count(candidates, name, nameOf, StringComparison.Ordinal);
+        if (match.Kind == MatchKind.Missing)
+        {
+            match = Count(candidates, name, nameOf, StringComparison.OrdinalIgnoreCase);
+        }
+
+        return match;
+    }
+
+    private static NameMatch<T> Count<T>(
+        IReadOnlyList<T> candidates, string name, Func<T, string> nameOf, StringComparison comparison)
+        where T : class
+    {
+        T? first = null;
+        var count = 0;
+        foreach (var candidate in candidates)
+        {
+            if (string.Equals(nameOf(candidate), name, comparison))
+            {
+                first ??= candidate;
+                count++;
+            }
+        }
+
+        return count switch
+        {
+            0 => default,
+            1 => new NameMatch<T>(MatchKind.Resolved, first),
+            _ => new NameMatch<T>(MatchKind.Ambiguous, null),
+        };
+    }
+
+    private static PhysicalColumn Resolved(CatalogColumn column) =>
+        new(ColumnStatus.Resolved, column.Name, column.TypeName, CharacterCapacity(column.TypeName, column.MaxLength));
+
+    // The capacity in characters: sys.columns.max_length counts bytes, two per character for the national types;
+    // -1 marks an unbounded column (the (max) types, and ntext and text, which report a 16-byte pointer).
+    private static int? CharacterCapacity(string? typeName, short? maxLength)
+    {
+        if (IsType(typeName, "nchar") || IsType(typeName, "nvarchar"))
+        {
+            return maxLength switch
+            {
+                -1 => -1,
+                short bytes => bytes / 2,
+                null => null,
+            };
+        }
+
+        if (IsType(typeName, "char") || IsType(typeName, "varchar"))
+        {
+            return maxLength switch
+            {
+                -1 => -1,
+                short bytes => bytes,
+                null => null,
+            };
+        }
+
+        return IsType(typeName, "ntext") || IsType(typeName, "text") ? -1 : null;
+    }
+
+    private static bool IsType(string? typeName, string expected) =>
+        string.Equals(typeName, expected, StringComparison.OrdinalIgnoreCase);
+
+    private enum MatchKind
+    {
+        Missing,
+        Resolved,
+        Ambiguous,
+    }
+
+    // Value is set exactly when Kind is Resolved; the default is a miss.
+    private readonly record struct NameMatch<T>(MatchKind Kind, T? Value)
+        where T : class;
+
+    private sealed record CatalogColumn(string Name, string? TypeName, short? MaxLength);
+
+    private sealed record CatalogTable(string Name, IReadOnlyList<CatalogColumn> Columns);
+
+    // Dapper binds settable properties by column name, whatever the SQL type's exact CLR mapping.
+    private sealed class CatalogRowData
+    {
+        public string TableName { get; set; } = string.Empty;
+
+        public string? ColumnName { get; set; }
+
+        public string? TypeName { get; set; }
+
+        public short? MaxLength { get; set; }
+    }
+
+    // Collects the "Seeded schema" findings of one form in the order they are found.
+    private sealed class NoteList(string formName)
+    {
+        private readonly List<MetadataNote> _notes = [];
+
+        public void Add(string? field, string message) =>
+            _notes.Add(new MetadataNote(MetadataNote.SeededSchema, formName, field, message));
+
+        public IReadOnlyList<MetadataNote> ToReadOnly() => _notes.AsReadOnly();
+    }
+}
+

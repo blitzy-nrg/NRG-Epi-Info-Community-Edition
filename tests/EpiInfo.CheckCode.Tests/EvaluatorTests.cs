@@ -1,0 +1,1051 @@
+using System.Globalization;
+using EpiInfo.CheckCode.Evaluation;
+using EpiInfo.Domain.Contracts;
+using Xunit;
+
+namespace EpiInfo.CheckCode.Tests;
+
+/// <summary>
+/// Tests of <see cref="Evaluator"/>, directly through <see cref="Evaluator.CompareEquals"/> and through
+/// <see cref="CheckCodeInterpreter.Run"/>: the eight branches of the legacy <c>=</c> comparison in legacy order
+/// (<c>Epi.Core.EnterInterpreter/Rules/Rule_CompareExp.cs</c> L73-230, with the Boolean words of
+/// <c>EnterRule.cs</c> L64-85), the invariant culture that replaces legacy's workstation culture, <c>NOT</c> and
+/// <c>AND</c> (<c>Rule_AndExp.cs</c>), the literals of <c>Rule_Value.cs</c> L74-82, the effect rules of every
+/// supported command, identifier resolution, event selection and runtime errors. Every case is database-free.
+/// </summary>
+/// <remarks>
+/// Values carry the CLR types of the column families (<see cref="string"/>, <see cref="double"/>,
+/// <see cref="bool"/>, <see cref="DateTime"/>, <see cref="short"/>) or null, as the API passes them; <c>YEARS</c>
+/// yields an <see cref="int"/>.
+/// </remarks>
+public sealed class EvaluatorTests
+{
+    private const string FormName = "Synthetic";
+    private const string EventField = "T";
+
+    // Run wraps its body in "Field T" and "After" lines, so body line n is program line n + 2.
+    private const int BodyLineOffset = 2;
+
+    private const string FeverWarning =
+        "Warning: A fever temperature has been entered, but 'fever' was not selected as a symptom.";
+
+    private const string SampleGuid = "0f8fad5b-d9cb-469f-a165-70867728950e";
+
+    // The invariant text of 2011-01-15, which de-DE writes as "15.01.2011 00:00:00".
+    private const string InvariantDateText = "01/15/2011 00:00:00";
+
+    // The CaseReport Sex block of testdata/sql/03_forms.sql (metaViews.CheckCode, L31-41), line for line.
+    private static readonly string SexProgram = string.Join(
+        "\n",
+        "Field Sex",
+        "\tAfter",
+        "\t\t//add code here",
+        "\t\tIF Sex = \"1\" THEN",
+        "\t\t\tENABLE Pregnant",
+        "\t\tELSE",
+        "\t\t\tDISABLE Pregnant",
+        "\t\t\tCLEAR Pregnant",
+        "\t\tEND-IF",
+        "\tEnd-After",
+        "End-Field");
+
+    // The FoodHistory DOB block of testdata/sql/03_forms.sql (metaViews.CheckCode, L55-62), line for line.
+    private static readonly string DobProgram = string.Join(
+        "\n",
+        "Field DOB",
+        "\tAfter",
+        "\t\t// Assigns the difference in years between the value entered into DOB and the value",
+        "\t\t// entered into DateOfInterview to the AGE field. This acts as an automatic age",
+        "\t\t// calculator during data entry.",
+        "\t\tASSIGN AGE = YEARS(DOB, DateofInterview)",
+        "\tEnd-After",
+        "End-Field");
+
+    // The FoodHistory Asian block of testdata/sql/03_forms.sql (metaViews.CheckCode, L76-85), line for line.
+    private static readonly string AsianProgram = string.Join(
+        "\n",
+        "Field Asian",
+        "\tClick",
+        "\t\tASSIGN Black = (-)",
+        "\t\tASSIGN AmericanIndianAlaskanNative = (-)",
+        "\t\tASSIGN NativeHawaiianOtherPacificIslander = (-)",
+        "\t\tASSIGN White = (-)",
+        "\t\tASSIGN Multiracial = (-)",
+        "\t\tASSIGN UnknownOther = (-)",
+        "\tEnd-Click",
+        "End-Field");
+
+    // The FoodHistory FeverTemp block of testdata/sql/03_forms.sql (metaViews.CheckCode, L150-159), line for line,
+    // with the SQL '' written as '.
+    private static readonly string FeverTempProgram = string.Join(
+        "\n",
+        "Field FeverTemp",
+        "\tAfter",
+        "\t\t// if the fever temperature field has been filled in and the fever checkbox is unchecked,",
+        "\t\t// prompt the user that there might be a problem.",
+        "\t\tIF NOT FeverTemp = (.) AND Fever = (-) THEN",
+        "\t\t\tDIALOG \"" + FeverWarning + "\"",
+        "\t\tEND-IF",
+        "\tEnd-After",
+        "End-Field");
+
+    // One Field T block with all three sections, each enabling a different field.
+    private static readonly string ThreeSectionProgram = string.Join(
+        "\n",
+        "Field T",
+        "\tBefore",
+        "\t\tENABLE A",
+        "\tEnd-Before",
+        "\tAfter",
+        "\t\tENABLE B",
+        "\tEnd-After",
+        "\tClick",
+        "\t\tENABLE C",
+        "\tEnd-Click",
+        "End-Field");
+
+    // ---------------------------------------------------------------------------------------------------------
+    // The = branches, direct, in legacy order.
+    // ---------------------------------------------------------------------------------------------------------
+
+    /// <summary>Branch 1 (L73-76): both operands empty, where empty is null or an empty text.</summary>
+    [Theory]
+    [InlineData(null, null)]
+    [InlineData("", null)]
+    [InlineData(null, "")]
+    [InlineData("", "")]
+    public void BothEmptyOperandsAreEqual(object? left, object? right) =>
+        Assert.True(Evaluator.CompareEquals(left, right));
+
+    /// <summary>Legacy <c>Util.IsEmpty</c> also treats <see cref="DBNull"/> as empty.</summary>
+    [Fact]
+    public void DbNullIsEmpty()
+    {
+        Assert.True(Evaluator.CompareEquals(DBNull.Value, null));
+        Assert.True(Evaluator.CompareEquals("", DBNull.Value));
+        Assert.False(Evaluator.CompareEquals(DBNull.Value, "a"));
+    }
+
+    /// <summary>
+    /// Branch 2 (L81-91): exactly one operand empty. <c>false</c> is not empty, so an unchecked box never equals a
+    /// missing value.
+    /// </summary>
+    [Theory]
+    [InlineData("a", null)]
+    [InlineData(null, 5.0)]
+    [InlineData(false, null)]
+    [InlineData(null, false)]
+    [InlineData("", false)]
+    [InlineData(0.0, "")]
+    public void ExactlyOneEmptyOperandIsNotEqual(object? left, object? right) =>
+        Assert.False(Evaluator.CompareEquals(left, right));
+
+    /// <summary>
+    /// Branch 3 (L111-115): two numbers of any numeric type compare as <see cref="double"/>; <c>YEARS</c> yields an
+    /// <see cref="int"/>, a number column a <see cref="double"/> and an option column a <see cref="short"/>.
+    /// </summary>
+    [Theory]
+    [InlineData(25, 25.0, true)]
+    [InlineData((short)2, 2.0, true)]
+    [InlineData(2.0, (short)2, true)]
+    [InlineData(25, (short)25, true)]
+    [InlineData(1.5, 2.0, false)]
+    [InlineData(1, 1.5, false)]
+    public void NumbersCompareAsDouble(object left, object right, bool expected) =>
+        Assert.Equal(expected, Evaluator.CompareEquals(left, right));
+
+    /// <summary>
+    /// Branch 4 (L117-122): with a Boolean on the right and a non-empty left of another type, legacy computes
+    /// <c>right == !IsEmpty(left)</c>, so the result is the right value itself and the left text is never read:
+    /// <c>"abc" = (-)</c> and <c>5 = (-)</c> are false, and even <c>"no" = true</c> is true.
+    /// </summary>
+    [Theory]
+    [InlineData("abc", false, false)]
+    [InlineData(5.0, false, false)]
+    [InlineData("abc", true, true)]
+    [InlineData(5.0, true, true)]
+    [InlineData("no", true, true)]
+    [InlineData("yes", false, false)]
+    public void BooleanOnTheRightIsTheResult(object left, bool right, bool expected) =>
+        Assert.Equal(expected, Evaluator.CompareEquals(left, right));
+
+    /// <summary>
+    /// Branch 5 (L123-175): text that parses as a number against a number, in either order, compares numerically.
+    /// The text is parsed with the invariant culture, so the exponent form and surrounding spaces are accepted.
+    /// </summary>
+    [Theory]
+    [InlineData("5", 5.0, true)]
+    [InlineData(5.0, "5", true)]
+    [InlineData("5.0", 5.0, true)]
+    [InlineData("6", 5.0, false)]
+    [InlineData(5.0, "6", false)]
+    [InlineData("1e1", 10.0, true)]
+    [InlineData("2", (short)2, true)]
+    [InlineData((short)3, " 3 ", true)]
+    [InlineData(25, "25", true)]
+    public void NumericTextAgainstANumberComparesNumerically(object left, object right, bool expected) =>
+        Assert.Equal(expected, Evaluator.CompareEquals(left, right));
+
+    /// <summary>
+    /// Branch 6 (L176-190): a Boolean on the left reads the right text as a Boolean word, ignoring case:
+    /// <c>(+) YES Y TRUE T</c> are true and <c>(-) NO N FALSE F</c> are false (<c>EnterRule.cs</c> L64-85).
+    /// </summary>
+    [Theory]
+    [InlineData(true, "YES", true)]
+    [InlineData(true, "y", true)]
+    [InlineData(true, "TRUE", true)]
+    [InlineData(true, "t", true)]
+    [InlineData(true, "(+)", true)]
+    [InlineData(false, "NO", true)]
+    [InlineData(false, "n", true)]
+    [InlineData(false, "False", true)]
+    [InlineData(false, "f", true)]
+    [InlineData(false, "(-)", true)]
+    [InlineData(true, "no", false)]
+    [InlineData(false, "Yes", false)]
+    [InlineData(true, "(-)", false)]
+    [InlineData(false, "T", false)]
+    public void BooleanOnTheLeftReadsTheTextAsABooleanWord(bool left, string right, bool expected) =>
+        Assert.Equal(expected, Evaluator.CompareEquals(left, right));
+
+    /// <summary>
+    /// Branch 6 with text that is no Boolean word: legacy threw, and the evaluator documents a
+    /// <see cref="CheckCodeRuntimeException"/>. The words are matched untrimmed, so <c>" yes"</c> is no word, and a
+    /// number on the right is read through its text. The message never quotes the value.
+    /// </summary>
+    [Theory]
+    [InlineData("maybe")]
+    [InlineData("1")]
+    [InlineData(" yes")]
+    [InlineData(1.0)]
+    public void BooleanOnTheLeftAgainstOtherDataIsARuntimeError(object right)
+    {
+        CheckCodeRuntimeException exception =
+            Assert.Throws<CheckCodeRuntimeException>(() => Evaluator.CompareEquals(true, right));
+
+        Assert.False(string.IsNullOrWhiteSpace(exception.Message));
+        Assert.DoesNotContain(
+            Convert.ToString(right, CultureInfo.InvariantCulture)!,
+            exception.Message,
+            StringComparison.Ordinal);
+    }
+
+    /// <summary>Different types that no earlier branch settles: texts that branch 7 compares.</summary>
+    public static TheoryData<object, object, bool> OtherDifferentTypes => new()
+    {
+        { Guid.Parse(SampleGuid), SampleGuid.ToUpperInvariant(), true },
+        { Guid.Parse(SampleGuid), SampleGuid.ToUpperInvariant() + " ", false },
+        { 5.0, "five", false },
+        { new DateTime(2011, 1, 15), InvariantDateText, true },
+        { new DateTime(2011, 1, 15), "2011-01-15", false },
+        { 'i', "I", true },
+    };
+
+    /// <summary>
+    /// Branch 7 (L191-218): other different types compare their invariant texts ignoring case and untrimmed, so a
+    /// trailing space makes texts that differ only by case unequal.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(OtherDifferentTypes))]
+    public void OtherDifferentTypesCompareTheirTextsUntrimmedIgnoringCase(object left, object right, bool expected) =>
+        Assert.Equal(expected, Evaluator.CompareEquals(left, right));
+
+    /// <summary>Values of one type that branch 8 compares.</summary>
+    public static TheoryData<object, object, bool> SameTypeValues => new()
+    {
+        { " 1 ", "1", true },
+        { "a", "A", true },
+        { "a ", "A", true },
+        { "a", "b", false },
+        { false, false, true },
+        { true, true, true },
+        { true, false, false },
+        { new DateTime(2011, 1, 1), new DateTime(2011, 1, 1), true },
+        { new DateTime(2011, 1, 1), new DateTime(2011, 1, 2), false },
+        { new object(), new object(), true },
+    };
+
+    /// <summary>
+    /// Branch 8 (L220-230): two strings compare trimmed and ignoring case; other values compare with
+    /// <see cref="IComparable"/>, so <c>Fever = (-)</c> holds for an unchecked box; two values that are not
+    /// comparable are equal, because legacy left its comparison result at 0.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(SameTypeValues))]
+    public void SameTypesCompareTrimmedTextOrByComparable(object left, object right, bool expected) =>
+        Assert.Equal(expected, Evaluator.CompareEquals(left, right));
+
+    // ---------------------------------------------------------------------------------------------------------
+    // The invariant culture, a forced deviation from legacy's workstation culture.
+    // ---------------------------------------------------------------------------------------------------------
+
+    /// <summary>
+    /// Every text conversion and comparison uses the invariant culture, whatever the server's current culture:
+    /// branch 8 casing, branch 7 casing and formatting, and branch 5 number parsing.
+    /// </summary>
+    [Theory]
+    [InlineData("tr-TR")]
+    [InlineData("de-DE")]
+    [InlineData("en-US")]
+    public void ComparisonsIgnoreTheCurrentCulture(string cultureName) =>
+        InCulture(cultureName, () =>
+        {
+            Assert.True(Evaluator.CompareEquals("file", "FILE"));
+            Assert.True(Evaluator.CompareEquals('i', "I"));
+            Assert.True(Evaluator.CompareEquals(Guid.Parse(SampleGuid), SampleGuid.ToUpperInvariant()));
+            Assert.False(Evaluator.CompareEquals(Guid.Parse(SampleGuid), SampleGuid.ToUpperInvariant() + " "));
+            Assert.True(Evaluator.CompareEquals(new DateTime(2011, 1, 15), InvariantDateText));
+            Assert.True(Evaluator.CompareEquals("1.5", 1.5));
+        });
+
+    /// <summary>
+    /// Under tr-TR the dotted and dotless i are different letters, so legacy's
+    /// <c>StringComparer.CurrentCultureIgnoreCase</c> would find <c>"file"</c> and <c>"FILE"</c> unequal.
+    /// </summary>
+    [Fact]
+    public void TurkishCasingDoesNotChangeTheResult() =>
+        InCulture("tr-TR", () =>
+        {
+            Assert.NotEqual(0, StringComparer.CurrentCultureIgnoreCase.Compare("file", "FILE"));
+
+            Assert.True(Evaluator.CompareEquals("file", "FILE"));
+            Assert.True(Evaluator.CompareEquals("FILE", "file"));
+            Assert.True(Evaluator.CompareEquals('i', "I"));
+        });
+
+    /// <summary>
+    /// Under de-DE a date is written <c>15.01.2011 00:00:00</c> and <c>.</c> separates thousands, so legacy's
+    /// workstation conversions would turn the branch 7 date text and the branch 5 number <c>"1.5"</c> into other
+    /// values.
+    /// </summary>
+    [Fact]
+    public void GermanFormattingDoesNotChangeTheResult() =>
+        InCulture("de-DE", () =>
+        {
+            var date = new DateTime(2011, 1, 15);
+            Assert.NotEqual(InvariantDateText, date.ToString(CultureInfo.CurrentCulture));
+            Assert.NotEqual(1.5, double.Parse("1.5", CultureInfo.CurrentCulture));
+
+            Assert.True(Evaluator.CompareEquals(date, InvariantDateText));
+            Assert.True(Evaluator.CompareEquals("1.5", 1.5));
+            Assert.False(Evaluator.CompareEquals("1,5", 1.5));
+        });
+
+    // ---------------------------------------------------------------------------------------------------------
+    // The = branches through programs.
+    // ---------------------------------------------------------------------------------------------------------
+
+    /// <summary>One representative pair per branch, with the result the branch gives.</summary>
+    public static TheoryData<object?, object?, bool> BranchRepresentatives => new()
+    {
+        { null, null, true },
+        { "a", null, false },
+        { null, false, false },
+        { (short)2, 2.0, true },
+        { 5.0, true, true },
+        { "abc", false, false },
+        { "5", 5.0, true },
+        { 5.0, "6", false },
+        { true, "YES", true },
+        { false, "Yes", false },
+        { new DateTime(2011, 1, 15), InvariantDateText, true },
+        { 5.0, "five", false },
+        { " 1 ", "1", true },
+        { false, false, true },
+        { new DateTime(2011, 1, 1), new DateTime(2011, 1, 2), false },
+    };
+
+    /// <summary>An <c>IF</c> runs its THEN statements exactly when the comparison of its two fields holds.</summary>
+    [Theory]
+    [MemberData(nameof(BranchRepresentatives))]
+    public void IfFollowsTheComparisonOfTwoFields(object? a, object? b, bool expected)
+    {
+        FieldEventResponse response = Run("IF A = B THEN ENABLE X END-IF", ("A", a), ("B", b), ("X", null));
+
+        Assert.Equal(expected, Evaluator.CompareEquals(a, b));
+        Assert.Equal(expected ? new[] { "X" } : Array.Empty<string>(), response.Enabled);
+        Assert.Empty(response.Disabled);
+        Assert.Empty(response.Diagnostics);
+    }
+
+    /// <summary>
+    /// <c>(-)</c> is false: it matches an unchecked box, not a checked one, and not a missing value (branch 2).
+    /// </summary>
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(null, false)]
+    public void FalseLiteralMatchesOnlyAnUncheckedBox(object? fever, bool enabled)
+    {
+        FieldEventResponse response = Run("IF Fever = (-) THEN ENABLE X END-IF", ("Fever", fever), ("X", null));
+
+        Assert.Equal(enabled ? new[] { "X" } : Array.Empty<string>(), response.Enabled);
+        Assert.Empty(response.Diagnostics);
+    }
+
+    /// <summary>
+    /// Branch 4 through a field: <c>"abc" = (-)</c> and <c>5 = (-)</c> are false, because a filled value is not
+    /// false.
+    /// </summary>
+    [Theory]
+    [InlineData("abc")]
+    [InlineData(5.0)]
+    [InlineData((short)0)]
+    public void FalseLiteralNeverMatchesFilledTextOrNumbers(object value)
+    {
+        FieldEventResponse response = Run("IF S = (-) THEN ENABLE X END-IF", ("S", value), ("X", null));
+
+        Assert.Empty(response.Enabled);
+        Assert.Empty(response.Diagnostics);
+    }
+
+    /// <summary><c>(.)</c> is missing: it matches null and empty text, and never <c>false</c>.</summary>
+    [Theory]
+    [InlineData(null, true)]
+    [InlineData("", true)]
+    [InlineData(false, false)]
+    [InlineData("0", false)]
+    [InlineData(0.0, false)]
+    public void MissingLiteralMatchesOnlyEmptyValues(object? value, bool enabled)
+    {
+        FieldEventResponse response = Run("IF S = (.) THEN ENABLE X END-IF", ("S", value), ("X", null));
+
+        Assert.Equal(enabled ? new[] { "X" } : Array.Empty<string>(), response.Enabled);
+        Assert.Empty(response.Diagnostics);
+    }
+
+    /// <summary>
+    /// A Boolean compared with text that is no Boolean word is a runtime error: the IF is skipped with an error
+    /// diagnostic on its line, earlier effects are kept, and the section runs on.
+    /// </summary>
+    [Fact]
+    public void UnconvertibleBooleanTextSkipsTheIfAndTheSectionContinues()
+    {
+        FieldEventResponse response = Run(
+            Lines("ENABLE W", "IF Fever = \"maybe\" THEN", "ENABLE X", "END-IF", "ENABLE V"),
+            ("Fever", true),
+            ("W", null),
+            ("X", null),
+            ("V", null));
+
+        Assert.Equal(new[] { "W", "V" }, response.Enabled);
+        Assert.Empty(response.Disabled);
+        Diagnostic error = Assert.Single(response.Diagnostics);
+        AssertDiagnostic(error, DiagnosticSeverity.Error, BodyLine(2), "IF");
+        Assert.DoesNotContain("maybe", error.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>The same error raised on one line keeps the statements before and after it on that line.</summary>
+    [Fact]
+    public void UnconvertibleBooleanTextOnOneLineKeepsTheNeighbouringStatements()
+    {
+        FieldEventResponse response = Run(
+            "ENABLE W IF Fever = \"maybe\" THEN ENABLE X END-IF ENABLE V",
+            ("Fever", true),
+            ("W", null),
+            ("X", null),
+            ("V", null));
+
+        Assert.Equal(new[] { "W", "V" }, response.Enabled);
+        AssertDiagnostic(Assert.Single(response.Diagnostics), DiagnosticSeverity.Error, BodyLine(1), "IF");
+    }
+
+    // ---------------------------------------------------------------------------------------------------------
+    // NOT, AND and IF/ELSE.
+    // ---------------------------------------------------------------------------------------------------------
+
+    /// <summary><c>NOT</c> negates its comparison; a missing value is not "1", so its negation holds.</summary>
+    [Theory]
+    [InlineData("2", true)]
+    [InlineData("1", false)]
+    [InlineData(null, true)]
+    public void NotNegatesTheComparison(string? a, bool enabled)
+    {
+        FieldEventResponse response = Run("IF NOT A = \"1\" THEN ENABLE X END-IF", ("A", a), ("X", null));
+
+        Assert.Equal(enabled ? new[] { "X" } : Array.Empty<string>(), response.Enabled);
+        Assert.Empty(response.Diagnostics);
+    }
+
+    /// <summary><c>AND</c> holds only when both comparisons hold.</summary>
+    [Theory]
+    [InlineData("1", "2", true)]
+    [InlineData("1", "3", false)]
+    [InlineData("0", "2", false)]
+    [InlineData("0", "3", false)]
+    public void AndHoldsOnlyWhenBothComparisonsHold(string a, string b, bool enabled)
+    {
+        FieldEventResponse response =
+            Run("IF A = \"1\" AND B = \"2\" THEN ENABLE X END-IF", ("A", a), ("B", b), ("X", null));
+
+        Assert.Equal(enabled ? new[] { "X" } : Array.Empty<string>(), response.Enabled);
+        Assert.Empty(response.Diagnostics);
+    }
+
+    /// <summary>
+    /// <c>NOT</c> binds to one comparison, below <c>AND</c>: with <c>A = "2"</c> and <c>B = "3"</c>,
+    /// <c>NOT A = "1" AND B = "2"</c> is <c>true AND false</c>, where a <c>NOT</c> over the whole condition would
+    /// make it true.
+    /// </summary>
+    [Theory]
+    [InlineData("2", "2", true)]
+    [InlineData("2", "3", false)]
+    [InlineData("1", "2", false)]
+    [InlineData("1", "3", false)]
+    public void NotBindsToOneComparisonBelowAnd(string a, string b, bool enabled)
+    {
+        FieldEventResponse response =
+            Run("IF NOT A = \"1\" AND B = \"2\" THEN ENABLE X END-IF", ("A", a), ("B", b), ("X", null));
+
+        Assert.Equal(enabled ? new[] { "X" } : Array.Empty<string>(), response.Enabled);
+    }
+
+    /// <summary>
+    /// Legacy <c>AND</c> executed both operands before combining them, so a runtime error in the second comparison
+    /// skips the IF even when the first comparison is false.
+    /// </summary>
+    [Fact]
+    public void AndEvaluatesEveryComparison()
+    {
+        FieldEventResponse response = Run(
+            Lines("IF A = \"0\" AND Fever = \"maybe\" THEN", "ENABLE X", "END-IF", "ENABLE V"),
+            ("A", "1"),
+            ("Fever", true),
+            ("X", null),
+            ("V", null));
+
+        Assert.Equal(new[] { "V" }, response.Enabled);
+        AssertDiagnostic(Assert.Single(response.Diagnostics), DiagnosticSeverity.Error, BodyLine(1), "IF");
+    }
+
+    /// <summary>
+    /// The seeded FoodHistory <c>FeverTemp</c> block (EC-FEVER-01 to EC-FEVER-03): the dialog shows only when a
+    /// temperature is entered and the fever box is unchecked, with no title, and the event's own field is neither
+    /// assigned nor cleared.
+    /// </summary>
+    [Theory]
+    [InlineData(101.2, false, true)]
+    [InlineData(101.2, true, false)]
+    [InlineData(null, false, false)]
+    [InlineData(null, true, false)]
+    public void SeededFeverTemperatureBlockWarnsOnlyWithoutFever(object? feverTemp, bool fever, bool warns)
+    {
+        FieldEventResponse response = RunProgram(
+            FeverTempProgram,
+            "FieldAfter",
+            "FeverTemp",
+            ("FeverTemp", feverTemp),
+            ("Fever", fever));
+
+        if (warns)
+        {
+            DialogMessage dialog = Assert.Single(response.Dialogs);
+            Assert.Equal(FeverWarning, dialog.Message);
+            Assert.Null(dialog.Title);
+        }
+        else
+        {
+            Assert.Empty(response.Dialogs);
+        }
+
+        Assert.DoesNotContain("FeverTemp", response.Assigned);
+        Assert.DoesNotContain("FeverTemp", response.Cleared);
+        Assert.Empty(response.Assigned);
+        Assert.Empty(response.Cleared);
+        Assert.Empty(response.Enabled);
+        Assert.Empty(response.Disabled);
+        Assert.Empty(response.Diagnostics);
+    }
+
+    /// <summary>
+    /// The seeded CaseReport <c>Sex</c> block (LY-01, LY-02): a true condition runs the THEN statements, any other
+    /// value, a missing one included, the ELSE statements.
+    /// </summary>
+    [Theory]
+    [InlineData("1", true)]
+    [InlineData("2", false)]
+    [InlineData(null, false)]
+    public void SeededSexBlockRunsThenOrElse(string? sex, bool pregnantEnabled)
+    {
+        FieldEventResponse response =
+            RunProgram(SexProgram, "FieldAfter", "Sex", ("Sex", sex), ("Pregnant", "1"));
+
+        if (pregnantEnabled)
+        {
+            Assert.Equal(new[] { "Pregnant" }, response.Enabled);
+            Assert.Empty(response.Disabled);
+            Assert.Empty(response.Cleared);
+        }
+        else
+        {
+            Assert.Empty(response.Enabled);
+            Assert.Equal(new[] { "Pregnant" }, response.Disabled);
+            Assert.Equal(new[] { "Pregnant" }, response.Cleared);
+        }
+
+        Assert.Empty(response.Assigned);
+        Assert.Empty(response.Diagnostics);
+    }
+
+    // ---------------------------------------------------------------------------------------------------------
+    // Effects: ENABLE, DISABLE, CLEAR, ASSIGN, DIALOG and GEOCODE.
+    // ---------------------------------------------------------------------------------------------------------
+
+    /// <summary>
+    /// A field is in at most one of the enabled and disabled lists and the later statement wins; each list holds
+    /// distinct names in first-occurrence order, and a name added again after its removal goes to the end. The
+    /// identifier list of <c>ENABLE</c> and <c>DISABLE</c> is whitespace-separated (grammar L168-171), so
+    /// <c>ENABLE A B A</c> is the repeated-name list; a comma there is unsupported syntax.
+    /// </summary>
+    [Theory]
+    [InlineData("ENABLE A ENABLE B DISABLE A", new[] { "B" }, new[] { "A" })]
+    [InlineData("DISABLE A ENABLE A", new[] { "A" }, new string[0])]
+    [InlineData("ENABLE A ENABLE B ENABLE A", new[] { "A", "B" }, new string[0])]
+    [InlineData("ENABLE A B A", new[] { "A", "B" }, new string[0])]
+    [InlineData("ENABLE A ENABLE B DISABLE A ENABLE A", new[] { "B", "A" }, new string[0])]
+    [InlineData("DISABLE A B ENABLE B", new[] { "B" }, new[] { "A" })]
+    [InlineData("DISABLE B A DISABLE B", new string[0], new[] { "B", "A" })]
+    public void EnableAndDisableAreExclusiveAndTheLaterStatementWins(
+        string body,
+        string[] enabled,
+        string[] disabled)
+    {
+        FieldEventResponse response = Run(body, ("A", null), ("B", null));
+
+        Assert.Equal(enabled, response.Enabled);
+        Assert.Equal(disabled, response.Disabled);
+        Assert.Empty(response.Diagnostics);
+    }
+
+    /// <summary>A cleared field leaves the assignments, and an assigned field leaves the cleared list.</summary>
+    [Fact]
+    public void ClearAfterAssignWins()
+    {
+        FieldEventResponse response = Run("ASSIGN X = \"1\" CLEAR X", ("X", "0"));
+
+        Assert.Equal(new[] { "X" }, response.Cleared);
+        Assert.DoesNotContain("X", response.Assigned);
+        Assert.Empty(response.Assigned);
+    }
+
+    /// <summary>The counterpart of <see cref="ClearAfterAssignWins"/>.</summary>
+    [Fact]
+    public void AssignAfterClearWins()
+    {
+        FieldEventResponse response = Run("CLEAR X ASSIGN X = \"1\"", ("X", "0"));
+
+        Assert.Equal("1", Assert.Contains("X", response.Assigned));
+        Assert.Empty(response.Cleared);
+    }
+
+    /// <summary>
+    /// A field assigned again keeps its first position and takes the last value; the cleared list holds distinct
+    /// names in first-occurrence order.
+    /// </summary>
+    [Fact]
+    public void RepeatedAssignmentsAndClearsKeepFirstOccurrenceOrder()
+    {
+        FieldEventResponse assigned = Run(
+            "ASSIGN X = \"1\" ASSIGN Y = \"2\" ASSIGN X = \"3\"",
+            ("X", null),
+            ("Y", null));
+        FieldEventResponse cleared = Run("CLEAR X Y X", ("X", "1"), ("Y", "2"));
+
+        Assert.Equal(new[] { "X", "Y" }, assigned.Assigned.Keys);
+        Assert.Equal("3", assigned.Assigned["X"]);
+        Assert.Equal("2", assigned.Assigned["Y"]);
+        Assert.Equal(new[] { "X", "Y" }, cleared.Cleared);
+    }
+
+    /// <summary>
+    /// Later statements read the values that earlier <c>ASSIGN</c> and <c>CLEAR</c> statements left, while the
+    /// caller's dictionary is never changed.
+    /// </summary>
+    [Fact]
+    public void LaterStatementsSeeEarlierAssignmentsAndClears()
+    {
+        FieldEventResponse assigned =
+            Run("ASSIGN X = \"1\" IF X = \"1\" THEN ENABLE A END-IF", ("X", null), ("A", null));
+        FieldEventResponse cleared =
+            Run("CLEAR X IF X = (.) THEN ENABLE A END-IF", ("X", "5"), ("A", null));
+        FieldEventResponse copied = Run("CLEAR X ASSIGN Y = X", ("X", "5"), ("Y", "7"));
+
+        Assert.Equal(new[] { "A" }, assigned.Enabled);
+        Assert.Equal(new[] { "A" }, cleared.Enabled);
+        Assert.Null(Assert.Contains("Y", copied.Assigned));
+
+        var record = new Dictionary<string, object?> { ["X"] = "5", ["Y"] = "7", [EventField] = null };
+        _ = new CheckCodeInterpreter()
+            .Run(FormName, Wrap("CLEAR X ASSIGN Y = \"1\""), "FieldAfter", EventField, record);
+        Assert.Equal("5", record["X"]);
+        Assert.Equal("7", record["Y"]);
+    }
+
+    /// <summary>
+    /// <c>ASSIGN</c> records the value as evaluated: <c>(.)</c> is null, <c>(-)</c> is <c>false</c>, a string
+    /// literal is its text, and a field keeps its column family's CLR type.
+    /// </summary>
+    [Fact]
+    public void AssignRecordsTheEvaluatedValue()
+    {
+        var interview = new DateTime(2011, 5, 11);
+        FieldEventResponse response = Run(
+            "ASSIGN X = (.) ASSIGN Black = (-) ASSIGN S = \"a b\" ASSIGN N = Temp ASSIGN D = Interview",
+            ("X", "5"),
+            ("Black", true),
+            ("S", null),
+            ("N", null),
+            ("D", null),
+            ("Temp", 101.2),
+            ("Interview", interview));
+
+        Assert.Equal(new[] { "X", "Black", "S", "N", "D" }, response.Assigned.Keys);
+        Assert.Null(response.Assigned["X"]);
+        Assert.False(Assert.IsType<bool>(response.Assigned["Black"]));
+        Assert.Equal("a b", Assert.IsType<string>(response.Assigned["S"]));
+        Assert.Equal(101.2, Assert.IsType<double>(response.Assigned["N"]));
+        Assert.Equal(interview, Assert.IsType<DateTime>(response.Assigned["D"]));
+        Assert.Empty(response.Cleared);
+        Assert.Empty(response.Diagnostics);
+    }
+
+    /// <summary>
+    /// The seeded FoodHistory <c>Asian</c> Click block (EC-RACE-01, the box already toggled on): every other race
+    /// box is assigned <c>false</c> in program order, and the clicked box is neither assigned nor cleared.
+    /// </summary>
+    [Fact]
+    public void SeededAsianClickBlockUnchecksTheOtherRaces()
+    {
+        FieldEventResponse response = RunProgram(
+            AsianProgram,
+            "FieldClick",
+            "Asian",
+            ("White", true),
+            ("Asian", true),
+            ("Black", null),
+            ("AmericanIndianAlaskanNative", null),
+            ("NativeHawaiianOtherPacificIslander", null),
+            ("Multiracial", null),
+            ("UnknownOther", null));
+
+        Assert.Equal(
+            new[]
+            {
+                "Black", "AmericanIndianAlaskanNative", "NativeHawaiianOtherPacificIslander", "White", "Multiracial",
+                "UnknownOther",
+            },
+            response.Assigned.Keys);
+        Assert.All(response.Assigned.Values, value => Assert.False(Assert.IsType<bool>(value)));
+        Assert.DoesNotContain("Asian", response.Assigned);
+        Assert.DoesNotContain("Asian", response.Cleared);
+        Assert.Empty(response.Cleared);
+        Assert.Empty(response.Diagnostics);
+    }
+
+    /// <summary>Dialogs keep execution order and repeats; the title is null without <c>TITLETEXT</c>.</summary>
+    [Fact]
+    public void DialogsKeepExecutionOrderAndTitles()
+    {
+        FieldEventResponse response = Run("DIALOG \"a\" DIALOG \"b\" TITLETEXT = \"t\" DIALOG \"a\"");
+
+        Assert.Equal(
+            new (string, string?)[] { ("a", null), ("b", "t"), ("a", null) },
+            response.Dialogs.Select(dialog => (dialog.Message, dialog.Title)));
+        Assert.Empty(response.Diagnostics);
+    }
+
+    /// <summary>
+    /// <c>GEOCODE</c> is skipped with one info diagnostic on its line; its fields need not exist, nothing is
+    /// assigned or cleared, and the statements around it run.
+    /// </summary>
+    [Fact]
+    public void GeocodeIsSkippedWithAnInfoAndTheStatementsAroundItRun()
+    {
+        FieldEventResponse response = Run(
+            Lines("ENABLE A", "GEOCODE P, L1, L2", "ENABLE B"),
+            ("A", null),
+            ("B", null));
+
+        Assert.Equal(new[] { "A", "B" }, response.Enabled);
+        Assert.Empty(response.Assigned);
+        Assert.Empty(response.Cleared);
+        AssertDiagnostic(Assert.Single(response.Diagnostics), DiagnosticSeverity.Info, BodyLine(2), "GEOCODE");
+    }
+
+    // ---------------------------------------------------------------------------------------------------------
+    // Identifiers, functions, event selection and runtime errors.
+    // ---------------------------------------------------------------------------------------------------------
+
+    /// <summary>
+    /// Program identifiers resolve to the record's keys ignoring case, and every effect carries the key's stored
+    /// casing: <c>ASSIGN AGE</c> assigns <c>Age</c>.
+    /// </summary>
+    [Fact]
+    public void IdentifiersResolveIgnoringCaseAndEffectsUseStoredCasing()
+    {
+        FieldEventResponse assigned = Run("ASSIGN AGE = \"5\"", ("Age", 1.0));
+        FieldEventResponse states = Run(
+            "ENABLE pregnant DISABLE lastname CLEAR LASTNAME IF sex = \"1\" THEN ENABLE x END-IF",
+            ("Pregnant", null),
+            ("LastName", "Doe"),
+            ("Sex", "1"),
+            ("X", null));
+
+        Assert.Equal("Age", Assert.Single(assigned.Assigned.Keys), StringComparer.Ordinal);
+        Assert.Equal("5", assigned.Assigned["Age"]);
+        Assert.Equal(new[] { "Pregnant", "X" }, states.Enabled, StringComparer.Ordinal);
+        Assert.Equal(new[] { "LastName" }, states.Disabled, StringComparer.Ordinal);
+        Assert.Equal(new[] { "LastName" }, states.Cleared, StringComparer.Ordinal);
+        Assert.Empty(states.Diagnostics);
+    }
+
+    /// <summary>
+    /// The seeded FoodHistory <c>DOB</c> block (EC-AGE-01, EC-AGE-05): <c>YEARS</c> of two dates assigns the year
+    /// count to <c>Age</c> in its stored casing, and a missing interview date assigns null without an error.
+    /// </summary>
+    [Fact]
+    public void SeededDateOfBirthBlockAssignsTheAge()
+    {
+        FieldEventResponse computed = RunProgram(
+            DobProgram,
+            "FieldAfter",
+            "DOB",
+            ("DOB", new DateTime(1986, 1, 1)),
+            ("DateofInterview", new DateTime(2011, 5, 11)),
+            ("Age", null));
+        FieldEventResponse missing = RunProgram(
+            DobProgram,
+            "FieldAfter",
+            "DOB",
+            ("DOB", new DateTime(2011, 1, 20)),
+            ("DateofInterview", null),
+            ("Age", 30.0));
+
+        Assert.Equal("Age", Assert.Single(computed.Assigned.Keys), StringComparer.Ordinal);
+        Assert.Equal(25.0, Convert.ToDouble(computed.Assigned["Age"], CultureInfo.InvariantCulture));
+        Assert.Empty(computed.Diagnostics);
+
+        Assert.Null(Assert.Contains("Age", missing.Assigned));
+        Assert.Empty(missing.Cleared);
+        Assert.Empty(missing.Diagnostics);
+    }
+
+    /// <summary>
+    /// An identifier that names no field of the record is a runtime error: the statement is skipped with an error
+    /// on its line naming the identifier and no value, earlier effects are kept, and the section runs on.
+    /// </summary>
+    [Fact]
+    public void UnknownIdentifierSkipsTheStatementAndTheSectionContinues()
+    {
+        const string Sentinel = "kept-value-7f3a";
+        FieldEventResponse response = Run(
+            Lines("ENABLE A", "ASSIGN X = Nope", "ENABLE B"),
+            ("A", null),
+            ("B", null),
+            ("X", Sentinel));
+
+        Assert.Equal(new[] { "A", "B" }, response.Enabled);
+        Assert.Empty(response.Assigned);
+        Diagnostic error = Assert.Single(response.Diagnostics);
+        AssertDiagnostic(error, DiagnosticSeverity.Error, BodyLine(2), "ASSIGN");
+        Assert.Contains("Nope", error.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(Sentinel, error.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// A statement resolves every field before it records an effect, so an unknown name in an <c>ENABLE</c> list
+    /// leaves none of the list's fields enabled.
+    /// </summary>
+    [Fact]
+    public void UnknownIdentifierInAFieldListLeavesNothingBehind()
+    {
+        FieldEventResponse response = Run(
+            Lines("ENABLE A", "ENABLE B Nope C", "ENABLE D"),
+            ("A", null),
+            ("B", null),
+            ("C", null),
+            ("D", null));
+
+        Assert.Equal(new[] { "A", "D" }, response.Enabled);
+        AssertDiagnostic(Assert.Single(response.Diagnostics), DiagnosticSeverity.Error, BodyLine(2), "ENABLE");
+    }
+
+    /// <summary>A runtime error inside an IF branch skips only that inner statement; the branch runs on.</summary>
+    [Fact]
+    public void RuntimeErrorInsideABranchSkipsOnlyThatStatement()
+    {
+        FieldEventResponse response = Run(
+            Lines("IF A = \"1\" THEN", "ENABLE X", "ASSIGN Y = Nope", "ENABLE Z", "END-IF"),
+            ("A", "1"),
+            ("X", null),
+            ("Y", null),
+            ("Z", null));
+
+        Assert.Equal(new[] { "X", "Z" }, response.Enabled);
+        Assert.Empty(response.Assigned);
+        AssertDiagnostic(Assert.Single(response.Diagnostics), DiagnosticSeverity.Error, BodyLine(3), "ASSIGN");
+    }
+
+    /// <summary>
+    /// A function that cannot be evaluated is reported with the function as the command: <c>EPIWEEK</c> of a
+    /// missing date, which a stateless evaluator cannot answer as legacy did, skips the assignment.
+    /// </summary>
+    [Fact]
+    public void FailingFunctionIsReportedAsTheCommand()
+    {
+        FieldEventResponse response = Run(
+            Lines("ENABLE A", "ASSIGN W = EPIWEEK(D)"),
+            ("A", null),
+            ("W", 3.0),
+            ("D", null));
+
+        Assert.Equal(new[] { "A" }, response.Enabled);
+        Assert.Empty(response.Assigned);
+        AssertDiagnostic(Assert.Single(response.Diagnostics), DiagnosticSeverity.Error, BodyLine(2), "EPIWEEK");
+    }
+
+    /// <summary>
+    /// Each event runs its own section of the block whose identifier equals the field name ignoring case.
+    /// </summary>
+    [Theory]
+    [InlineData("FieldBefore", "A")]
+    [InlineData("FieldAfter", "B")]
+    [InlineData("FieldClick", "C")]
+    public void EachEventRunsItsOwnSection(string eventName, string enabled)
+    {
+        FieldEventResponse response =
+            RunProgram(ThreeSectionProgram, eventName, "t", ("A", null), ("B", null), ("C", null), ("T", null));
+
+        Assert.Equal(new[] { enabled }, response.Enabled);
+        Assert.Empty(response.Diagnostics);
+    }
+
+    /// <summary>
+    /// Every block of the field runs, in program order, and a block of another field does not.
+    /// </summary>
+    [Fact]
+    public void EveryMatchingBlockRunsInProgramOrder()
+    {
+        string program = Lines(
+            "Field T",
+            "After",
+            "ENABLE A",
+            "End-After",
+            "End-Field",
+            "Field U",
+            "After",
+            "ENABLE C",
+            "End-After",
+            "End-Field",
+            "Field t",
+            "After",
+            "ENABLE B",
+            "End-After",
+            "End-Field");
+
+        FieldEventResponse response =
+            RunProgram(program, "FieldAfter", "T", ("A", null), ("B", null), ("C", null), ("T", null));
+
+        Assert.Equal(new[] { "A", "B" }, response.Enabled);
+        Assert.Empty(response.Diagnostics);
+    }
+
+    /// <summary>
+    /// An event with no matching section (another field, a missing section, an empty section, or a null, blank or
+    /// comment-only program) returns every array and the assignments empty.
+    /// </summary>
+    [Theory]
+    [InlineData("Field T\nAfter\nENABLE A\nEnd-After\nEnd-Field", "FieldAfter", "U")]
+    [InlineData("Field T\nAfter\nENABLE A\nEnd-After\nEnd-Field", "FieldClick", "T")]
+    [InlineData("Field T\nAfter\nEnd-After\nEnd-Field", "FieldAfter", "T")]
+    [InlineData(null, "FieldAfter", "T")]
+    [InlineData("  \n\t ", "FieldBefore", "T")]
+    [InlineData("// no blocks", "FieldClick", "T")]
+    public void EventWithoutAMatchingSectionHasNoEffects(string? program, string eventName, string fieldName)
+    {
+        FieldEventResponse response = RunProgram(program, eventName, fieldName, ("A", null), ("T", null));
+
+        Assert.Empty(response.Enabled);
+        Assert.Empty(response.Disabled);
+        Assert.Empty(response.Cleared);
+        Assert.Empty(response.Assigned);
+        Assert.Empty(response.Dialogs);
+        Assert.Empty(response.Diagnostics);
+    }
+
+    // ---------------------------------------------------------------------------------------------------------
+    // Helpers.
+    // ---------------------------------------------------------------------------------------------------------
+
+    /// <summary>
+    /// Runs <paramref name="body"/> as the <c>After</c> section of <c>Field T</c> for <c>FieldAfter</c> on
+    /// <c>T</c>, over a record holding <paramref name="values"/> and <c>T</c> (null) when they do not name it.
+    /// </summary>
+    private static FieldEventResponse Run(string body, params (string Name, object? Value)[] values)
+    {
+        Dictionary<string, object?> record = ToRecord(values);
+        if (!record.Keys.Any(key => string.Equals(key, EventField, StringComparison.OrdinalIgnoreCase)))
+        {
+            record.Add(EventField, null);
+        }
+
+        return new CheckCodeInterpreter().Run(FormName, Wrap(body), "FieldAfter", EventField, record);
+    }
+
+    /// <summary>Runs <paramref name="program"/> for one event over a record of <paramref name="values"/>.</summary>
+    private static FieldEventResponse RunProgram(
+        string? program,
+        string eventName,
+        string fieldName,
+        params (string Name, object? Value)[] values) =>
+        new CheckCodeInterpreter().Run(FormName, program, eventName, fieldName, ToRecord(values));
+
+    // Ordinal keys, so every case-insensitive match is the evaluator's own.
+    private static Dictionary<string, object?> ToRecord((string Name, object? Value)[] values)
+    {
+        var record = new Dictionary<string, object?>(StringComparer.Ordinal);
+        foreach ((string name, object? value) in values)
+        {
+            record.Add(name, value);
+        }
+
+        return record;
+    }
+
+    private static string Wrap(string body) => Lines("Field " + EventField, "After", body, "End-After", "End-Field");
+
+    private static string Lines(params string[] lines) => string.Join("\n", lines);
+
+    private static int BodyLine(int line) => line + BodyLineOffset;
+
+    private static void AssertDiagnostic(Diagnostic diagnostic, DiagnosticSeverity severity, int line, string command)
+    {
+        Assert.Equal(severity, diagnostic.Severity);
+        Assert.Equal(FormName, diagnostic.Form);
+        Assert.Equal<int?>(line, diagnostic.Line);
+        Assert.Equal(command, diagnostic.Command);
+        Assert.False(string.IsNullOrWhiteSpace(diagnostic.Message));
+    }
+
+    /// <summary>
+    /// Runs <paramref name="action"/> with <paramref name="cultureName"/> as the current culture and UI culture of
+    /// the test thread, restoring both afterwards.
+    /// </summary>
+    private static void InCulture(string cultureName, Action action)
+    {
+        CultureInfo originalCulture = CultureInfo.CurrentCulture;
+        CultureInfo originalUiCulture = CultureInfo.CurrentUICulture;
+        try
+        {
+            CultureInfo culture = CultureInfo.GetCultureInfo(cultureName);
+            CultureInfo.CurrentCulture = culture;
+            CultureInfo.CurrentUICulture = culture;
+            action();
+        }
+        finally
+        {
+            CultureInfo.CurrentCulture = originalCulture;
+            CultureInfo.CurrentUICulture = originalUiCulture;
+        }
+    }
+}
