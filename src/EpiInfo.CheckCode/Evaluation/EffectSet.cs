@@ -20,23 +20,22 @@ namespace EpiInfo.CheckCode.Evaluation;
 /// </remarks>
 public sealed class EffectSet
 {
-    private readonly OrderedNames enabled;
-    private readonly OrderedNames disabled;
-    private readonly OrderedNames cleared;
+    private readonly OrderedFields enabled;
+    private readonly OrderedFields disabled;
+    private readonly OrderedFields cleared;
 
-    // OrderedDictionary rather than Dictionary: replacing a value keeps the key's position and first casing, and
-    // enumeration order is guaranteed, which Dictionary does not document.
-    private readonly OrderedDictionary<string, object?> assigned;
+    // Assignments also use linked entries so CLEAR can remove a field without shifting the remaining entries.
+    private readonly OrderedFields assigned;
 
     private readonly List<DialogMessage> dialogs;
 
     /// <summary>Creates an empty set: no field enabled, disabled, cleared or assigned, and no dialog.</summary>
     public EffectSet()
     {
-        enabled = new OrderedNames();
-        disabled = new OrderedNames();
-        cleared = new OrderedNames();
-        assigned = new OrderedDictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
+        enabled = new OrderedFields();
+        disabled = new OrderedFields();
+        cleared = new OrderedFields();
+        assigned = new OrderedFields();
         dialogs = [];
     }
 
@@ -47,7 +46,7 @@ public sealed class EffectSet
     {
         ArgumentNullException.ThrowIfNull(field);
         disabled.Remove(field);
-        enabled.Add(field);
+        enabled.AddOrUpdate(field);
     }
 
     /// <summary>Records <c>DISABLE</c> of <paramref name="field"/>, which leaves the enabled list.</summary>
@@ -57,7 +56,7 @@ public sealed class EffectSet
     {
         ArgumentNullException.ThrowIfNull(field);
         enabled.Remove(field);
-        disabled.Add(field);
+        disabled.AddOrUpdate(field);
     }
 
     /// <summary>Records <c>CLEAR</c> of <paramref name="field"/>, which drops any earlier assignment to it.</summary>
@@ -67,7 +66,7 @@ public sealed class EffectSet
     {
         ArgumentNullException.ThrowIfNull(field);
         assigned.Remove(field);
-        cleared.Add(field);
+        cleared.AddOrUpdate(field);
     }
 
     /// <summary>
@@ -85,7 +84,7 @@ public sealed class EffectSet
     {
         ArgumentNullException.ThrowIfNull(field);
         cleared.Remove(field);
-        assigned[field] = value;
+        assigned.AddOrUpdate(field, value);
     }
 
     /// <summary>Appends a <c>DIALOG</c> message. Dialogs keep execution order, and repeats are kept.</summary>
@@ -111,48 +110,64 @@ public sealed class EffectSet
 
         // The read-only wrapper keeps the copy from being changed through a cast, as FieldEventResponse.Empty does.
         var assignments = new ReadOnlyDictionary<string, object?>(
-            new OrderedDictionary<string, object?>(assigned, StringComparer.OrdinalIgnoreCase));
+            new OrderedDictionary<string, object?>(assigned.Entries, StringComparer.OrdinalIgnoreCase));
 
         return new FieldEventResponse(
-            enabled.ToArray(),
-            disabled.ToArray(),
-            cleared.ToArray(),
+            enabled.CopyNames(),
+            disabled.CopyNames(),
+            cleared.CopyNames(),
             assignments,
             dialogs.ToArray(),
             diagnostics.ToArray());
     }
 
-    /// <summary>Distinct names in first-occurrence order, matched ignoring case.</summary>
+    /// <summary>Distinct field names in first-occurrence order, with values used only for assignments.</summary>
     /// <remarks>
-    /// A linear search is enough: one event touches at most the fields of one form.
+    /// The dictionary indexes linked entries by name for amortized O(1) lookup, addition, and removal.
     /// </remarks>
-    private sealed class OrderedNames
+    private sealed class OrderedFields
     {
-        private readonly List<string> names = [];
+        private readonly Dictionary<string, LinkedListNode<KeyValuePair<string, object?>>> nodes =
+            new(StringComparer.OrdinalIgnoreCase);
+        private readonly LinkedList<KeyValuePair<string, object?>> entries = new();
 
-        /// <summary>Appends <paramref name="name"/> unless it is present, in which case its position is kept.</summary>
-        public void Add(string name)
+        /// <summary>Enumerates the entries in their current order.</summary>
+        public IEnumerable<KeyValuePair<string, object?>> Entries => entries;
+
+        /// <summary>Appends a new name or updates its value in place, preserving its original casing.</summary>
+        public void AddOrUpdate(string name, object? value = null)
         {
-            if (IndexOf(name) < 0)
+            if (nodes.TryGetValue(name, out var node))
             {
-                names.Add(name);
+                node.Value = new KeyValuePair<string, object?>(node.Value.Key, value);
+                return;
             }
+
+            node = new LinkedListNode<KeyValuePair<string, object?>>(new KeyValuePair<string, object?>(name, value));
+            nodes.Add(name, node);
+            entries.AddLast(node);
         }
 
         /// <summary>Removes <paramref name="name"/> when it is present.</summary>
         public void Remove(string name)
         {
-            int index = IndexOf(name);
-            if (index >= 0)
+            if (nodes.Remove(name, out var node))
             {
-                names.RemoveAt(index);
+                entries.Remove(node);
             }
         }
 
         /// <summary>Copies the names, in their current order, into a new array.</summary>
-        public string[] ToArray() => names.ToArray();
+        public string[] CopyNames()
+        {
+            var names = new string[entries.Count];
+            int index = 0;
+            foreach (var entry in entries)
+            {
+                names[index++] = entry.Key;
+            }
 
-        private int IndexOf(string name) =>
-            names.FindIndex(existing => string.Equals(existing, name, StringComparison.OrdinalIgnoreCase));
+            return names;
+        }
     }
 }

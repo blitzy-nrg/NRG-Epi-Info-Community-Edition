@@ -21,11 +21,10 @@ public sealed record CheckCodeBlock(string Field, string Event, int Line);
 /// </summary>
 /// <remarks>
 /// <para>
-/// The class is stateless. It declares no field of any kind, instance or static, and keeps no cache: every call parses
-/// the program text afresh and evaluates it in a context built from that call's arguments only. One instance is
-/// therefore safe to share as a singleton across concurrent requests, and a call's result never depends on an earlier
-/// call. A cache keyed by program text is deliberately absent, because a thread-safe one would need a namespace outside
-/// the assembly's compiled-reference allowlist.
+/// The class is stateless. It declares no field of any kind, instance or static, and keeps no cache: each call parses
+/// nonblank program text independently. <see cref="Run"/> evaluates matching sections in a context built from that
+/// call's arguments only. One instance is therefore safe to share as a singleton across concurrent requests, and a
+/// call's result never depends on an earlier call.
 /// </para>
 /// <para>
 /// The members are virtual so that a test host can substitute a subclass, for example one that throws, without

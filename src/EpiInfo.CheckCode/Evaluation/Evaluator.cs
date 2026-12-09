@@ -61,9 +61,10 @@ public sealed class CheckCodeRuntimeException : Exception
 /// </summary>
 /// <remarks>
 /// <para>
-/// The class is stateless: it has no static field, cache or thread-local storage. Each <see cref="Run"/> builds its
-/// own context from its arguments: a working copy of the record's values, which later statements read after
-/// earlier <c>CLEAR</c> and <c>ASSIGN</c> statements change it, an <see cref="EffectSet"/> and a diagnostic list.
+/// The class holds no mutable shared state, cache or thread-local storage. Its only static fields are compile-time
+/// constants. Each <see cref="Run"/> builds its own context from its arguments: a working copy of the record's values,
+/// which later statements read after earlier <c>CLEAR</c> and <c>ASSIGN</c> statements change it, an
+/// <see cref="EffectSet"/> and a diagnostic list.
 /// Concurrent calls therefore never share evaluation state, and the parsed program is only read.
 /// </para>
 /// <para>
@@ -74,10 +75,6 @@ public sealed class CheckCodeRuntimeException : Exception
 /// </remarks>
 public static class Evaluator
 {
-    private const string BeforeEvent = "Before";
-    private const string AfterEvent = "After";
-    private const string ClickEvent = "Click";
-
     private const string IfKeyword = "IF";
     private const string EnableKeyword = "ENABLE";
     private const string DisableKeyword = "DISABLE";
@@ -132,7 +129,7 @@ public static class Evaluator
         ArgumentNullException.ThrowIfNull(fieldName);
         ArgumentNullException.ThrowIfNull(values);
 
-        if (!IsEventKeyword(eventKeyword))
+        if (!ParsedProgram.IsSectionKeyword(eventKeyword))
         {
             throw new ArgumentException("The event keyword must be Before, After or Click.", nameof(eventKeyword));
         }
@@ -162,15 +159,16 @@ public static class Evaluator
     /// <item>Both numeric: both are compared as <see cref="double"/>, by the same-type rule below.</item>
     /// <item>Different types with a Boolean on the right: the right value equals "the left is not empty". The left
     /// is not empty here, so the result is the right value itself.</item>
-    /// <item>Text that parses as a number against a number, on either side: compared numerically.</item>
-    /// <item>A Boolean on the left against other non-empty data: its text is read as a Boolean
+    /// <item>A number and text that parses as a number in the current culture: compared numerically in either
+    /// order.</item>
+    /// <item>A Boolean on the left against text: the text is read as a Boolean
     /// (<c>(+) YES Y TRUE T</c>, <c>(-) NO N FALSE F</c>, ignoring case); any other text is a runtime error.</item>
     /// <item>Any other different types: their texts compared ignoring case, untrimmed.</item>
     /// <item>Same types: two strings compared trimmed and ignoring case; other values with
     /// <see cref="IComparable"/>; values that are not comparable are equal.</item>
     /// </list>
-    /// Legacy compared texts in branches 7 and 8 with the workstation culture. A server-side interpreter has no user
-    /// culture, so the invariant culture is used for every conversion and comparison: a forced deviation.
+    /// Branches 7 and 8 compare text with the invariant culture, a forced deviation because a server-side interpreter
+    /// has no user culture. Branch 5 parses numeric text with the current culture, as legacy did.
     /// </remarks>
     /// <param name="left">The evaluated left operand.</param>
     /// <param name="right">The evaluated right operand.</param>
@@ -221,10 +219,11 @@ public static class Evaluator
                 return rightNumber.CompareTo(ToDouble(leftValue)) == 0;
             }
 
-            // Branch 6. A Boolean on the right was settled by branch 4.
-            if (leftValue is bool leftBoolean)
+            // Branch 6. A Boolean on the right was settled by branch 4; a Boolean on the left against any type other
+            // than text falls through to branch 7.
+            if (leftValue is bool leftBoolean && rightValue is string rightWord)
             {
-                return leftBoolean == TextToBoolean(Text(rightValue));
+                return leftBoolean == TextToBoolean(rightWord);
             }
 
             // Branch 7. Branches 7 and 8 compare with the invariant culture, not legacy's workstation culture.
@@ -245,11 +244,6 @@ public static class Evaluator
         return true;
     }
 
-    private static bool IsEventKeyword(string eventKeyword) =>
-        string.Equals(eventKeyword, BeforeEvent, StringComparison.OrdinalIgnoreCase)
-        || string.Equals(eventKeyword, AfterEvent, StringComparison.OrdinalIgnoreCase)
-        || string.Equals(eventKeyword, ClickEvent, StringComparison.OrdinalIgnoreCase);
-
     /// <summary>Legacy <c>Util.IsEmpty</c>: null, <see cref="DBNull"/>, or a value whose text is empty.</summary>
     private static bool IsEmpty([NotNullWhen(false)] object? value) =>
         value is null || value is DBNull || string.IsNullOrEmpty(Convert.ToString(value, CultureInfo.InvariantCulture));
@@ -264,8 +258,9 @@ public static class Evaluator
 
     private static double ToDouble(object value) => Convert.ToDouble(value, CultureInfo.InvariantCulture);
 
+    /// <summary>Uses legacy current-culture parsing; the invariant override is for branches 7 and 8 only.</summary>
     private static bool TryParseNumber(string text, out double number) =>
-        double.TryParse(text, NumberStyles.Float | NumberStyles.AllowThousands, CultureInfo.InvariantCulture, out number);
+        double.TryParse(text, NumberStyles.Float | NumberStyles.AllowThousands, CultureInfo.CurrentCulture, out number);
 
     private static string Text(object value) => Convert.ToString(value, CultureInfo.InvariantCulture) ?? string.Empty;
 
@@ -513,4 +508,3 @@ public static class Evaluator
         public object? Value { get; set; } = value;
     }
 }
-

@@ -129,6 +129,12 @@ public sealed record ParsedProgram(
     internal static bool IsSectionEvent(string eventName) =>
         eventName is BeforeEvent or AfterEvent or ClickEvent;
 
+    /// <summary>
+    /// The ordinal, case-insensitive counterpart of <see cref="IsSectionEvent"/>: true when
+    /// <paramref name="eventKeyword"/> matches one of the three section names.
+    /// </summary>
+    internal static bool IsSectionKeyword(string? eventKeyword) => ToSectionKind(eventKeyword) != SectionKind.None;
+
     private static SectionKind ToSectionKind(string? eventKeyword)
     {
         if (string.Equals(eventKeyword, BeforeEvent, StringComparison.OrdinalIgnoreCase))

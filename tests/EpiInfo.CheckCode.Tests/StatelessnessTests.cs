@@ -483,4 +483,3 @@ public sealed class StatelessnessTests
             interpreter.Run(Form, Program, FieldAfter, Field, Values);
     }
 }
-

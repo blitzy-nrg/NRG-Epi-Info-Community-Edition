@@ -1,5 +1,6 @@
 using System.Globalization;
 using EpiInfo.CheckCode.Evaluation;
+using EpiInfo.CheckCode.Parsing;
 using EpiInfo.Domain.Contracts;
 using Xunit;
 
@@ -171,7 +172,7 @@ public sealed class EvaluatorTests
 
     /// <summary>
     /// Branch 5 (L123-175): text that parses as a number against a number, in either order, compares numerically.
-    /// The text is parsed with the invariant culture, so the exponent form and surrounding spaces are accepted.
+    /// These cases run under the invariant culture and cover exponent notation and surrounding spaces.
     /// </summary>
     [Theory]
     [InlineData("5", 5.0, true)]
@@ -184,7 +185,7 @@ public sealed class EvaluatorTests
     [InlineData((short)3, " 3 ", true)]
     [InlineData(25, "25", true)]
     public void NumericTextAgainstANumberComparesNumerically(object left, object right, bool expected) =>
-        Assert.Equal(expected, Evaluator.CompareEquals(left, right));
+        InCulture("", () => Assert.Equal(expected, Evaluator.CompareEquals(left, right)));
 
     /// <summary>
     /// Branch 6 (L176-190): a Boolean on the left reads the right text as a Boolean word, ignoring case:
@@ -210,24 +211,20 @@ public sealed class EvaluatorTests
 
     /// <summary>
     /// Branch 6 with text that is no Boolean word: legacy threw, and the evaluator documents a
-    /// <see cref="CheckCodeRuntimeException"/>. The words are matched untrimmed, so <c>" yes"</c> is no word, and a
-    /// number on the right is read through its text. The message never quotes the value.
+    /// <see cref="CheckCodeRuntimeException"/>. The words are matched untrimmed, so <c>" yes"</c> is no word.
+    /// The message never quotes the value.
     /// </summary>
     [Theory]
     [InlineData("maybe")]
     [InlineData("1")]
     [InlineData(" yes")]
-    [InlineData(1.0)]
-    public void BooleanOnTheLeftAgainstOtherDataIsARuntimeError(object right)
+    public void BooleanOnTheLeftAgainstUnconvertibleTextIsARuntimeError(string right)
     {
         CheckCodeRuntimeException exception =
             Assert.Throws<CheckCodeRuntimeException>(() => Evaluator.CompareEquals(true, right));
 
         Assert.False(string.IsNullOrWhiteSpace(exception.Message));
-        Assert.DoesNotContain(
-            Convert.ToString(right, CultureInfo.InvariantCulture)!,
-            exception.Message,
-            StringComparison.Ordinal);
+        Assert.DoesNotContain(right, exception.Message, StringComparison.Ordinal);
     }
 
     /// <summary>Different types that no earlier branch settles: texts that branch 7 compares.</summary>
@@ -239,6 +236,10 @@ public sealed class EvaluatorTests
         { new DateTime(2011, 1, 15), InvariantDateText, true },
         { new DateTime(2011, 1, 15), "2011-01-15", false },
         { 'i', "I", true },
+        { true, 1.0, false },
+        { true, (short)1, false },
+        { true, new DateTime(2011, 1, 1), false },
+        { false, 0.0, false },
     };
 
     /// <summary>
@@ -276,12 +277,28 @@ public sealed class EvaluatorTests
         Assert.Equal(expected, Evaluator.CompareEquals(left, right));
 
     // ---------------------------------------------------------------------------------------------------------
-    // The invariant culture, a forced deviation from legacy's workstation culture.
+    // Branch 5 follows the current culture; branches 7 and 8 use the invariant culture.
     // ---------------------------------------------------------------------------------------------------------
 
+    /// <summary>Branch 5 parses numeric text with the current culture, in either operand order.</summary>
+    [Theory]
+    [InlineData("de-DE", "1,5", 1.5, true)]
+    [InlineData("de-DE", "1.5", 1.5, false)]
+    [InlineData("de-DE", "1.234,5", 1234.5, true)]
+    [InlineData("tr-TR", "1,5", 1.5, true)]
+    [InlineData("en-US", "1.5", 1.5, true)]
+    [InlineData("en-US", "1,5", 1.5, false)]
+    [InlineData("", "1.5", 1.5, true)]
+    public void NumericTextUsesTheCurrentCulture(string cultureName, string text, double number, bool expected) =>
+        InCulture(cultureName, () =>
+        {
+            Assert.Equal(expected, Evaluator.CompareEquals(text, number));
+            Assert.Equal(expected, Evaluator.CompareEquals(number, text));
+        });
+
     /// <summary>
-    /// Every text conversion and comparison uses the invariant culture, whatever the server's current culture:
-    /// branch 8 casing, branch 7 casing and formatting, and branch 5 number parsing.
+    /// Branches 7 and 8 use the invariant culture for text comparison, including branch 7 text formatting,
+    /// whatever the server's current culture.
     /// </summary>
     [Theory]
     [InlineData("tr-TR")]
@@ -295,7 +312,6 @@ public sealed class EvaluatorTests
             Assert.True(Evaluator.CompareEquals(Guid.Parse(SampleGuid), SampleGuid.ToUpperInvariant()));
             Assert.False(Evaluator.CompareEquals(Guid.Parse(SampleGuid), SampleGuid.ToUpperInvariant() + " "));
             Assert.True(Evaluator.CompareEquals(new DateTime(2011, 1, 15), InvariantDateText));
-            Assert.True(Evaluator.CompareEquals("1.5", 1.5));
         });
 
     /// <summary>
@@ -314,21 +330,24 @@ public sealed class EvaluatorTests
         });
 
     /// <summary>
-    /// Under de-DE a date is written <c>15.01.2011 00:00:00</c> and <c>.</c> separates thousands, so legacy's
-    /// workstation conversions would turn the branch 7 date text and the branch 5 number <c>"1.5"</c> into other
-    /// values.
+    /// Under de-DE, branch 7 still uses invariant date text, while branch 5 follows German numeric formatting
+    /// and the resulting comparison controls which IF branch runs.
     /// </summary>
     [Fact]
-    public void GermanFormattingDoesNotChangeTheResult() =>
+    public void GermanFormattingAffectsNumericTextButNotDateText() =>
         InCulture("de-DE", () =>
         {
             var date = new DateTime(2011, 1, 15);
             Assert.NotEqual(InvariantDateText, date.ToString(CultureInfo.CurrentCulture));
-            Assert.NotEqual(1.5, double.Parse("1.5", CultureInfo.CurrentCulture));
 
             Assert.True(Evaluator.CompareEquals(date, InvariantDateText));
-            Assert.True(Evaluator.CompareEquals("1.5", 1.5));
-            Assert.False(Evaluator.CompareEquals("1,5", 1.5));
+            Assert.True(Evaluator.CompareEquals("1,5", 1.5));
+            Assert.False(Evaluator.CompareEquals("1.5", 1.5));
+
+            FieldEventResponse response = Run(
+                "IF N = T THEN ENABLE X ELSE ENABLE Y END-IF", ("N", 1.5), ("T", "1,5"), ("X", null), ("Y", null));
+            Assert.Equal(new[] { "X" }, response.Enabled);
+            Assert.Empty(response.Diagnostics);
         });
 
     // ---------------------------------------------------------------------------------------------------------
@@ -411,6 +430,33 @@ public sealed class EvaluatorTests
         FieldEventResponse response = Run("IF S = (.) THEN ENABLE X END-IF", ("S", value), ("X", null));
 
         Assert.Equal(enabled ? new[] { "X" } : Array.Empty<string>(), response.Enabled);
+        Assert.Empty(response.Diagnostics);
+    }
+
+    /// <summary>Number and date field values that reach branch 7 with a Boolean on the left.</summary>
+    public static TheoryData<object> BooleanLeftNonStringValues => new()
+    {
+        5.0,
+        1.0,
+        (short)1,
+        new DateTime(2011, 1, 1),
+    };
+
+    /// <summary>A Boolean compared with a number or date takes the ELSE branch without skipping the IF.</summary>
+    [Theory]
+    [MemberData(nameof(BooleanLeftNonStringValues))]
+    public void BooleanOnTheLeftAgainstNumberOrDateRunsElse(object right)
+    {
+        FieldEventResponse response = Run(
+            "ENABLE W IF F = R THEN ENABLE X ELSE ENABLE Y END-IF ENABLE Z",
+            ("F", true),
+            ("R", right),
+            ("W", null),
+            ("X", null),
+            ("Y", null),
+            ("Z", null));
+
+        Assert.Equal(new[] { "W", "Y", "Z" }, response.Enabled);
         Assert.Empty(response.Diagnostics);
     }
 
@@ -971,6 +1017,18 @@ public sealed class EvaluatorTests
         Assert.Empty(response.Assigned);
         Assert.Empty(response.Dialogs);
         Assert.Empty(response.Diagnostics);
+    }
+
+    /// <summary>An unknown section keyword is a caller error, even if the program has no sections.</summary>
+    [Fact]
+    public void DirectRunRejectsAnUnknownSectionKeyword()
+    {
+        ArgumentException exception = Assert.Throws<ArgumentException>(
+            "eventKeyword",
+            () => Evaluator.Run(ParsedProgram.Empty, FormName, "Unknown", EventField, ToRecord([])));
+
+        Assert.StartsWith(
+            "The event keyword must be Before, After or Click.", exception.Message, StringComparison.Ordinal);
     }
 
     // ---------------------------------------------------------------------------------------------------------
