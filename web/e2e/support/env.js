@@ -3,12 +3,13 @@
 //
 // Importing this module never throws and never touches the network or the file system: `npm run lint` loads
 // playwright.config.js, and therefore this file, through `playwright test --list` with no database and no
-// variables set. Every check that can fail is a function the caller runs when it needs the value.
+// variables set. Invalid settings are reported only when a caller requires a value.
 //
 // The connection rule is the one tests/EpiInfo.Api.Tests/Infrastructure/TestDatabase.cs implements, with the
 // same precedence, defaults and messages. A change to one belongs in the other.
 //
-// No message built here ever holds the sa secret or a connection string; messages name only SQL_HOST or the URL.
+// No message built here holds the sa secret, a connection string, or the supplied E2E_BASE_URL value.
+// Diagnostics name SQL_HOST for database errors and the setting name for URL errors.
 
 import process from 'node:process';
 import { URL } from 'node:url';
@@ -20,44 +21,50 @@ const DEFAULT_SQL_HOST = 'localhost,1433';
 // The WHATWG URL parser reports an empty port for a URL without one and for the scheme's default port alike.
 const HTTP_DEFAULT_PORT = 80;
 
-// Blank means unset or white space only, as string.IsNullOrWhiteSpace decides it in TestDatabase.cs.
+// Mirror string.IsNullOrWhiteSpace in TestDatabase.cs, including U+0085 but not U+FEFF.
 function isBlank(value) {
-  return typeof value !== 'string' || value.trim() === '';
+  return typeof value !== 'string' || /^[\t\n\v\f\r\u0085\p{Zs}\u2028\u2029]*$/u.test(value);
 }
 
-/** The application URL the browser opens: `E2E_BASE_URL`, or http://localhost:5000 when it is unset or empty. */
+/** The raw `E2E_BASE_URL`, or http://localhost:5000 when it is unset or empty. */
 export const baseURL = process.env.E2E_BASE_URL || DEFAULT_BASE_URL;
 
-function parseBaseURL() {
+const validatedBaseURL = (() => {
   try {
-    return new URL(baseURL);
+    // The URL parser erases empty user info, empty query/fragment delimiters and dot segments.
+    if (!/^http:\/\/(?:localhost|127\.0\.0\.1)(?::[1-9][0-9]{0,4})?\/?$/i.test(baseURL)) return null;
+
+    const url = new URL(baseURL);
+    const port = url.port === '' ? HTTP_DEFAULT_PORT : Number(url.port);
+    if (url.protocol !== 'http:' || (url.hostname !== 'localhost' && url.hostname !== '127.0.0.1') ||
+        url.username !== '' || url.password !== '' || url.pathname !== '/' || url.search !== '' || url.hash !== '' ||
+        !Number.isInteger(port) || port < 1 || port > 65535) {
+      return null;
+    }
+    return { origin: url.origin, port };
   } catch {
     return null;
   }
-}
+})();
 
 /**
- * Returns {@link baseURL} when it is an `http` URL on `localhost` or `127.0.0.1`, the only hosts the
- * loopback-bound API answers on, and throws otherwise.
+ * Returns the normalised HTTP loopback origin with a usable fixed port, or throws without exposing the
+ * configured URL.
  *
  * @returns {string}
  */
 export function requireValidBaseURL() {
-  const url = parseBaseURL();
-  if (url === null || url.protocol !== 'http:' || (url.hostname !== 'localhost' && url.hostname !== '127.0.0.1')) {
-    throw new Error(`E2E_BASE_URL must be an http URL on localhost or 127.0.0.1 (got ${baseURL})`);
+  if (validatedBaseURL === null) {
+    throw new Error(
+      'E2E_BASE_URL must be a credential-free http origin on localhost or 127.0.0.1 with a fixed port, ' +
+        'such as http://localhost:5000',
+    );
   }
-  return baseURL;
+  return validatedBaseURL.origin;
 }
 
-/** The port of {@link baseURL}: 80 when the URL names none, 5000 when it does not parse. */
-export const apiPort = (() => {
-  const url = parseBaseURL();
-  if (url === null) {
-    return DEFAULT_API_PORT;
-  }
-  return url.port === '' ? HTTP_DEFAULT_PORT : Number(url.port);
-})();
+/** The validated port (80 for default HTTP), or 5000 to keep this module importable on invalid input. */
+export const apiPort = validatedBaseURL?.port ?? DEFAULT_API_PORT;
 
 /**
  * The API origin as an IPv4 literal. `localhost` may resolve to ::1, where the API, bound to 127.0.0.1 only,
@@ -83,8 +90,8 @@ function csQuote(value) {
 
 /**
  * Applies the connection rule without throwing: `ConnectionStrings__EpiInfo` unchanged when it is not blank,
- * otherwise a string in the testdata/README.md form built from {@link sqlHost} and `MSSQL_SA_PASSWORD`, and null
- * when neither variable is set.
+ * otherwise a string in the testdata/README.md form built from {@link sqlHost} and `MSSQL_SA_PASSWORD`, quoting
+ * the data source as needed to keep it one value. Returns null when neither variable is set.
  *
  * @returns {string | null}
  */
@@ -97,7 +104,8 @@ export function tryConnectionString() {
   const saSecret = process.env.MSSQL_SA_PASSWORD;
   if (!saSecret) return null;
 
-  return `Server=${sqlHost};Database=EpiRehearsal;User Id=sa;Password=${csQuote(saSecret)};TrustServerCertificate=True`;
+  const dataSource = /["'=;\s\p{Cc}]/u.test(sqlHost) ? csQuote(sqlHost) : sqlHost;
+  return `Server=${dataSource};Database=EpiRehearsal;User Id=sa;Password=${csQuote(saSecret)};TrustServerCertificate=True`;
 }
 
 /**
@@ -116,21 +124,31 @@ export function requireConnectionString() {
   return connectionString;
 }
 
+// The .NET environment providers match keys case-insensitively, rewrite connection-string prefixes and
+// map double underscores to colons before stripping a host prefix.
+function apiConfigurationKey(key) {
+  const connectionPrefix = /^(?:mysql|sqlazure|sql|postgresql|apihub|docdb|eventhub|notificationhub|rediscache|servicebus|custom)connstr_/;
+  return key.toLowerCase()
+    .replace(connectionPrefix, 'connectionstrings:')
+    .replaceAll('__', ':')
+    .replace(/^(?:aspnetcore|dotnet)_/, '');
+}
+
 /**
- * The variables the API under test starts with. Playwright merges them over `process.env`.
+ * The variables the API under test starts with. Playwright merges them over `process.env` by exact spelling,
+ * so inherited aliases that .NET treats as the same setting must carry the same value too.
  *
- * `Urls` is the unprefixed variable because it overrides appsettings.json, which `ASPNETCORE_URLS` does not. The
- * port variables are cleared because the API refuses to start while any of them holds a value. The connection
- * string is included only when the rule resolves one, so loading the Playwright configuration never requires a
- * database.
+ * Unprefixed `Urls` overrides appsettings.json. Port variables are cleared because the API refuses to start
+ * while any of them holds a value. If no connection string resolves, only inherited aliases are cleared.
  *
  * @param {number} [port] The loopback port to listen on; defaults to {@link apiPort}.
  * @returns {Record<string, string>}
  */
 export function apiEnvironment(port = apiPort) {
   const connectionString = tryConnectionString();
-  return {
-    Urls: `http://127.0.0.1:${port}`,
+  const urls = `http://127.0.0.1:${port}`;
+  const env = {
+    Urls: urls,
     ...(connectionString === null ? {} : { ConnectionStrings__EpiInfo: connectionString }),
     ASPNETCORE_HTTP_PORTS: '',
     ASPNETCORE_HTTPS_PORTS: '',
@@ -139,6 +157,17 @@ export function apiEnvironment(port = apiPort) {
     HTTP_PORTS: '',
     HTTPS_PORTS: '',
   };
+
+  for (const key of Object.keys(process.env)) {
+    if (key === 'ConnectionStrings__EpiInfo' || Object.hasOwn(env, key)) continue;
+    const normalized = apiConfigurationKey(key);
+    if (normalized === 'urls') env[key] = urls;
+    else if (normalized === 'connectionstrings:epiinfo') env[key] = connectionString ?? '';
+    // LoopbackGuard also checks the full host-prefixed port keys.
+    else if (/^(?:(?:aspnetcore|dotnet)_)?https?_ports$/.test(normalized)) env[key] = '';
+  }
+
+  return env;
 }
 
 /**

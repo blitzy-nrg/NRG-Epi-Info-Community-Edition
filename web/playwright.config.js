@@ -5,11 +5,13 @@
 // e2e/support/env.js, which the spec and the SQL probe also read, so all three use one URL and one connection
 // string.
 //
-// Loading this file never throws and never contacts a database: `npm run lint` lists the tests through
-// scripts/test-lists.mjs with no database configured, and listing starts neither the web server nor a browser.
+// Loading this file throws only for an invalid E2E_BASE_URL and needs no database or connection variables.
+// `npm run lint` lists the tests through scripts/test-lists.mjs without starting the web server or a browser.
 
 import { defineConfig, devices } from '@playwright/test';
-import { baseURL, readinessURL, apiEnvironment } from './e2e/support/env.js';
+import { requireValidBaseURL, readinessURL, apiEnvironment } from './e2e/support/env.js';
+
+const validBaseURL = requireValidBaseURL();
 
 export default defineConfig({
   // Without testDir Playwright scans all of web/ and loads the Vitest files under src/.
@@ -31,7 +33,7 @@ export default defineConfig({
   expect: { timeout: 10_000 },
 
   use: {
-    baseURL,
+    baseURL: validBaseURL,
     trace: 'retain-on-failure',
   },
 
@@ -44,7 +46,7 @@ export default defineConfig({
     // An IPv4 literal, because `localhost` may resolve to ::1, where the loopback-bound API does not listen.
     // Playwright counts only 200 to 403 as ready, so the 503 /health answers without SQL Server never passes.
     url: readinessURL,
-    // Merged over process.env: the unprefixed Urls for the port of baseURL, the connection string when one is
+    // Merged over process.env: the unprefixed Urls for the validated port, the connection string when one is
     // configured, and the cleared port variables the API's LoopbackGuard refuses to start with.
     env: apiEnvironment(),
     // Always the server started here, with this build and database; a taken port fails the run as "already used".

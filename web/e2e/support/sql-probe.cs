@@ -7,11 +7,12 @@
 //   dotnet run e2e/support/sql-probe.cs -- <table> <globalRecordId>
 // and read the last non-empty stdout line, because dotnet run may print build output first.
 //
-// --identity prints DB_NAME() and exits 0 only for EpiRehearsal (3 otherwise), so callers never write elsewhere.
+// --identity prints DB_NAME() and exits 0 only for EpiRehearsal with exactly one metaViews row for each of
+// CaseReport and FoodHistory.
 // <table> <globalRecordId> prints the row of one allowlisted data table as a single-line JSON object, or null.
 //
-// Exit codes: 0 success, 1 usage or configuration, 2 server unreachable or login refused, 3 wrong database,
-// 4 query or unexpected failure.
+// Exit codes: 0 success, 1 usage or configuration, 2 server unreachable or login refused, 3 wrong database
+// or rehearsal metadata not loaded, 4 query or unexpected failure.
 //
 // The connection string is read only from ConnectionStrings__EpiInfo, and its data source is the only part ever
 // printed. Exception messages are never printed: a SqlException message can quote values or object names.
@@ -127,7 +128,46 @@ static async Task<int> PrintIdentityAsync(SqlConnection connection)
 
     Console.Out.WriteLine(name ?? string.Empty);
     Console.Out.Flush();
-    return string.Equals(name, ExpectedDatabase, StringComparison.Ordinal) ? 0 : 3;
+    if (!string.Equals(name, ExpectedDatabase, StringComparison.Ordinal))
+    {
+        return 3;
+    }
+
+    string[] seededForms = ["CaseReport", "FoodHistory"];
+    IEnumerable<string> names;
+    try
+    {
+        names = await connection.QueryAsync<string>(new CommandDefinition(
+            "SELECT [Name] FROM [dbo].[metaViews] WHERE [Name] IN @names",
+            new { names = seededForms }, commandTimeout: CommandTimeoutSeconds));
+    }
+    catch (SqlException e) when (e.Number == 208)
+    {
+        Console.Error.WriteLine($"{ExpectedDatabase} is not loaded: metaViews is missing (SqlException {e.Number})");
+        return 3;
+    }
+    catch (SqlException e)
+    {
+        Console.Error.WriteLine($"Query failed (SqlException {e.Number})");
+        return 4;
+    }
+
+    foreach (var form in seededForms)
+    {
+        var count = names.Count(candidate => string.Equals(candidate, form, StringComparison.OrdinalIgnoreCase));
+        if (count == 0)
+        {
+            Console.Error.WriteLine($"{ExpectedDatabase} is not loaded: metaViews lacks {form}");
+            return 3;
+        }
+        if (count > 1)
+        {
+            Console.Error.WriteLine($"{ExpectedDatabase} is not loaded: metaViews holds {form} more than once");
+            return 3;
+        }
+    }
+
+    return 0;
 }
 
 static async Task<int> PrintRowAsync(SqlConnection connection, string table, string globalRecordId)
