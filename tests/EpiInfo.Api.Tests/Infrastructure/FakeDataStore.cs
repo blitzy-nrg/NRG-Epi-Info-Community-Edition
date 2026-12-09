@@ -13,14 +13,16 @@ namespace EpiInfo.Api.Tests.Infrastructure;
 // The in-memory store behind every database-free API test. It honours the IDataStore rules the services rely
 // on (unknown form, own-status positions, null for absent records, 409 and 204 semantics, the 200-item search
 // cap) without SQL, so contract tests prove the API layer alone. Search applies the shared parser's typed
-// predicates in memory using ordinal case-insensitive matching, not the database collation. The integration
-// tests prove the SQL semantics of search and the q filter against SQL Server.
+// predicates in memory. The list q filter matches substrings of the grid values' SQL text forms. Both use
+// ordinal case-insensitive text matching, not database collation, which integration tests exercise against SQL Server.
 
 /// <summary>One form the fake store holds: its definition, its check-code program and its seeded records.</summary>
 /// <param name="Definition">
-/// The form definition. The store returns it from <c>GetFormAsync</c> with an empty
-/// <see cref="FormDefinition.UnsupportedCheckCode"/>; every <see cref="FormDefinition.GridColumns"/> entry must
-/// name a data field of it.
+/// The form definition, with pages in position order. Each page's field sequence supplies the store's tab order:
+/// a field with no metadata tab index sorts last and reports <c>0</c>.
+/// <see cref="FormDefinition.GridColumns"/> must list exactly the first eight data fields in that order, using
+/// their stored names. <c>GetFormAsync</c> returns the store's read-only snapshot with an empty
+/// <see cref="FormDefinition.UnsupportedCheckCode"/>.
 /// </param>
 /// <param name="Program">The check-code program <c>GetCheckCodeAsync</c> returns, or null for none.</param>
 /// <param name="Records">The records the store starts with, in <c>UniqueKey</c> order (keys 1, 2, 3, ...).</param>
@@ -208,7 +210,7 @@ public static class FakeForms
     public const string Score = "Score";
 
     // The grid shows the first 8 data fields, as FormDefinitionBuilder fills GridColumns for a real form.
-    private const int GridColumnCount = 8;
+    internal const int GridColumnCount = 8;
 
     private static readonly FieldValidation NoRules = new(false, false, null, null, null, null);
 
@@ -355,11 +357,17 @@ public static class FakeForms
 /// <param name="Method">The <see cref="IDataStore"/> member name, for example <c>CreateRecordAsync</c>.</param>
 /// <param name="ViewId">The form id argument, or null for a member that takes none.</param>
 /// <param name="GlobalRecordId">The record id argument, or null for a member that takes none.</param>
-/// <param name="Values">
-/// A copy of the values a create or update received, keyed as supplied; for a search, each criterion's field
-/// mapped to its raw value; null for every other member.
+/// <param name="Values">A copy of the values a create or update received, keyed as supplied; null otherwise.</param>
+/// <param name="Criteria">
+/// A read-only copy of the search criteria in the order received, with field names and values as supplied;
+/// null for a null criteria argument or any other member.
 /// </param>
-public sealed record FakeCall(string Method, int? ViewId, string? GlobalRecordId, IReadOnlyDictionary<string, object?>? Values);
+public sealed record FakeCall(
+    string Method,
+    int? ViewId,
+    string? GlobalRecordId,
+    IReadOnlyDictionary<string, object?>? Values,
+    IReadOnlyList<SearchCriterion>? Criteria = null);
 
 /// <summary>
 /// An in-memory <see cref="IDataStore"/> over <see cref="FakeForm"/>s, with a call log and failure injection,
@@ -372,8 +380,8 @@ public sealed record FakeCall(string Method, int? ViewId, string? GlobalRecordId
 /// are over the active records when it is active and over every record when it is deleted; absent records give
 /// null or false; an update of a deleted record throws <see cref="RecordDeletedException"/> and writes nothing;
 /// deleting a deleted record writes nothing and returns true. Search applies the shared parser's typed predicates
-/// in memory with ordinal comparisons instead of full SQL collation; the <c>q</c> filter is a plain contains match.
-/// Integration tests prove their SQL semantics against SQL Server.
+/// in memory. The list's <c>q</c> filter matches substrings of the grid values' SQL text forms. Both use ordinal
+/// case-insensitive text matching rather than database collation, which integration tests exercise against SQL Server.
 /// </para>
 /// <para>
 /// Every member logs a <see cref="FakeCall"/> first, then applies the failure selector, then honours the
@@ -405,11 +413,15 @@ public sealed class FakeDataStore : IDataStore
     }
 
     /// <summary>Creates a store holding <paramref name="forms"/>, each with its seeded records.</summary>
-    /// <param name="forms">The forms; their view ids must be distinct.</param>
-    /// <exception cref="ArgumentNullException"><paramref name="forms"/> or one of its parts is null.</exception>
+    /// <param name="forms">The forms; the store takes a read-only snapshot of each definition.</param>
+    /// <exception cref="ArgumentNullException">
+    /// The forms array, a form, a definition, its pages or grid columns, a page, its fields, a field, its name
+    /// or validation, a grid column, the seeded records, a seed or its values is null.
+    /// </exception>
     /// <exception cref="ArgumentException">
-    /// Two forms share a view id, a grid column names no data field, or a seed has a status other than 0 or 1,
-    /// a key that names no data field, or an id already used in its form.
+    /// Two forms share a view id; a form's pages are not in position order; its grid columns do not exactly
+    /// match the stored names of the first eight data fields in definition order; or a seed has a status other
+    /// than 0 or 1, a key that names no data field, or an id already used in its form.
     /// </exception>
     /// <exception cref="InvalidOperationException">
     /// A non-<c>null</c> seeded value does not have its field's exact column-family CLR type, or is a
@@ -672,6 +684,11 @@ public sealed class FakeDataStore : IDataStore
                     return false;
                 }
 
+                if (record.RecStatus == 0)
+                {
+                    return true;
+                }
+
                 record.RecStatus = 0;
                 return true;
             }
@@ -680,7 +697,7 @@ public sealed class FakeDataStore : IDataStore
     /// <inheritdoc />
     public Task<SearchResponse> SearchAsync(
         int viewId, IReadOnlyList<SearchCriterion> criteria, bool includeDeleted, CancellationToken ct) =>
-        Run(nameof(SearchAsync), viewId, null, CriteriaSnapshot(criteria), ct, () =>
+        Run(nameof(SearchAsync), viewId, null, null, ct, () =>
         {
             ArgumentNullException.ThrowIfNull(criteria);
             lock (gate)
@@ -701,7 +718,7 @@ public sealed class FakeDataStore : IDataStore
 
                 return new SearchResponse(Array.AsReadOnly(items), matches.Count, matches.Count > SearchCap);
             }
-        });
+        }, criteria: criteria is null ? null : Array.AsReadOnly(criteria.ToArray()));
 
     /// <inheritdoc />
     public Task PingAsync(CancellationToken ct) =>
@@ -723,12 +740,13 @@ public sealed class FakeDataStore : IDataStore
         string? globalRecordId,
         IReadOnlyDictionary<string, object?>? values,
         CancellationToken ct,
-        Func<T> body)
+        Func<T> body,
+        IReadOnlyList<SearchCriterion>? criteria = null)
     {
         Func<string, Exception?>? selector;
         lock (gate)
         {
-            calls.Add(new FakeCall(method, viewId, globalRecordId, values));
+            calls.Add(new FakeCall(method, viewId, globalRecordId, values, criteria));
             selector = failure;
         }
 
@@ -772,36 +790,58 @@ public sealed class FakeDataStore : IDataStore
         return new ReadOnlyDictionary<string, object?>(copy);
     }
 
-    private static IReadOnlyDictionary<string, object?>? CriteriaSnapshot(IReadOnlyList<SearchCriterion>? criteria)
-    {
-        if (criteria is null)
-        {
-            return null;
-        }
-
-        var copy = new Dictionary<string, object?>(StringComparer.Ordinal);
-        foreach (var criterion in criteria)
-        {
-            if (criterion is { Field: { } field })
-            {
-                copy[field] = criterion.Value;
-            }
-        }
-
-        return new ReadOnlyDictionary<string, object?>(copy);
-    }
-
-    // The text a grid value is matched by: strings as stored, numbers as their signed canonical decimal,
+    // The SQL text forms used by list q: strings as stored, floats in the default SQL Server format,
     // booleans as true/false, option indexes as integers and dates as the YYYY-MM-DD scalar they already are.
     private static string? TextForm(object? scalar) => scalar switch
     {
         null => null,
         string text => text,
-        double number => (number < 0 ? "-" : string.Empty) + FieldValueCodec.CanonicalDecimal(number),
+        double number => SqlFloatText(number),
         bool flag => flag ? "true" : "false",
         int index => index.ToString(CultureInfo.InvariantCulture),
         _ => throw new InvalidOperationException($"A scalar of CLR type {scalar.GetType().Name} has no text form."),
     };
+
+    // Reproduces SQL Server's default float-to-nvarchar text for finite values. Round the 17-digit decimal
+    // half-up to six significant digits, not the exact binary value or its shortest round-trip text.
+    private static string SqlFloatText(double number)
+    {
+        var sign = double.IsNegative(number) ? "-" : string.Empty;
+        if (number == 0)
+        {
+            return sign + "0";
+        }
+
+        var culture = CultureInfo.InvariantCulture;
+        var scientific = Math.Abs(number).ToString("E16", culture).AsSpan();
+        var exponent = int.Parse(scientific[(scientific.IndexOf('E') + 1)..], culture);
+        var significand = (scientific[0] - '0') * 100_000 + int.Parse(scientific.Slice(2, 5), culture);
+        if (scientific[7] >= '5')
+        {
+            significand++;
+        }
+
+        if (significand == 1_000_000)
+        {
+            significand /= 10;
+            exponent++;
+        }
+
+        var digits = significand.ToString(culture).TrimEnd('0');
+        if (exponent is < -4 or >= 6)
+        {
+            var mantissa = digits.Length == 1 ? digits : digits.Insert(1, ".");
+            return sign + mantissa + "e" + (exponent < 0 ? "-" : "+") + Math.Abs(exponent).ToString("D3", culture);
+        }
+
+        var decimalPoint = exponent + 1;
+        return sign + (decimalPoint switch
+        {
+            <= 0 => "0." + new string('0', -decimalPoint) + digits,
+            _ when decimalPoint >= digits.Length => digits.PadRight(decimalPoint, '0'),
+            _ => digits.Insert(decimalPoint, "."),
+        });
+    }
 
     private sealed class StoredRecord(string globalRecordId, int uniqueKey, int recStatus, Dictionary<string, object?> values)
     {
@@ -827,25 +867,62 @@ public sealed class FakeDataStore : IDataStore
             ArgumentNullException.ThrowIfNull(form.Definition);
             ArgumentNullException.ThrowIfNull(form.Records);
 
-            // The store contract returns an empty UnsupportedCheckCode; the API fills it from the interpreter.
-            Definition = form.Definition.UnsupportedCheckCode.Count == 0
-                ? form.Definition
-                : form.Definition with { UnsupportedCheckCode = [] };
-            Program = form.Program;
-            index = new FormIndex(Definition);
+            var definition = form.Definition;
+            ArgumentNullException.ThrowIfNull(definition.Pages);
+            ArgumentNullException.ThrowIfNull(definition.GridColumns);
 
-            var grid = new List<FieldDef>();
-            foreach (var column in Definition.GridColumns)
+            // Own the collections so the returned definition and the indexes cannot drift apart.
+            var pages = definition.Pages.ToArray();
+            for (var i = 0; i < pages.Length; i++)
             {
-                if (index.Resolve(column) is not { Class: FieldClass.Data, Field: { } field })
+                var page = pages[i];
+                ArgumentNullException.ThrowIfNull(page);
+                ArgumentNullException.ThrowIfNull(page.Fields);
+                if (i > 0 && page.Position < pages[i - 1].Position)
                 {
-                    throw new ArgumentException("A grid column of a fake form names no data field.", nameof(form));
+                    throw new ArgumentException("The pages of a fake form must be in position order.", nameof(form));
                 }
 
-                grid.Add(field);
+                var fields = page.Fields.ToArray();
+                for (var j = 0; j < fields.Length; j++)
+                {
+                    var field = fields[j];
+                    ArgumentNullException.ThrowIfNull(field);
+                    ArgumentNullException.ThrowIfNull(field.Name);
+                    ArgumentNullException.ThrowIfNull(field.Validation);
+
+                    fields[j] = field with
+                    {
+                        Options = field.Options is { } options ? Array.AsReadOnly(options.ToArray()) : null,
+                    };
+                }
+
+                pages[i] = page with { Fields = Array.AsReadOnly(fields) };
             }
 
-            gridFields = grid.AsReadOnly();
+            var columns = definition.GridColumns.ToArray();
+            foreach (var column in columns)
+            {
+                ArgumentNullException.ThrowIfNull(column);
+            }
+
+            // The store returns no check-code diagnostics; the API fills them from the interpreter.
+            Definition = definition with
+            {
+                Pages = Array.AsReadOnly(pages),
+                GridColumns = Array.AsReadOnly(columns),
+                UnsupportedCheckCode = [],
+            };
+            Program = form.Program;
+            index = new FormIndex(Definition);
+            gridFields = Array.AsReadOnly(index.DataFields.Take(FakeForms.GridColumnCount).ToArray());
+            if (!Definition.GridColumns.SequenceEqual(gridFields.Select(field => field.Name), StringComparer.Ordinal))
+            {
+                throw new ArgumentException(
+                    $"The grid columns of a fake form must match its first {FakeForms.GridColumnCount} data fields exactly, " +
+                    "in page position, then tab index, order.",
+                    nameof(form));
+            }
 
             foreach (var seed in form.Records)
             {
@@ -876,8 +953,14 @@ public sealed class FakeDataStore : IDataStore
         public IReadOnlyList<StoredRecord> SetOf(bool includeDeleted) =>
             includeDeleted ? Records : Records.Where(record => record.RecStatus == 1).ToList();
 
-        public StoredRecord? Find(string globalRecordId) =>
-            Records.Find(record => string.Equals(record.GlobalRecordId, globalRecordId, StringComparison.OrdinalIgnoreCase));
+        /// <summary>Finds a record using the seeded database's ID equality, or returns null for no match.</summary>
+        /// <remarks>
+        /// SQL Server's space-padded <c>nvarchar</c> equality ignores trailing U+0020 spaces on both operands.
+        /// The fake assumes the seeded case-insensitive collation and compares IDs ordinally ignoring case;
+        /// accent and culture rules are left to SQL integration tests. A null ID never matches.
+        /// </remarks>
+        public StoredRecord? Find(string? globalRecordId) =>
+            globalRecordId is null ? null : Records.Find(record => TextEquals(record.GlobalRecordId, globalRecordId));
 
         public StoredRecord Add(int recStatus, IReadOnlyDictionary<string, object?> values, string globalRecordId)
         {
@@ -974,12 +1057,18 @@ public sealed class FakeDataStore : IDataStore
         public (string Field, ParsedCriterion Predicate)[] ParseCriteria(IReadOnlyList<SearchCriterion> criteria)
         {
             var predicates = new (string, ParsedCriterion)[criteria.Count];
+            var seen = new HashSet<string>(StringComparer.Ordinal);
             for (var i = 0; i < criteria.Count; i++)
             {
                 var criterion = criteria[i];
                 if (index.Resolve(criterion.Field) is not { Class: FieldClass.Data, Field: { } field })
                 {
                     throw new ArgumentException("A search criterion names no data field of the form.", nameof(criteria));
+                }
+
+                if (!seen.Add(field.Name))
+                {
+                    throw new ArgumentException("The store received two search criteria for one field.", nameof(criteria));
                 }
 
                 predicates[i] = (field.Name, SearchCriterionParser.ParseValidated(field.FieldType, criterion.Value));
