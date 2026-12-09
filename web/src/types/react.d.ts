@@ -74,9 +74,13 @@ declare module 'react' {
 
   export type DependencyList = readonly unknown[];
 
-  // A void-returning callback type also accepts an effect that returns its
-  // cleanup function; `void | Destructor` would break no-invalid-void-type.
-  export type EffectCallback = () => void;
+  // A plain `() => void` lets TypeScript ignore the returned value. The
+  // type-only brand keeps the cleanup return checked without adding an export at runtime.
+  // eslint-disable-next-line @typescript-eslint/no-invalid-void-type -- Cleanups return no value.
+  export type Destructor = () => void | { readonly __effectCleanup: unique symbol };
+
+  // eslint-disable-next-line @typescript-eslint/no-invalid-void-type -- No value, or a sync cleanup.
+  export type EffectCallback = () => void | Destructor;
 
   /* --------------------------------------------------------------- Context */
 

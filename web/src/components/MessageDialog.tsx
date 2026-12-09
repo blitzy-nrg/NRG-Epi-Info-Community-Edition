@@ -1,4 +1,4 @@
-import { useId } from 'react';
+import { useId, useState } from 'react';
 import { useModalFocus } from './ConfirmDialog';
 
 export type MessageDialogProps = { message: string; title: string | null; onClose: () => void };
@@ -7,13 +7,27 @@ export type MessageDialogProps = { message: string; title: string | null; onClos
  * The message box of a check-code DIALOG statement. It shows one dialog of a
  * field-event response; the caller holds the queue and renders the next
  * dialog after onClose, so dialogs appear one after another in execution
- * order. OK takes the initial focus and Escape closes, both through the
- * shared modal-focus hook.
- *
- * The message is plain text, and the .dialog rules of app.css keep the line
- * breaks the program wrote.
+ * order. Each presentation mounts a new dialog and focuses OK so even two
+ * identical messages are announced separately.
  */
 export function MessageDialog({ message, title, onClose }: MessageDialogProps): JSX.Element {
+  const [presentation, setPresentation] = useState(0);
+  const close = (): void => {
+    setPresentation((previous) => previous + 1);
+    onClose();
+  };
+  return (
+    <MessagePresentation
+      key={JSON.stringify([presentation, message, title])}
+      message={message}
+      title={title}
+      onClose={close}
+    />
+  );
+}
+
+// The message is plain text; the .dialog rules keep the program's line breaks.
+function MessagePresentation({ message, title, onClose }: MessageDialogProps): JSX.Element {
   const titleId = useId();
   const messageId = useId();
   const { dialogRef, initialFocusRef, onKeyDown } = useModalFocus<HTMLButtonElement>(onClose);

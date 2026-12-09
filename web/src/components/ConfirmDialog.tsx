@@ -1,15 +1,13 @@
-import { useEffect, useId, useRef } from 'react';
+import { useId, useLayoutEffect, useRef } from 'react';
 import type { KeyboardEvent, RefObject } from 'react';
 
 /*
- * The delete confirmation, and the one modal-focus hook every dialog of the
- * client shares: FindRecordDialog and MessageDialog import useModalFocus from
- * here, so initial focus, the Tab trap, Escape and focus return are
- * implemented once.
+ * The delete confirmation and the modal-focus hook shared by FindRecordDialog
+ * and MessageDialog. The stack isolates the topmost dialog, contains and
+ * recovers its focus, and hands focus back when it closes.
  *
  * Dialogs are role="dialog" divs, not native <dialog> elements, because jsdom
- * does not implement showModal(); the hook supplies the focus behaviour that
- * showModal() would.
+ * does not implement showModal().
  */
 
 export type ModalFocus<T extends HTMLElement> = {
@@ -21,110 +19,344 @@ export type ModalFocus<T extends HTMLElement> = {
   onKeyDown: (event: KeyboardEvent<HTMLDivElement>) => void;
 };
 
-// Every element that can sit in the tab order; an explicit tabindex of -1
-// takes any of them out of it.
-const TABBABLE = ['button', 'input:not([type="hidden"])', 'select', 'textarea', 'a[href]', '[tabindex]']
-  .map((selector) => `${selector}:not([tabindex="-1"])`)
-  .join(', ');
+type ModalFocusOptions = { returnFocusRef?: RefObject<HTMLElement> };
+type ReturnTarget = { opener: HTMLElement | null; fallback?: RefObject<HTMLElement> };
+type ModalEntry = {
+  dialog: HTMLDivElement;
+  initialFocusRef: RefObject<HTMLElement>;
+  callbacks: RefObject<ModalFocusOptions & { onEscape: () => void }>;
+  returnTo: ReturnTarget;
+  lastFocused: HTMLElement | null;
+};
+
+const modalStack: ModalEntry[] = [];
+const managedInert = new Set<Element>();
+let observer: MutationObserver | undefined;
+let pendingReturn: ReturnTarget | undefined;
+
+const TABBABLE = 'button, input, select, textarea, a[href], [tabindex]';
+
+function canFocus(element: Element | null): element is HTMLElement {
+  if (
+    !(element instanceof HTMLElement) ||
+    !element.isConnected ||
+    element.matches(':disabled, input[type="hidden"]') ||
+    element.closest('[inert]') !== null ||
+    Boolean(element.parentElement?.closest('[hidden="until-found" i]'))
+  ) {
+    return false;
+  }
+  // Author CSS can override the default display: none for [hidden].
+  // A descendant can override inherited visibility, but not a hidden ancestor subtree.
+  const { display, visibility } = getComputedStyle(element);
+  if (display === 'none' || visibility === 'hidden' || visibility === 'collapse') {
+    return false;
+  }
+  for (let ancestor = element.parentElement; ancestor !== null; ancestor = ancestor.parentElement) {
+    const style = getComputedStyle(ancestor);
+    if (style.display === 'none' || style.getPropertyValue('content-visibility') === 'hidden') {
+      return false;
+    }
+  }
+  if (typeof element.checkVisibility !== 'function') {
+    return true;
+  }
+  return element.checkVisibility({ visibilityProperty: true });
+}
 
 function tabbableWithin(container: HTMLElement): HTMLElement[] {
-  return Array.from(container.querySelectorAll<HTMLElement>(TABBABLE)).filter(
-    (element) => !element.matches(':disabled') && element.closest('[hidden]') === null,
-  );
+  // Positive tabindex values precede the implicit and explicit zeroes.
+  const order = (element: HTMLElement): number => element.tabIndex || Number.POSITIVE_INFINITY;
+  return Array.from(container.querySelectorAll<HTMLElement>(TABBABLE))
+    .filter((element) => element.tabIndex >= 0 && canFocus(element))
+    .sort((left, right) => order(left) - order(right));
+}
+
+function tryFocus(element: HTMLElement | null): boolean {
+  if (!canFocus(element)) {
+    return false;
+  }
+  element.focus();
+  return document.activeElement === element;
+}
+
+function isInside(modal: ModalEntry, target: EventTarget | null): boolean {
+  return target instanceof Node && modal.dialog.contains(target);
+}
+
+function focusInside(modal: ModalEntry, element: HTMLElement | null): boolean {
+  return isInside(modal, element) && tryFocus(element);
+}
+
+function recoverFocus(modal: ModalEntry): void {
+  if (focusInside(modal, modal.lastFocused) || focusInside(modal, modal.initialFocusRef.current)) {
+    return;
+  }
+  if (!tabbableWithin(modal.dialog).some(tryFocus)) {
+    tryFocus(modal.dialog);
+  }
+}
+
+function syncBackground(records: MutationRecord[] = []): void {
+  // Only undo attributes we set. A subsequent app write to inert takes ownership.
+  for (const record of records.concat(observer?.takeRecords() ?? [])) {
+    if (record.attributeName === 'inert' && record.target instanceof Element) {
+      managedInert.delete(record.target);
+    }
+  }
+  const outside = new Set<Element>();
+  const top = modalStack.at(-1);
+  if (top !== undefined && document.body.contains(top.dialog)) {
+    // Starting at the dialog also excludes siblings inside a shared backdrop.
+    // For a nested modal, an ancestor cannot itself be inert: isolate its other branches.
+    for (
+      let branch: Element = top.dialog;
+      branch !== document.body && branch.parentElement;
+      branch = branch.parentElement
+    ) {
+      for (const sibling of branch.parentElement.children) {
+        if (sibling !== branch) {
+          outside.add(sibling);
+        }
+      }
+    }
+  }
+  for (const element of managedInert) {
+    if (!outside.has(element)) {
+      element.removeAttribute('inert');
+      managedInert.delete(element);
+    }
+  }
+  for (const element of outside) {
+    if (!element.hasAttribute('inert')) {
+      element.setAttribute('inert', '');
+      managedInert.add(element);
+    }
+  }
+  // Do not mistake the hook's own synchronous writes for app changes.
+  observer?.takeRecords();
+}
+
+function checkFocus(modal: ModalEntry): void {
+  const active = document.activeElement;
+  if (modalStack.at(-1) === modal && (!isInside(modal, active) || !canFocus(active))) {
+    recoverFocus(modal);
+  }
+}
+
+function onFocusIn(event: FocusEvent): void {
+  const top = modalStack.at(-1);
+  if (top === undefined) {
+    return;
+  }
+  const target = event.target;
+  if (isInside(top, target) && target instanceof Element && canFocus(target)) {
+    if (target !== top.dialog) {
+      top.lastFocused = target;
+    }
+  } else {
+    event.stopPropagation();
+    recoverFocus(top);
+  }
+}
+
+function onFocusOut(event: FocusEvent): void {
+  const top = modalStack.at(-1);
+  if (top !== undefined && event.relatedTarget === null) {
+    // A bare blur emits no focusin. Wait until the browser finishes any
+    // native focus transition before treating body as lost focus.
+    setTimeout(() => checkFocus(top), 0);
+  }
+}
+
+function blockOutsidePress(event: MouseEvent): void {
+  const top = modalStack.at(-1);
+  if (top !== undefined && !isInside(top, event.target)) {
+    event.preventDefault();
+    event.stopPropagation();
+    checkFocus(top);
+  }
+}
+
+type ModalKey = Pick<globalThis.KeyboardEvent, 'key' | 'shiftKey' | 'preventDefault' | 'stopPropagation'>;
+
+function handleKeyDown(modal: ModalEntry, event: ModalKey, fromOutside = false): void {
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    event.stopPropagation();
+    modal.callbacks.current?.onEscape();
+    return;
+  }
+  if (event.key !== 'Tab') {
+    return;
+  }
+  const tabbable = tabbableWithin(modal.dialog);
+  const active = document.activeElement;
+  const index = active instanceof HTMLElement ? tabbable.indexOf(active) : -1;
+  const step = event.shiftKey ? -1 : 1;
+  const next = index + step;
+  const count = tabbable.length;
+  if (fromOutside || index < 0 || next < 0 || next >= count) {
+    event.preventDefault();
+    const wrap = event.shiftKey ? count - 1 : 0;
+    const target = index < 0 || next < 0 || next >= count ? wrap : next;
+    for (let attempt = 0, candidate = target; attempt < count; attempt += 1) {
+      if (tryFocus(tabbable[candidate] ?? null)) {
+        return;
+      }
+      candidate = (candidate + step + count) % count;
+    }
+    tryFocus(modal.dialog);
+  }
+}
+
+function onDocumentKeyDown(event: globalThis.KeyboardEvent): void {
+  const top = modalStack.at(-1);
+  if (top === undefined) {
+    return;
+  }
+  // Escape is claimed before any nested handler. Ordinary Tab events inside
+  // the dialog are handled by its returned onKeyDown instead.
+  const fromOutside = !isInside(top, event.target);
+  if (event.key === 'Escape' || (event.key === 'Tab' && fromOutside)) {
+    handleKeyDown(top, event, fromOutside);
+    if (fromOutside && event.key === 'Tab') {
+      event.stopPropagation();
+    }
+  }
+}
+
+function startModalGuards(): void {
+  document.addEventListener('focusin', onFocusIn, true);
+  document.addEventListener('focusout', onFocusOut, true);
+  document.addEventListener('keydown', onDocumentKeyDown, true);
+  document.addEventListener('mousedown', blockOutsidePress, true);
+  document.addEventListener('click', blockOutsidePress, true);
+  observer = new MutationObserver((records) => {
+    syncBackground(records);
+    const top = modalStack.at(-1);
+    if (top !== undefined) {
+      checkFocus(top);
+    }
+  });
+  observer.observe(document.body, {
+    subtree: true,
+    childList: true,
+    attributeFilter: ['disabled', 'hidden', 'inert', 'tabindex', 'class', 'style', 'type'],
+  });
+}
+
+function stopModalGuards(): void {
+  observer?.disconnect();
+  observer = undefined;
+  document.removeEventListener('focusin', onFocusIn, true);
+  document.removeEventListener('focusout', onFocusOut, true);
+  document.removeEventListener('keydown', onDocumentKeyDown, true);
+  document.removeEventListener('mousedown', blockOutsidePress, true);
+  document.removeEventListener('click', blockOutsidePress, true);
+}
+
+function unregisterModal(modal: ModalEntry): void {
+  const index = modalStack.indexOf(modal);
+  if (index < 0) {
+    return;
+  }
+  const wasTop = index === modalStack.length - 1;
+  const destination = {
+    opener: modal.returnTo.opener,
+    fallback: modal.callbacks.current?.returnFocusRef ?? modal.returnTo.fallback,
+  };
+  modalStack.splice(index, 1);
+  const next = modalStack[index];
+  if (next !== undefined && isInside(modal, next.returnTo.opener)) {
+    next.returnTo = destination;
+  }
+  syncBackground();
+  if (modalStack.length === 0) {
+    stopModalGuards();
+  }
+  if (wasTop) {
+    pendingReturn = destination;
+    queueMicrotask(() => {
+      if (pendingReturn !== destination) {
+        return;
+      }
+      pendingReturn = undefined;
+      const top = modalStack.at(-1);
+      if (top !== undefined) {
+        if (!focusInside(top, destination.opener)) {
+          recoverFocus(top);
+        }
+      } else if (!tryFocus(destination.opener)) {
+        tryFocus(destination.fallback?.current ?? null);
+      }
+    });
+  }
 }
 
 /**
- * Focus management for a modal dialog. On open it remembers the focused
- * element and focuses initialFocusRef, or the dialog itself when that ref is
- * unset or its element cannot take focus (a disabled picker, for example). On
- * close it returns focus to the remembered element while that is still in the
- * document. Tab and Shift+Tab cycle inside the dialog, a press outside it
- * never takes focus away, and Escape calls the latest onEscape.
+ * The topmost dialog owns focus, Tab and Escape while the background is inert.
+ * On open, focus the initial element or the dialog itself if it cannot accept
+ * focus. Escaped or lost focus returns to the last usable control, then the
+ * initial control, the first tabbable, or the dialog.
+ *
+ * On close, release inertness before restoring focus to the opener, the
+ * preceding modal, or returnFocusRef. Restoration runs in a microtask so a
+ * replacement mounted in the same commit can inherit the opener without
+ * focusing the background between presentations.
  */
-export function useModalFocus<T extends HTMLElement>(onEscape: () => void): ModalFocus<T> {
+export function useModalFocus<T extends HTMLElement>(
+  onEscape: () => void,
+  { returnFocusRef }: ModalFocusOptions = {},
+): ModalFocus<T> {
   const dialogRef = useRef<HTMLDivElement>(null);
   const initialFocusRef = useRef<T>(null);
-  const onEscapeRef = useRef(onEscape);
+  const callbacks = useRef({ onEscape, returnFocusRef });
 
-  // Callers pass a new closure on every render; reading it through a ref keeps
-  // the mount effect below from re-running and pulling focus back.
-  useEffect(() => {
-    onEscapeRef.current = onEscape;
+  // Keep the latest committed callbacks without treating a rerender as a new modal.
+  useLayoutEffect(() => {
+    callbacks.current = { onEscape, returnFocusRef };
   });
 
-  useEffect(() => {
-    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const initial = initialFocusRef.current;
-    if (initial !== null) {
-      initial.focus();
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current;
+    if (dialog === null) {
+      return;
     }
-    // focus() on a disabled or hidden element is a silent no-op, which would
-    // leave keyboard focus behind the backdrop.
-    if (initial === null || document.activeElement !== initial) {
-      dialogRef.current?.focus();
+    const active = document.activeElement;
+    // React runs a child's layout effects before its parent's. Insert a modal
+    // mounted around an already registered descendant beneath that descendant.
+    const childIndex = modalStack.findIndex((entry) => dialog.contains(entry.dialog));
+    const child = modalStack[childIndex];
+    const modal: ModalEntry = {
+      dialog,
+      initialFocusRef,
+      callbacks,
+      returnTo: child?.returnTo ?? pendingReturn ?? {
+        opener: active instanceof HTMLElement && active !== document.body ? active : null,
+      },
+      lastFocused: null,
+    };
+    if (childIndex < 0) {
+      pendingReturn = undefined;
+      modalStack.push(modal);
+    } else {
+      modalStack.splice(childIndex, 0, modal);
     }
-    return () => {
-      if (opener !== null && opener.isConnected) {
-        opener.focus();
-      }
-    };
-  }, []);
-
-  // A press on the backdrop would move focus to <body>, outside the dialog,
-  // where Escape and the Tab trap no longer reach it. Cancelling the default
-  // keeps focus where it was. A press inside any modal is left alone, so a
-  // dialog stacked above this one (a check-code message over Find) stays
-  // usable.
-  useEffect(() => {
-    const keepFocusInside = (event: MouseEvent): void => {
-      const dialog = dialogRef.current;
-      const target = event.target;
-      if (
-        dialog !== null &&
-        target instanceof Element &&
-        !dialog.contains(target) &&
-        target.closest('[aria-modal="true"]') === null
-      ) {
-        event.preventDefault();
-      }
-    };
-    document.addEventListener('mousedown', keepFocusInside, true);
-    return () => {
-      document.removeEventListener('mousedown', keepFocusInside, true);
-    };
+    if (modalStack.length === 1) {
+      startModalGuards();
+    }
+    syncBackground();
+    if (modalStack.at(-1) === modal && !focusInside(modal, initialFocusRef.current)) {
+      tryFocus(dialog);
+    }
+    return () => unregisterModal(modal);
   }, []);
 
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>): void => {
-    if (event.key === 'Escape') {
-      // Stopped here so an outer Escape handler never also fires.
-      event.preventDefault();
-      event.stopPropagation();
-      onEscapeRef.current();
-      return;
-    }
-    if (event.key !== 'Tab') {
-      return;
-    }
-    const dialog = event.currentTarget;
-    const tabbable = tabbableWithin(dialog);
-    if (tabbable.length === 0) {
-      event.preventDefault();
-      dialog.focus();
-      return;
-    }
-    const first = tabbable[0];
-    const last = tabbable[tabbable.length - 1];
-    const active = document.activeElement;
-    // -1 when focus is on the dialog itself or on an untabbable descendant.
-    const index = active instanceof HTMLElement ? tabbable.indexOf(active) : -1;
-    if (event.shiftKey) {
-      if (index <= 0) {
-        event.preventDefault();
-        last.focus();
-      }
-    } else if (index === -1 || index === tabbable.length - 1) {
-      event.preventDefault();
-      first.focus();
+    const top = modalStack.at(-1);
+    if (top !== undefined && top.dialog === event.currentTarget) {
+      handleKeyDown(top, event);
     }
   };
 
@@ -138,6 +370,8 @@ export type ConfirmDialogProps = {
   cancelLabel?: string;
   onConfirm: () => void;
   onCancel: () => void;
+  /** A stable focus target for when the Delete trigger is disabled or removed. */
+  returnFocusRef?: RefObject<HTMLElement>;
 };
 
 /**
@@ -150,13 +384,21 @@ export function ConfirmDialog({
   title,
   message,
   confirmLabel,
-  cancelLabel = 'Cancel',
+  cancelLabel,
   onConfirm,
   onCancel,
+  returnFocusRef,
 }: ConfirmDialogProps): JSX.Element {
+  // Keep the dialog and both buttons accessible by name even when labels are blank.
+  const heading = title.trim() === '' ? 'Confirm' : title;
+  const confirmText = confirmLabel.trim() === '' ? 'Confirm' : confirmLabel;
+  const cancelText = cancelLabel?.trim() ? cancelLabel : 'Cancel';
+
   const titleId = useId();
   const messageId = useId();
-  const { dialogRef, initialFocusRef, onKeyDown } = useModalFocus<HTMLButtonElement>(onCancel);
+  const { dialogRef, initialFocusRef, onKeyDown } = useModalFocus<HTMLButtonElement>(onCancel, {
+    returnFocusRef,
+  });
 
   return (
     <div className="dialog-backdrop">
@@ -170,13 +412,13 @@ export function ConfirmDialog({
         ref={dialogRef}
         onKeyDown={onKeyDown}
       >
-        <h2 id={titleId}>{title}</h2>
+        <h2 id={titleId}>{heading}</h2>
         <p id={messageId}>{message}</p>
         <button type="button" className="button" ref={initialFocusRef} onClick={onCancel}>
-          {cancelLabel}
+          {cancelText}
         </button>
         <button type="button" className="button button--danger" onClick={onConfirm}>
-          {confirmLabel}
+          {confirmText}
         </button>
       </div>
     </div>

@@ -743,6 +743,13 @@ fieldset:has(input[type="radio"][aria-invalid="true"]) {
   background: var(--color-backdrop);
 }
 
+/* Inert backdrops, including those inside inert branches, stay below the
+   active modal regardless of DOM order. */
+.dialog-backdrop[inert],
+[inert] .dialog-backdrop {
+  z-index: 99;
+}
+
 /* The position and margin resets keep the box centred whether it is a
    role="dialog" div or a native dialog element. */
 .dialog {

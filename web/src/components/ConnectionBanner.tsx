@@ -3,14 +3,14 @@ export type ConnectionBannerProps = {
   detail: string;
   /** Repeats exactly the failed request; the caller decides what that is. */
   onRetry: () => void;
-  /** True while the retried request is in flight, so a second click cannot resend it. */
+  /** True while the retried request is in flight; shows progress and disables Retry. */
   busy?: boolean;
 };
 
 /**
- * The connection error shown for a 503 `database_unavailable` or a network
- * failure. It is presentational only: it never calls the API and leaves the
- * screen's unsaved values untouched.
+ * Shows a 503 `database_unavailable` or network error and announces retry
+ * progress without renaming the Retry button. It never calls the API or
+ * changes the screen's unsaved values.
  */
 export function ConnectionBanner({ detail, onRetry, busy = false }: ConnectionBannerProps): JSX.Element {
   // onRetry is called with no argument rather than passed as the handler: a
@@ -23,9 +23,13 @@ export function ConnectionBanner({ detail, onRetry, busy = false }: ConnectionBa
   return (
     <div role="alert" className="connection-banner">
       <p>{detail}</p>
-      <button type="button" className="button" onClick={retry} disabled={busy}>
-        Retry
-      </button>
+      {/* Share one flex item so the empty live region adds no gap. */}
+      <span>
+        <button type="button" className="button" onClick={retry} disabled={busy}>
+          Retry
+        </button>
+        <span aria-live="polite" aria-atomic="true">{busy ? ' Retrying…' : null}</span>
+      </span>
     </div>
   );
 }
