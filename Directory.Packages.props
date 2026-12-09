@@ -1,0 +1,30 @@
+<Project>
+  <!--
+    Central package versions for the projects under src/ and tests/ only.
+
+    NuGet imports this file into every project below the repository root, legacy
+    projects included. Legacy Epi.Data.EpiWeb declares an inline package Version,
+    which fails restore with NU1008 under central package management, so the
+    legacy projects must not see ManagePackageVersionsCentrally or these items.
+    The prefix test is case-sensitive so that the legacy Tests/ project stays out
+    even where the file system treats Tests/ and tests/ as one directory.
+  -->
+  <PropertyGroup>
+    <_EpiInfoWebRelativeDir>$([MSBuild]::MakeRelative($(MSBuildThisFileDirectory), $(MSBuildProjectDirectory)))</_EpiInfoWebRelativeDir>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="$([System.Text.RegularExpressions.Regex]::IsMatch('$(_EpiInfoWebRelativeDir)', '^(src|tests)[\\/]'))">
+    <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
+  </PropertyGroup>
+
+  <ItemGroup Condition="$([System.Text.RegularExpressions.Regex]::IsMatch('$(_EpiInfoWebRelativeDir)', '^(src|tests)[\\/]'))">
+    <PackageVersion Include="Microsoft.Data.SqlClient" Version="5.2.3" />
+    <PackageVersion Include="Dapper" Version="2.1.100" />
+    <PackageVersion Include="Microsoft.AspNetCore.OpenApi" Version="10.0.15" />
+    <PackageVersion Include="xunit" Version="2.9.3" />
+    <PackageVersion Include="xunit.runner.visualstudio" Version="2.8.2" />
+    <PackageVersion Include="Microsoft.NET.Test.Sdk" Version="17.14.2" />
+    <!-- Line-coverage collector for tests/EpiInfo.Domain.Tests and tests/EpiInfo.CheckCode.Tests. -->
+    <PackageVersion Include="coverlet.collector" Version="6.0.4" />
+  </ItemGroup>
+</Project>
