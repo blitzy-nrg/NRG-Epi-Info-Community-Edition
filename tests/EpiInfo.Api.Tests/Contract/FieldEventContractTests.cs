@@ -1,0 +1,606 @@
+using System.Collections.Concurrent;
+using System.Net;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using EpiInfo.Api.Errors;
+using EpiInfo.Api.Http;
+using EpiInfo.Api.Services;
+using EpiInfo.Api.Tests.Infrastructure;
+using EpiInfo.CheckCode;
+using EpiInfo.Domain.Contracts;
+using Microsoft.AspNetCore.Http;
+using Xunit;
+
+namespace EpiInfo.Api.Tests.Contract;
+
+/// <summary>
+/// The field-event contract over the in-memory store: the request shape of
+/// <c>POST /api/forms/{viewId}/checkcode/field-event</c>, its value typing and field resolution, the complete
+/// record handed to the interpreter, the empty response of a form with no program, and the
+/// <c>GET /api/forms/{viewId}</c> fallback when the interpreter's analysis throws. No test needs a database.
+/// </summary>
+/// <remarks>
+/// <para>
+/// Every test starts its own <see cref="FakeDataStore"/> and <see cref="ApiHost"/>. Fields are chosen at run time
+/// from the definition of <see cref="FakeForms.Typed"/> by their field type, so no field name is repeated here.
+/// </para>
+/// <para>
+/// No test asserts a check-code effect: the request handling is complete whether the interpreter evaluates
+/// check code or not, so every test passes with either. Where a test needs to see what reached the interpreter,
+/// a <see cref="RecordingInterpreter"/> records the call and delegates to the real one.
+/// </para>
+/// </remarks>
+public sealed class FieldEventContractTests
+{
+    private const string FieldAfter = "FieldAfter";
+    private const string UnknownName = "NoSuchFIELD";
+    private const string UnknownFieldMessage = "Unknown field.";
+    private const string UnsupportedFieldMessage = "The field type is not supported here.";
+    private const string AnalysisFailedMessage = "Check code could not be analysed.";
+
+    // The canonical spellings of the system names, as the contract fixes them, independent of the Domain list.
+    private static readonly string[] SystemNames = ["UniqueKey", "RecStatus", "GlobalRecordId", "FKEY"];
+
+    private static readonly FieldType[] DataTypes =
+    [
+        FieldType.Text,
+        FieldType.Multiline,
+        FieldType.Number,
+        FieldType.Date,
+        FieldType.Checkbox,
+        FieldType.Option,
+        FieldType.LegalValues,
+    ];
+
+    private static readonly string[] ResponseMembers = ["enabled", "disabled", "cleared", "assigned", "dialogs", "diagnostics"];
+
+    private static readonly string[] EmptyArrayMembers = ["enabled", "disabled", "cleared", "dialogs", "diagnostics"];
+
+    // ---------------------------------------------------------------- request shape: event, fieldName, values
+
+    // A few rows repeat ErrorContractTests' field-event rows on purpose: this class owns the field-event request
+    // contract, so its member rules stand complete here.
+    public static TheoryData<string, string, string> MalformedMemberCases()
+    {
+        var text = TypedField(FieldType.Text).Name;
+        var fieldName = Quote(text);
+        var eventName = Quote(FieldAfter);
+        const string NoValues = "{}";
+
+        return new TheoryData<string, string, string>
+        {
+            { Body(null, fieldName, NoValues), "event", RequestShape.EventMessage },
+            { Body("1", fieldName, NoValues), "event", RequestShape.EventMessage },
+            { Body("null", fieldName, NoValues), "event", RequestShape.EventMessage },
+            { Body(Quote("fieldafter"), fieldName, NoValues), "event", RequestShape.EventMessage },
+            { Body(Quote("FieldChange"), fieldName, NoValues), "event", RequestShape.EventMessage },
+            { Body(eventName, null, NoValues), "fieldName", RequestShape.FieldNameMessage },
+            { Body(eventName, "7", NoValues), "fieldName", RequestShape.FieldNameMessage },
+            { Body(eventName, "null", NoValues), "fieldName", RequestShape.FieldNameMessage },
+            { Body(eventName, fieldName, null), "values", RequestShape.ValuesNotObjectMessage },
+            { Body(eventName, fieldName, "[]"), "values", RequestShape.ValuesNotObjectMessage },
+            { Body(eventName, fieldName, "\"x\""), "values", RequestShape.ValuesNotObjectMessage },
+            { Body(eventName, fieldName, $"{{{fieldName}:\"a\",{fieldName}:\"b\"}}"), "values", RequestShape.ValuesDuplicateMessage },
+            {
+                Body(eventName, fieldName, $"{{{fieldName}:\"a\",{Quote(text.ToUpperInvariant())}:\"b\"}}"),
+                "values",
+                RequestShape.ValuesDuplicateMessage
+            },
+        };
+    }
+
+    [Theory]
+    [MemberData(nameof(MalformedMemberCases))]
+    public async Task A_member_of_the_wrong_shape_is_bad_request_keyed_by_that_member(string body, string key, string message)
+    {
+        var interpreter = new RecordingInterpreter();
+        await using var host = await StartAsync(interpreter);
+
+        using var response = await PostFieldEventAsync(host, body);
+
+        var problem = await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status400BadRequest, ProblemCodes.BadRequest);
+        ProblemAssert.AssertErrors(problem, (key, [message]));
+        Assert.Empty(interpreter.Calls);
+    }
+
+    // ---------------------------------------------------------------- value typing
+
+    [Fact]
+    public async Task Every_mistyped_value_is_one_bad_request_message_prefixed_with_its_stored_name()
+    {
+        var interpreter = new RecordingInterpreter();
+        await using var host = await StartAsync(interpreter);
+        var dataFields = TypedDataFields();
+        Assert.All(DataTypes, type => Assert.Contains(dataFields, field => field.FieldType == type));
+
+        var values = new JsonObject();
+        var expected = new List<string>(dataFields.Count);
+        foreach (var field in dataFields)
+        {
+            // Supplied in another casing, so each message must name the field as stored.
+            var supplied = field.Name.ToLowerInvariant();
+            Assert.NotEqual(field.Name, supplied);
+            values[supplied] = MistypedValue(field.FieldType);
+            expected.Add(TypeMessage(field));
+        }
+
+        using var response = await PostFieldEventAsync(
+            host, Body(Quote(FieldAfter), Quote(TypedField(FieldType.Text).Name), values.ToJsonString()));
+
+        var problem = await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status400BadRequest, ProblemCodes.BadRequest);
+        ProblemAssert.AssertErrors(problem, ("values", [.. expected]));
+        Assert.Empty(interpreter.Calls);
+    }
+
+    public static TheoryData<FieldType, string> SingleMistypedValueCases() => new()
+    {
+        { FieldType.Option, "\"1\"" },
+        { FieldType.Text, "{}" },
+        { FieldType.Text, "[]" },
+    };
+
+    [Theory]
+    [MemberData(nameof(SingleMistypedValueCases))]
+    public async Task A_string_option_or_an_object_or_array_text_value_is_a_type_failure(FieldType type, string token)
+    {
+        var interpreter = new RecordingInterpreter();
+        await using var host = await StartAsync(interpreter);
+        var field = TypedField(type);
+
+        using var response = await PostFieldEventAsync(
+            host,
+            Body(Quote(FieldAfter), Quote(TypedField(FieldType.Text).Name), $"{{{Quote(field.Name)}:{token}}}"));
+
+        var problem = await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status400BadRequest, ProblemCodes.BadRequest);
+        ProblemAssert.AssertErrors(problem, ("values", [TypeMessage(field)]));
+        Assert.Empty(interpreter.Calls);
+    }
+
+    // ---------------------------------------------------------------- field resolution
+
+    public static TheoryData<string, string> UnknownNameCases()
+    {
+        var text = Quote(TypedField(FieldType.Text).Name);
+        return new TheoryData<string, string>
+        {
+            { Body(Quote(FieldAfter), text, $"{{{Quote(UnknownName)}:\"x\"}}"), UnknownName },
+            { Body(Quote(FieldAfter), Quote("nosuch"), "{}"), "nosuch" },
+        };
+    }
+
+    [Theory]
+    [MemberData(nameof(UnknownNameCases))]
+    public async Task A_name_that_is_not_on_the_form_is_unknown_field_keyed_as_supplied(string body, string key)
+    {
+        var interpreter = new RecordingInterpreter();
+        await using var host = await StartAsync(interpreter);
+
+        using var response = await PostFieldEventAsync(host, body);
+
+        var problem = await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status400BadRequest, ProblemCodes.UnknownField);
+        ProblemAssert.AssertErrors(problem, (key, [UnknownFieldMessage]));
+        Assert.Empty(interpreter.Calls);
+    }
+
+    public static TheoryData<string> UnsupportedFieldNames()
+    {
+        var data = new TheoryData<string>
+        {
+            TypedField(FieldType.Label).Name,
+            TypedField(FieldType.Group).Name,
+            TypedField(FieldType.Unsupported).Name,
+        };
+
+        foreach (var systemName in SystemNames)
+        {
+            data.Add(systemName);
+        }
+
+        return data;
+    }
+
+    [Theory]
+    [MemberData(nameof(UnsupportedFieldNames))]
+    public async Task A_field_name_on_a_label_group_unsupported_or_system_field_is_unsupported_field_in_stored_casing(
+        string storedName)
+    {
+        var interpreter = new RecordingInterpreter();
+        await using var host = await StartAsync(interpreter);
+        var supplied = OtherCasing(storedName);
+
+        using var response = await PostFieldEventAsync(host, Body(Quote("FieldBefore"), Quote(supplied), "{}"));
+
+        var problem = await ProblemAssert.AssertProblemAsync(
+            response, StatusCodes.Status400BadRequest, ProblemCodes.UnsupportedField);
+        ProblemAssert.AssertErrors(problem, (storedName, [UnsupportedFieldMessage]));
+        Assert.Empty(interpreter.Calls);
+    }
+
+    [Fact]
+    public async Task A_mistyped_value_is_reported_before_unknown_and_unsupported_names()
+    {
+        var interpreter = new RecordingInterpreter();
+        await using var host = await StartAsync(interpreter);
+        var text = TypedField(FieldType.Text);
+        var values = new JsonObject { [text.Name] = 5, [UnknownName] = "x" };
+
+        using var response = await PostFieldEventAsync(
+            host, Body(Quote(FieldAfter), Quote(TypedField(FieldType.Label).Name), values.ToJsonString()));
+
+        var problem = await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status400BadRequest, ProblemCodes.BadRequest);
+        ProblemAssert.AssertErrors(problem, ("values", [TypeMessage(text)]));
+        Assert.Empty(interpreter.Calls);
+    }
+
+    [Fact]
+    public async Task An_unknown_name_is_reported_before_an_unsupported_field_name()
+    {
+        var interpreter = new RecordingInterpreter();
+        await using var host = await StartAsync(interpreter);
+
+        using var response = await PostFieldEventAsync(
+            host, Body(Quote(FieldAfter), Quote(TypedField(FieldType.Group).Name), $"{{{Quote(UnknownName)}:\"x\"}}"));
+
+        var problem = await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status400BadRequest, ProblemCodes.UnknownField);
+        ProblemAssert.AssertErrors(problem, (UnknownName, [UnknownFieldMessage]));
+        Assert.Empty(interpreter.Calls);
+    }
+
+    // ---------------------------------------------------------------- the record handed to the interpreter
+
+    [Fact]
+    public async Task Values_of_label_group_unsupported_and_system_fields_are_dropped_without_a_type_check()
+    {
+        var interpreter = new RecordingInterpreter();
+        await using var host = await StartAsync(interpreter);
+        var text = TypedField(FieldType.Text);
+
+        // Every non-data value has a JSON type no data field would accept, so a type check would fail the call.
+        var values = new JsonObject
+        {
+            [text.Name] = "abc",
+            [TypedField(FieldType.Label).Name] = 5,
+            [TypedField(FieldType.Group).Name] = new JsonArray(1, 2),
+            [TypedField(FieldType.Unsupported).Name] = new JsonObject { ["nested"] = true },
+            [SystemNames[0]] = new JsonArray(),
+            [SystemNames[1]] = "x",
+            [SystemNames[2]] = 1.5,
+            [SystemNames[3]] = new JsonObject(),
+        };
+
+        using var response = await PostFieldEventAsync(
+            host, Body(Quote(FieldAfter), Quote(text.Name.ToLowerInvariant()), values.ToJsonString()));
+
+        await ReadJsonAsync(response);
+        var call = Assert.Single(interpreter.Calls);
+        Assert.Equal(FakeForms.Typed().Definition.Name, call.FormName);
+        Assert.Null(call.Program);
+        Assert.Equal(FieldAfter, call.EventName);
+        Assert.Equal(text.Name, call.FieldName);
+        Assert.Equal(TypedDataFields().Select(field => field.Name), call.Values.Select(entry => entry.Key));
+        Assert.Equal("abc", ValueOf(call, text.Name));
+    }
+
+    [Fact]
+    public async Task An_empty_values_object_passes_every_data_field_as_null_and_an_empty_checkbox_as_false()
+    {
+        var interpreter = new RecordingInterpreter();
+        await using var host = await StartAsync(interpreter);
+
+        using var response = await PostFieldEventAsync(
+            host, Body(Quote(FieldAfter), Quote(TypedField(FieldType.Text).Name), "{}"));
+
+        await ReadJsonAsync(response);
+        var call = Assert.Single(interpreter.Calls);
+        var dataFields = TypedDataFields();
+        Assert.Equal(dataFields.Select(field => field.Name), call.Values.Select(entry => entry.Key));
+        foreach (var field in dataFields)
+        {
+            if (field.FieldType == FieldType.Checkbox)
+            {
+                Assert.False(Assert.IsType<bool>(ValueOf(call, field.Name)));
+            }
+            else
+            {
+                Assert.Null(ValueOf(call, field.Name));
+            }
+        }
+    }
+
+    [Fact]
+    public async Task A_null_checkbox_value_is_accepted_and_passed_to_the_interpreter_as_false()
+    {
+        var interpreter = new RecordingInterpreter();
+        await using var host = await StartAsync(interpreter);
+        var checkbox = TypedField(FieldType.Checkbox);
+        var values = new JsonObject { [checkbox.Name.ToLowerInvariant()] = null };
+
+        using var response = await PostFieldEventAsync(
+            host, Body(Quote("FieldClick"), Quote(checkbox.Name), values.ToJsonString()));
+
+        await ReadJsonAsync(response);
+        var call = Assert.Single(interpreter.Calls);
+        Assert.Equal(checkbox.Name, call.FieldName);
+        Assert.False(Assert.IsType<bool>(ValueOf(call, checkbox.Name)));
+    }
+
+    // ---------------------------------------------------------------- a form with no program
+
+    public static TheoryData<string, FieldType> NoProgramCases() => new()
+    {
+        { FieldAfter, FieldType.Text },
+        { "FieldBefore", FieldType.Text },
+        { "FieldClick", FieldType.Checkbox },
+    };
+
+    [Theory]
+    [MemberData(nameof(NoProgramCases))]
+    public async Task An_event_on_a_form_with_no_program_returns_every_array_empty(string eventName, FieldType fieldType)
+    {
+        Assert.Null(FakeForms.Typed().Program);
+        await using var host = await StartAsync();
+
+        var values = new JsonObject();
+        foreach (var field in TypedDataFields())
+        {
+            values[field.Name] = ValidValue(field);
+        }
+
+        using var response = await PostFieldEventAsync(
+            host, Body(Quote(eventName), Quote(TypedField(fieldType).Name), values.ToJsonString()));
+
+        var root = await ReadJsonAsync(response);
+        Assert.Equal(ResponseMembers, root.EnumerateObject().Select(member => member.Name));
+        foreach (var member in EmptyArrayMembers)
+        {
+            var array = root.GetProperty(member);
+            Assert.Equal(JsonValueKind.Array, array.ValueKind);
+            Assert.Equal(0, array.GetArrayLength());
+        }
+
+        var assigned = root.GetProperty("assigned");
+        Assert.Equal(JsonValueKind.Object, assigned.ValueKind);
+        Assert.Empty(assigned.EnumerateObject());
+    }
+
+    // ---------------------------------------------------------------- form definition when analysis throws
+
+    public static TheoryData<bool, bool> FailingAnalysisCases() => new()
+    {
+        { true, false },
+        { false, true },
+    };
+
+    [Theory]
+    [MemberData(nameof(FailingAnalysisCases))]
+    public async Task A_throwing_analysis_still_returns_the_definition_with_one_warning(bool throwOnAnalyze, bool throwOnListBlocks)
+    {
+        var form = TypedWithProgram();
+        var interpreter = new ThrowingInterpreter { ThrowOnAnalyze = throwOnAnalyze, ThrowOnListBlocks = throwOnListBlocks };
+        await using var host = await StartAsync(interpreter, new FakeDataStore(form));
+
+        using var response = await ContractHttp.SendAsync(host.Client, HttpMethod.Get, FormPath(form));
+
+        var root = await ReadJsonAsync(response);
+        var diagnostic = Assert.Single(root.GetProperty("unsupportedCheckCode").EnumerateArray());
+        Assert.Equal("warning", diagnostic.GetProperty("severity").GetString());
+        Assert.Equal(form.Definition.Name, diagnostic.GetProperty("form").GetString());
+        Assert.Equal(JsonValueKind.Null, diagnostic.GetProperty("line").ValueKind);
+        Assert.Equal(FormService.AnalysisFailedCommand, diagnostic.GetProperty("command").GetString());
+        Assert.Equal(AnalysisFailedMessage, diagnostic.GetProperty("message").GetString());
+        AssertDefinitionStructure(root, form.Definition);
+
+        // The failure is logged by its type only; its message reaches neither a log entry nor the response.
+        Assert.DoesNotContain(ThrowingInterpreter.FailureMessage, host.Logs.AllText(), StringComparison.Ordinal);
+        Assert.DoesNotContain(ThrowingInterpreter.FailureMessage, root.GetRawText(), StringComparison.Ordinal);
+        Assert.Contains(
+            host.Logs.CheckCodeEntries,
+            entry => entry.Message.Contains(typeof(InvalidOperationException).FullName!, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task An_analysis_that_succeeds_adds_no_fallback_warning()
+    {
+        var form = TypedWithProgram();
+        await using var host = await StartAsync(store: new FakeDataStore(form));
+
+        using var response = await ContractHttp.SendAsync(host.Client, HttpMethod.Get, FormPath(form));
+
+        var root = await ReadJsonAsync(response);
+        var diagnostics = root.GetProperty("unsupportedCheckCode");
+        Assert.Equal(JsonValueKind.Array, diagnostics.ValueKind);
+        Assert.DoesNotContain(
+            diagnostics.EnumerateArray(),
+            diagnostic => diagnostic.GetProperty("message").GetString() == AnalysisFailedMessage);
+        AssertDefinitionStructure(root, form.Definition);
+    }
+
+    // ---------------------------------------------------------------- helpers
+
+    private static Task<ApiHost> StartAsync(CheckCodeInterpreter? interpreter = null, FakeDataStore? store = null) =>
+        ApiHost.StartAsync(new ApiHostOptions
+        {
+            DataStore = store ?? new FakeDataStore(FakeForms.Typed()),
+            Interpreter = interpreter,
+        });
+
+    private static Task<HttpResponseMessage> PostFieldEventAsync(ApiHost host, string body) =>
+        ContractHttp.SendAsync(
+            host.Client,
+            HttpMethod.Post,
+            $"/api/forms/{FakeForms.TypedViewId}/checkcode/field-event",
+            ContractHttp.Json(body));
+
+    private static string FormPath(FakeForm form) => $"/api/forms/{form.Definition.ViewId}";
+
+    // The request body from raw JSON tokens; a null token leaves its member out.
+    private static string Body(string? eventToken, string? fieldNameToken, string? valuesToken)
+    {
+        var members = new List<string>(3);
+        if (eventToken is not null)
+        {
+            members.Add($"\"event\":{eventToken}");
+        }
+
+        if (fieldNameToken is not null)
+        {
+            members.Add($"\"fieldName\":{fieldNameToken}");
+        }
+
+        if (valuesToken is not null)
+        {
+            members.Add($"\"values\":{valuesToken}");
+        }
+
+        return "{" + string.Join(',', members) + "}";
+    }
+
+    private static string Quote(string text) => JsonSerializer.Serialize(text);
+
+    // A casing of the name that differs from it, upper case unless the name is upper case already.
+    private static string OtherCasing(string name)
+    {
+        var upper = name.ToUpperInvariant();
+        var other = upper != name ? upper : name.ToLowerInvariant();
+        Assert.NotEqual(name, other);
+        return other;
+    }
+
+    // The first field of the type in page position, then tab index, order of the typed form's definition.
+    private static FieldDef TypedField(FieldType type) =>
+        OrderedFields(FakeForms.Typed().Definition).FirstOrDefault(field => field.FieldType == type)
+        ?? throw new InvalidOperationException($"The typed form has no {type} field.");
+
+    private static List<FieldDef> TypedDataFields() =>
+        OrderedFields(FakeForms.Typed().Definition).Where(field => DataTypes.Contains(field.FieldType)).ToList();
+
+    private static IEnumerable<FieldDef> OrderedFields(FormDefinition definition) =>
+        definition.Pages
+            .OrderBy(page => page.Position)
+            .SelectMany(page => page.Fields.OrderBy(field => field.TabIndex));
+
+    // The typed form with a short, valid program, so the form service reaches the interpreter with real text.
+    private static FakeForm TypedWithProgram()
+    {
+        var program = string.Join(
+            '\n',
+            $"FIELD {TypedField(FieldType.Text).Name}",
+            "  AFTER",
+            $"    ENABLE {TypedField(FieldType.Multiline).Name}",
+            "  END-AFTER",
+            "END-FIELD");
+        return FakeForms.Typed().WithProgram(program);
+    }
+
+    // One JSON value per data type that the type does not accept.
+    private static JsonNode? MistypedValue(FieldType type) => type switch
+    {
+        FieldType.Text => 5,
+        FieldType.Multiline => true,
+        FieldType.Number => "abc",
+        FieldType.Date => 5,
+        FieldType.Checkbox => "yes",
+        FieldType.Option => 1.5,
+        FieldType.LegalValues => 7,
+        _ => throw new ArgumentOutOfRangeException(nameof(type), type, "Only a data type has a mistyped value."),
+    };
+
+    // One JSON value per data field that its type accepts.
+    private static JsonNode? ValidValue(FieldDef field) => field.FieldType switch
+    {
+        FieldType.Text => "abc",
+        FieldType.Multiline => "Several words",
+        FieldType.Number => 42,
+        FieldType.Date => "2024-02-29",
+        FieldType.Checkbox => true,
+        FieldType.Option => JsonSerializer.SerializeToNode(FirstOption(field).Value),
+        FieldType.LegalValues => FirstOption(field).Label,
+        _ => throw new ArgumentOutOfRangeException(nameof(field), field.FieldType, "Only a data field has a value."),
+    };
+
+    private static FieldOption FirstOption(FieldDef field) =>
+        field.Options is [var first, ..]
+            ? first
+            : throw new InvalidOperationException($"The field {field.Name} has no option.");
+
+    // The type messages, written out as the contract fixes them and prefixed with the stored name.
+    private static string TypeMessage(FieldDef field)
+    {
+        var prompt = field.Prompt ?? field.Name;
+        return field.FieldType switch
+        {
+            FieldType.Number or FieldType.Option => $"{field.Name}: Please enter a valid number.",
+            FieldType.Date => $"{field.Name}: Please enter a valid date.",
+            FieldType.Checkbox => $"{field.Name}: {prompt} must be true or false.",
+            FieldType.Text or FieldType.Multiline or FieldType.LegalValues => $"{field.Name}: {prompt} must be text.",
+            _ => throw new ArgumentOutOfRangeException(nameof(field), field.FieldType, "Only a data field has a type message."),
+        };
+    }
+
+    private static object? ValueOf(RunCall call, string storedName) =>
+        call.Values.Single(entry => string.Equals(entry.Key, storedName, StringComparison.Ordinal)).Value;
+
+    private static async Task<JsonElement> ReadJsonAsync(HttpResponseMessage response)
+    {
+        var body = await response.Content.ReadAsStringAsync();
+        Assert.True(
+            response.StatusCode == HttpStatusCode.OK,
+            $"Expected status 200 but got {(int)response.StatusCode}. Body: {body}");
+        Assert.Equal(ContractHttp.JsonMediaType, response.Content.Headers.ContentType?.MediaType);
+        using var document = JsonDocument.Parse(body);
+        return document.RootElement.Clone();
+    }
+
+    // The definition's pages, their fields and the grid columns, whatever the diagnostics hold.
+    private static void AssertDefinitionStructure(JsonElement root, FormDefinition definition)
+    {
+        Assert.Equal(definition.ViewId, root.GetProperty("viewId").GetInt32());
+        Assert.Equal(definition.Name, root.GetProperty("name").GetString());
+
+        var pages = root.GetProperty("pages").EnumerateArray().ToArray();
+        Assert.Equal(definition.Pages.Count, pages.Length);
+        for (var i = 0; i < pages.Length; i++)
+        {
+            Assert.Equal(definition.Pages[i].PageId, pages[i].GetProperty("pageId").GetInt32());
+            Assert.Equal(
+                definition.Pages[i].Fields.Select(field => field.Name),
+                pages[i].GetProperty("fields").EnumerateArray().Select(field => field.GetProperty("name").GetString()));
+        }
+
+        Assert.Equal(
+            definition.GridColumns,
+            root.GetProperty("gridColumns").EnumerateArray().Select(column => column.GetString()));
+    }
+
+    /// <summary>One call of <see cref="CheckCodeInterpreter.Run"/>, with a copy of its values in the order given.</summary>
+    private sealed record RunCall(
+        string FormName,
+        string? Program,
+        string EventName,
+        string FieldName,
+        IReadOnlyList<KeyValuePair<string, object?>> Values);
+
+    /// <summary>
+    /// Records every <see cref="CheckCodeInterpreter.Run"/> call and delegates it, so a test sees what the service
+    /// handed the interpreter, or that it was never reached, whichever interpreter the build ships.
+    /// </summary>
+    /// <remarks>Calls arrive on request threads, so they are kept in a concurrent queue.</remarks>
+    private sealed class RecordingInterpreter : CheckCodeInterpreter
+    {
+        private readonly ConcurrentQueue<RunCall> calls = new();
+
+        public IReadOnlyList<RunCall> Calls => [.. calls];
+
+        public override FieldEventResponse Run(
+            string formName,
+            string? program,
+            string eventName,
+            string fieldName,
+            IReadOnlyDictionary<string, object?> values)
+        {
+            ArgumentNullException.ThrowIfNull(values);
+            calls.Enqueue(new RunCall(formName, program, eventName, fieldName, [.. values]));
+            return base.Run(formName, program, eventName, fieldName, values);
+        }
+    }
+}

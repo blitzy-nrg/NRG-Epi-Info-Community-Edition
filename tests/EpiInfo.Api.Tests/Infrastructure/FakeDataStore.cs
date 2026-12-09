@@ -1249,12 +1249,36 @@ public static class FakeFailures
 /// An <see cref="IFormPermissions"/> with settable answers, so no database-free test reaches the real reader.
 /// It allows every write until a test clears a flag.
 /// </summary>
+/// <remarks>
+/// Built with known view ids, it resolves the form as <see cref="IFormPermissions"/> requires: any other id
+/// throws <see cref="FormNotFoundException"/>. Built without them, it answers for every id, so a host whose
+/// permissions nobody configured never changes which store member reports an unknown form.
+/// </remarks>
 public sealed class FakeFormPermissions : IFormPermissions
 {
     private readonly object gate = new();
     private readonly List<int> calls = [];
+    private readonly HashSet<int>? knownViewIds;
     private bool canInsert = true;
     private bool canUpdate = true;
+
+    /// <summary>Creates permissions that answer for every view id, known to a store or not.</summary>
+    public FakeFormPermissions()
+    {
+    }
+
+    /// <summary>
+    /// Creates permissions that know only <paramref name="knownViewIds"/>; <see cref="GetAsync"/> logs any other id
+    /// and then fails with <see cref="FormNotFoundException"/>, as the real reader does for an id not in
+    /// <c>metaViews</c>.
+    /// </summary>
+    /// <param name="knownViewIds">The view ids of the forms the paired store holds.</param>
+    /// <exception cref="ArgumentNullException"><paramref name="knownViewIds"/> is null.</exception>
+    public FakeFormPermissions(IEnumerable<int> knownViewIds)
+    {
+        ArgumentNullException.ThrowIfNull(knownViewIds);
+        this.knownViewIds = new HashSet<int>(knownViewIds);
+    }
 
     /// <summary>Whether creating a record is allowed; true by default.</summary>
     public bool CanInsert
@@ -1318,8 +1342,13 @@ public sealed class FakeFormPermissions : IFormPermissions
             snapshot = new FormPermissions(canInsert, canUpdate);
         }
 
-        return ct.IsCancellationRequested
-            ? Task.FromCanceled<FormPermissions>(ct)
-            : Task.FromResult(snapshot);
+        if (ct.IsCancellationRequested)
+        {
+            return Task.FromCanceled<FormPermissions>(ct);
+        }
+
+        return knownViewIds is null || knownViewIds.Contains(viewId)
+            ? Task.FromResult(snapshot)
+            : Task.FromException<FormPermissions>(new FormNotFoundException(viewId));
     }
 }
