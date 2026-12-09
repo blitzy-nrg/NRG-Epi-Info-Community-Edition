@@ -7,21 +7,24 @@
 //   dotnet run e2e/support/sql-probe.cs -- <table> <globalRecordId>
 // and read the last non-empty stdout line, because dotnet run may print build output first.
 //
-// --identity prints DB_NAME() and exits 0 only for EpiRehearsal with exactly one metaViews row for each of
-// CaseReport and FoodHistory.
-// <table> <globalRecordId> prints the row of one allowlisted data table as a single-line JSON object, or null.
+// --identity prints DB_NAME() and exits 0 only for exact EpiRehearsal, CaseReport and FoodHistory names
+// with no case-insensitive duplicates of either form, matching IntegrationCollection.cs.
+// <table> <globalRecordId> prints a single-line JSON object for one match in an allowlisted table, or null
+// for no match. Multiple matches produce only a stderr diagnostic and exit 4.
 //
 // Exit codes: 0 success, 1 usage or configuration, 2 server unreachable or login refused, 3 wrong database
-// or rehearsal metadata not loaded, 4 query or unexpected failure.
+// or rehearsal metadata not loaded, 4 query failure (including duplicate matches) or unexpected failure.
 //
-// The connection string is read only from ConnectionStrings__EpiInfo, and its data source is the only part ever
-// printed. Exception messages are never printed: a SqlException message can quote values or object names.
+// The connection string is read only from ConnectionStrings__EpiInfo. Open failures use a diagnostic label
+// that redacts any data source that does not look like a host. Exception messages can quote values or object
+// names and are never printed.
 //
 // PublishAot=false: file-based apps default to native AOT, whose trim and AOT analyzers warn on Dapper's reflection.
 
 using System.Data;
 using System.Globalization;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Dapper;
 using Microsoft.Data.SqlClient;
 
@@ -78,7 +81,7 @@ if (builder is null || string.IsNullOrWhiteSpace(builder.DataSource))
     return 1;
 }
 
-var dataSource = builder.DataSource;
+var hostLabel = HostLabel(builder.DataSource);
 
 try
 {
@@ -90,12 +93,12 @@ try
     catch (SqlException e)
     {
         Console.Error.WriteLine(
-            $"SQL Server at SQL_HOST={dataSource} is unreachable or refused the login (SqlException {e.Number})");
+            $"SQL Server at SQL_HOST={hostLabel} is unreachable or refused the login (SqlException {e.Number})");
         return 2;
     }
     catch (TimeoutException)
     {
-        Console.Error.WriteLine($"SQL Server at SQL_HOST={dataSource} is unreachable (timeout)");
+        Console.Error.WriteLine($"SQL Server at SQL_HOST={hostLabel} is unreachable (timeout)");
         return 2;
     }
 
@@ -110,6 +113,18 @@ catch (Exception e)
 {
     Console.Error.WriteLine($"Probe failed ({e.GetType().Name})");
     return 4;
+}
+
+// Mirrors tests/EpiInfo.Api.Tests/Infrastructure/TestDatabase.cs and env.js; update all three together.
+static string HostLabel(string? value)
+{
+    const string RedactedHostLabel = "(redacted: not a SQL host value)";
+    const string SqlEndpointPattern =
+        @"^(?:[Tt][Cc][Pp]:)?(?:(?![A-Za-z0-9_.-]{254})[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?" +
+        @"(?:\.[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?)*|\.|\(local\)|\(localdb\)|\[[0-9A-Fa-f:.]{2,45}\])" +
+        @"(?:\\[A-Za-z0-9_$#-]{1,128})?(?:,(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?\z";
+    return value is not null && Regex.IsMatch(value, SqlEndpointPattern, RegexOptions.CultureInvariant)
+        ? value : RedactedHostLabel;
 }
 
 static async Task<int> PrintIdentityAsync(SqlConnection connection)
@@ -137,9 +152,9 @@ static async Task<int> PrintIdentityAsync(SqlConnection connection)
     IEnumerable<string> names;
     try
     {
+        // Read all names so the catalog collation cannot hide case-insensitive duplicates.
         names = await connection.QueryAsync<string>(new CommandDefinition(
-            "SELECT [Name] FROM [dbo].[metaViews] WHERE [Name] IN @names",
-            new { names = seededForms }, commandTimeout: CommandTimeoutSeconds));
+            "SELECT [Name] FROM [dbo].[metaViews]", commandTimeout: CommandTimeoutSeconds));
     }
     catch (SqlException e) when (e.Number == 208)
     {
@@ -154,15 +169,16 @@ static async Task<int> PrintIdentityAsync(SqlConnection connection)
 
     foreach (var form in seededForms)
     {
-        var count = names.Count(candidate => string.Equals(candidate, form, StringComparison.OrdinalIgnoreCase));
-        if (count == 0)
-        {
-            Console.Error.WriteLine($"{ExpectedDatabase} is not loaded: metaViews lacks {form}");
-            return 3;
-        }
-        if (count > 1)
+        var matches = names.Where(candidate => string.Equals(candidate, form, StringComparison.OrdinalIgnoreCase)).ToArray();
+        if (matches.Length > 1)
         {
             Console.Error.WriteLine($"{ExpectedDatabase} is not loaded: metaViews holds {form} more than once");
+            return 3;
+        }
+
+        if (matches.Length == 0 || !string.Equals(matches[0], form, StringComparison.Ordinal))
+        {
+            Console.Error.WriteLine($"{ExpectedDatabase} is not loaded: metaViews lacks {form}");
             return 3;
         }
     }
@@ -174,13 +190,13 @@ static async Task<int> PrintRowAsync(SqlConnection connection, string table, str
 {
     var parameters = new DynamicParameters();
     parameters.Add("id", globalRecordId, DbType.String, size: GlobalRecordIdMaxLength);
-    var sql = $"SELECT * FROM [dbo].[{table}] WHERE [GlobalRecordId] = @id";
+    var sql = $"SELECT TOP (2) * FROM [dbo].[{table}] WHERE [GlobalRecordId] = @id";
 
-    object? result;
+    List<object> results;
     try
     {
-        result = await connection.QueryFirstOrDefaultAsync(
-            new CommandDefinition(sql, parameters, commandTimeout: CommandTimeoutSeconds));
+        results = (await connection.QueryAsync(new CommandDefinition(
+            sql, parameters, commandTimeout: CommandTimeoutSeconds, flags: CommandFlags.Buffered))).AsList();
     }
     catch (SqlException e)
     {
@@ -188,6 +204,13 @@ static async Task<int> PrintRowAsync(SqlConnection connection, string table, str
         return 4;
     }
 
+    if (results.Count > 1)
+    {
+        Console.Error.WriteLine($"Query failed: {table} holds more than one row with that GlobalRecordId");
+        return 4;
+    }
+
+    var result = results.Count == 0 ? null : results[0];
     // A Dapper row is an IDictionary<string, object> that keeps the catalog's column order and spelling.
     var row = result switch
     {

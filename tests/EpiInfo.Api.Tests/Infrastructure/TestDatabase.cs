@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using Microsoft.Data.SqlClient;
 
 namespace EpiInfo.Api.Tests.Infrastructure;
@@ -9,8 +10,8 @@ namespace EpiInfo.Api.Tests.Infrastructure;
 /// <see cref="DefaultSqlHost"/>) and <c>MSSQL_SA_PASSWORD</c>.
 /// </summary>
 /// <remarks>
-/// No other file in this project builds a connection string. Messages name only <see cref="SqlHost"/> or
-/// <see cref="DataSource"/>; the secret and the full connection string never appear in one.
+/// No other file in this project builds a connection string. Messages use <see cref="HostLabel"/> instead of
+/// quoting raw host settings, secrets or connection strings.
 /// </remarks>
 public sealed class TestDatabase
 {
@@ -34,7 +35,8 @@ public sealed class TestDatabase
     }
 
     /// <summary>
-    /// The <c>SQL_HOST</c> environment variable when it is not blank, otherwise <see cref="DefaultSqlHost"/>.
+    /// The raw <c>SQL_HOST</c> environment variable when it is not blank, otherwise <see cref="DefaultSqlHost"/>.
+    /// Use <see cref="HostLabel"/> to display it in diagnostics.
     /// </summary>
     public static string SqlHost
     {
@@ -49,9 +51,31 @@ public sealed class TestDatabase
     public string ConnectionString { get; }
 
     /// <summary>
-    /// The data source of <see cref="ConnectionString"/>, the only connection detail a message may name.
+    /// The raw data source of <see cref="ConnectionString"/>. Use <see cref="HostLabel"/> to display it in diagnostics.
     /// </summary>
     public string DataSource { get; }
+
+    // Mirrors web/e2e/support/env.js and web/e2e/support/sql-probe.cs; update all three together.
+    private static readonly Regex SqlEndpointPattern = new(
+        @"^(?:[Tt][Cc][Pp]:)?(?:(?![A-Za-z0-9_.-]{254})[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?" +
+        @"(?:\.[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?)*|\.|\(local\)|\(localdb\)|\[[0-9A-Fa-f:.]{2,45}\])" +
+        @"(?:\\[A-Za-z0-9_$#-]{1,128})?(?:,(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?\z",
+        RegexOptions.CultureInvariant);
+
+    /// <summary>
+    /// Returns a supported ASCII SQL Server endpoint verbatim for diagnostics, or a fixed redacted label otherwise.
+    /// </summary>
+    /// <remarks>
+    /// Accepts a DNS name, IPv4 literal, bracketed IPv6 literal, <c>.</c>, <c>(local)</c>, or <c>(localdb)</c>.
+    /// A case-insensitive <c>tcp:</c> prefix, a backslash and instance name, and a comma and port (1–65535,
+    /// without leading zeroes) are optional.
+    /// </remarks>
+    /// <param name="value">The host setting or effective data source to label.</param>
+    public static string HostLabel(string? value)
+    {
+        const string RedactedHostLabel = "(redacted: not a SQL host value)";
+        return value is not null && SqlEndpointPattern.IsMatch(value) ? value : RedactedHostLabel;
+    }
 
     /// <summary>
     /// Applies the connection rule to the current environment. Each call reads the environment again, so a
@@ -77,7 +101,7 @@ public sealed class TestDatabase
             // IntegrationFixture rethrows this exception unchanged, so this text is what every Integration test
             // reports on an unconfigured machine.
             throw new InvalidOperationException(
-                $"Integration database not configured: set ConnectionStrings__EpiInfo or MSSQL_SA_PASSWORD (SQL_HOST={host})");
+                $"Integration database not configured: set ConnectionStrings__EpiInfo or MSSQL_SA_PASSWORD (SQL_HOST={HostLabel(host)})");
         }
 
         // Member assignments let the builder quote a secret holding ';', '\'' or '"', exactly as the README's
@@ -119,7 +143,8 @@ public sealed class TestDatabase
     /// <param name="marker">A unique, non-empty value the caller searches for in responses and logs.</param>
     public static string ClosedPortConnectionString(string marker)
     {
-        // An empty marker is contained in every text, which would make the leak assertions vacuous.
+        // An empty marker cannot serve as a credential sentinel: every response and log entry contains it,
+        // so every leak assertion would fail whether or not a credential leaked.
         ArgumentException.ThrowIfNullOrEmpty(marker);
 
         var builder = new SqlConnectionStringBuilder();
@@ -159,5 +184,5 @@ public sealed class TestDatabase
     }
 
     private static InvalidOperationException InvalidExplicitString(string host) =>
-        new($"ConnectionStrings__EpiInfo is not a valid connection string (SQL_HOST={host})");
+        new($"ConnectionStrings__EpiInfo is not a valid connection string (SQL_HOST={HostLabel(host)})");
 }

@@ -1,3 +1,6 @@
+using System.Collections;
+using System.Collections.Frozen;
+using System.Collections.Immutable;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Xunit;
@@ -22,7 +25,8 @@ public enum ScenarioKind
 
 /// <summary>
 /// One entry of <c>testdata/scenarios/check_code_scenarios.json</c>, as the file holds it. <see cref="Given"/> and
-/// <see cref="Expect"/> keep the file's JSON values, cloned so they outlive the parsed document.
+/// <see cref="Expect"/> are immutable in the catalog and keep the file's JSON values, cloned so they outlive
+/// the parsed document.
 /// </summary>
 /// <param name="Id">The scenario id, for example <c>LY-01</c>.</param>
 /// <param name="Form">The form name, or <c>*</c> for every seeded form.</param>
@@ -130,12 +134,14 @@ public static class ScenarioCatalog
     /// Empty while the interpreter passes every field-event scenario.
     /// </summary>
     /// <remarks>
-    /// Every entry must have a row with the same gap id and scenario id in the "Gaps" table of
-    /// <c>docs/parity-notes.md</c>. <c>DataScenarioTests.ScenarioAccountingIsComplete</c> checks that, and that every
-    /// key is one of <see cref="FieldEventScenarios"/>.
+    /// Add gaps only as committed entries in this initializer, with a matching row in the "Gaps" table of
+    /// <c>docs/parity-notes.md</c> and a skipped theory that consumes <see cref="KnownGapIds"/>.
+    /// This map is immutable so tests cannot change the theory sources through it.
+    /// <c>DataScenarioTests.ScenarioAccountingIsComplete</c> checks that each entry is documented and that
+    /// each key belongs to <see cref="FieldEventScenarios"/>.
     /// </remarks>
     public static IReadOnlyDictionary<string, string> KnownGaps { get; } =
-        new Dictionary<string, string>(StringComparer.Ordinal);
+        FrozenDictionary.ToFrozenDictionary<string, string>([], StringComparer.Ordinal);
 
     /// <summary>A new row set holding the id of each of <see cref="DataScenarios"/>.</summary>
     public static TheoryData<string> DataScenarioIds => ToTheoryData(DataScenarios.Select(s => s.Id));
@@ -196,7 +202,7 @@ public static class ScenarioCatalog
             throw new InvalidOperationException($"{FileName}: the root must be an object with a 'scenarios' array");
         }
 
-        var loaded = new List<Scenario>();
+        var loaded = ImmutableList.CreateBuilder<Scenario>();
         var ids = new HashSet<string>(StringComparer.Ordinal);
         var index = 0;
 
@@ -216,7 +222,7 @@ public static class ScenarioCatalog
             index++;
         }
 
-        return loaded.AsReadOnly();
+        return loaded.ToImmutable();
     }
 
     private static Scenario Read(JsonElement entry, int index)
@@ -276,20 +282,53 @@ public static class ScenarioCatalog
             throw Missing(id, member, "an object");
         }
 
-        // Dictionary enumerates in insertion order while nothing is removed, so the copy keeps the file order.
-        var copy = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+        // Preserve JSON member order explicitly; the frozen lookup does not guarantee enumeration order.
+        var members = ImmutableArray.CreateBuilder<KeyValuePair<string, JsonElement>>();
+        var lookup = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
         foreach (var property in value.EnumerateObject())
         {
+            var name = property.Name;
+            var element = property.Value.Clone();
             // JsonDocument keeps a repeated name; one silently replacing the other would change the expectation.
-            if (!copy.TryAdd(property.Name, property.Value.Clone()))
+            if (!lookup.TryAdd(name, element))
             {
-                throw new InvalidOperationException($"Scenario {id}: '{member}' names '{property.Name}' more than once");
+                throw new InvalidOperationException($"Scenario {id}: '{member}' names '{name}' more than once");
             }
+
+            members.Add(new(name, element));
         }
 
-        return copy.AsReadOnly();
+        return new OrderedJsonObject(members.ToImmutable(), lookup.ToFrozenDictionary(StringComparer.Ordinal));
     }
 
     private static InvalidOperationException Missing(string id, string member, string expected) =>
         new($"Scenario {id}: '{member}' is missing or is not {expected}");
+
+    /// <summary>An immutable JSON object whose entries, keys and values enumerate in file order.</summary>
+    private sealed class OrderedJsonObject(
+        ImmutableArray<KeyValuePair<string, JsonElement>> members,
+        FrozenDictionary<string, JsonElement> lookup) : IReadOnlyDictionary<string, JsonElement>
+    {
+        public int Count => members.Length;
+
+        public IEnumerable<string> Keys => members.Select(member => member.Key);
+
+        public IEnumerable<JsonElement> Values => members.Select(member => member.Value);
+
+        public JsonElement this[string key] => lookup[key];
+
+        public bool ContainsKey(string key) => lookup.ContainsKey(key);
+
+        public bool TryGetValue(string key, out JsonElement value) => lookup.TryGetValue(key, out value);
+
+        public IEnumerator<KeyValuePair<string, JsonElement>> GetEnumerator()
+        {
+            foreach (var member in members)
+            {
+                yield return member;
+            }
+        }
+
+        IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+    }
 }

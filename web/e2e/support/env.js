@@ -9,7 +9,7 @@
 // same precedence, defaults and messages. A change to one belongs in the other.
 //
 // No message built here holds the sa secret, a connection string, or the supplied E2E_BASE_URL value.
-// Diagnostics name SQL_HOST for database errors and the setting name for URL errors.
+// Database errors show only a diagnostic label for SQL_HOST; URL errors name only the setting.
 
 import process from 'node:process';
 import { URL } from 'node:url';
@@ -78,8 +78,18 @@ export const apiOrigin = `http://127.0.0.1:${apiPort}`;
  */
 export const readinessURL = `${apiOrigin}/health`;
 
-/** The data source of the built connection string: `SQL_HOST`, or localhost,1433 when it is blank. */
+/**
+ * The raw data source used to build the connection string: `SQL_HOST`, or localhost,1433 when blank.
+ * It is never placed directly in a diagnostic message.
+ */
 export const sqlHost = isBlank(process.env.SQL_HOST) ? DEFAULT_SQL_HOST : process.env.SQL_HOST;
+
+// Mirrors tests/EpiInfo.Api.Tests/Infrastructure/TestDatabase.cs and sql-probe.cs; update all three together.
+function hostLabel(value) {
+  const redactedHostLabel = '(redacted: not a SQL host value)';
+  return typeof value === 'string' && /^(?:[Tt][Cc][Pp]:)?(?:(?![A-Za-z0-9_.-]{254})[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?(?:\.[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?)*|\.|\(local\)|\(localdb\)|\[[0-9A-Fa-f:.]{2,45}\])(?:\\[A-Za-z0-9_$#-]{1,128})?(?:,(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?$/u.test(value)
+    ? value : redactedHostLabel;
+}
 
 // Encloses a connection-string value in double quotes and doubles each embedded double quote, the form
 // SqlConnectionStringBuilder writes and the README's cs_quote helper produces, so ';', '\'' and '"' in the
@@ -118,7 +128,7 @@ export function requireConnectionString() {
   const connectionString = tryConnectionString();
   if (connectionString === null) {
     throw new Error(
-      `Integration database not configured: set ConnectionStrings__EpiInfo or MSSQL_SA_PASSWORD (SQL_HOST=${sqlHost})`,
+      `Integration database not configured: set ConnectionStrings__EpiInfo or MSSQL_SA_PASSWORD (SQL_HOST=${hostLabel(sqlHost)})`,
     );
   }
   return connectionString;
