@@ -77,6 +77,7 @@ public static class ApiApplication
         ClientAssets.TryUse(app);
         app.MapOpenApi();
         app.MapFormsEndpoints();
+        app.MapRecordsEndpoints();
         app.MapSearchEndpoints();
         app.MapCheckCodeEndpoints();
         app.MapHealthEndpoint();
