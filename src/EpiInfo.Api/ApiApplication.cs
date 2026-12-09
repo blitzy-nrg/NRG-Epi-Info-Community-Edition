@@ -8,7 +8,9 @@ using EpiInfo.Api.OpenApi;
 using EpiInfo.Api.Services;
 using EpiInfo.CheckCode;
 using EpiInfo.Data;
+using EpiInfo.Data.Permissions;
 using EpiInfo.Domain;
+using EpiInfo.Domain.Permissions;
 using Microsoft.OpenApi;
 
 namespace EpiInfo.Api;
@@ -50,6 +52,7 @@ public static class ApiApplication
 
         builder.Services.AddSingleton<DataStoreOptions>(CreateDataStoreOptions);
         builder.Services.AddSingleton<IDataStore>(services => new SqlServerDataStore(services.GetRequiredService<DataStoreOptions>()));
+        builder.Services.AddSingleton<IFormPermissions>(services => new PermissionReader(services.GetRequiredService<DataStoreOptions>()));
         builder.Services.AddSingleton<CheckCodeInterpreter>();
         builder.Services.AddSingleton<ICheckCodeInterpreter>(services => services.GetRequiredService<CheckCodeInterpreter>());
 

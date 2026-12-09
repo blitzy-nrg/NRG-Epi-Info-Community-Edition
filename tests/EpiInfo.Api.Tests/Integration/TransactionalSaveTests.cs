@@ -1,14 +1,20 @@
 using System.Data;
+using System.Globalization;
 using Dapper;
 using EpiInfo.Api.Tests.Infrastructure;
 using EpiInfo.Data;
 using EpiInfo.Data.Sql;
+using EpiInfo.Domain.Contracts;
+using EpiInfo.Domain.Exceptions;
 using Microsoft.Data.SqlClient;
 using Xunit;
 
 namespace EpiInfo.Api.Tests.Integration;
 
-/// <summary>Verifies transaction cleanup before the next call takes a SQL Server connection from the pool.</summary>
+/// <summary>
+/// Verifies that a save is one transaction (SC-7), and the transaction cleanup <see cref="SqlSession"/> performs
+/// before the next call takes a SQL Server connection from the pool.
+/// </summary>
 [Collection(IntegrationCollection.Name)]
 [Trait("Category", "Integration")]
 public sealed class TransactionalSaveTests(IntegrationFixture fixture) : IDisposable
@@ -18,6 +24,12 @@ public sealed class TransactionalSaveTests(IntegrationFixture fixture) : IDispos
     private const string IsolationLevelSql =
         "SELECT CAST([transaction_isolation_level] AS int) FROM sys.dm_exec_sessions WHERE [session_id] = @@SPID";
 
+    private const string SavedForm = "FoodHistory";
+    private const string FirstPageField = "LastName";
+    private const string GlobalRecordIdPattern = "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$";
+
+    private readonly IntegrationFixture _fixture = fixture;
+
     private readonly string _connectionString = new SqlConnectionStringBuilder(fixture.Database.ConnectionString)
     {
         ApplicationName = $"EpiInfo.TransactionalSaveTests/{Guid.NewGuid():N}",
@@ -26,6 +38,115 @@ public sealed class TransactionalSaveTests(IntegrationFixture fixture) : IDispos
         MaxPoolSize = 1,
         MultipleActiveResultSets = false,
     }.ConnectionString;
+
+    /// <summary>
+    /// SC-7: a failure forced immediately before the second page insert of FoodHistory leaves no base or page row
+    /// for the record, although the base and first-page rows had already reached the write transaction.
+    /// </summary>
+    /// <remarks>
+    /// The failure is injected at the execution boundary through <see cref="DataStoreOptions.WriteObserver"/>, so
+    /// SQL Server itself rejects nothing and no table, trigger or metadata row is needed to force it. Were the
+    /// writer to run without a transaction, the base and first-page rows would stay and the final checks would fail.
+    /// </remarks>
+    [Fact]
+    public async Task FailureBeforeSecondPageInsertLeavesNoRow()
+    {
+        var ct = CancellationToken.None;
+        var tables = await ReadFormTablesAsync(ct);
+        Assert.True(tables.Pages.Count >= 2, $"{SavedForm} has {tables.Pages.Count} page(s); SC-7 needs two");
+        var firstPageTable = tables.Pages[0].Table;
+        var secondPageTable = tables.Pages[1].Table;
+
+        var before = await ReadSnapshotAsync(tables, ct);
+
+        var forced = new InvalidOperationException("forced");
+        var seenLock = new Lock();
+        var seen = new List<(string Table, string GlobalRecordId)>();
+        int? baseCount = null;
+        int? firstPageCount = null;
+
+        void Observe(WriteStep step)
+        {
+            lock (seenLock)
+            {
+                seen.Add((step.Table, step.GlobalRecordId));
+            }
+
+            if (!string.Equals(step.Table, secondPageTable, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            // Read-only queries in the writer's own transaction: they see its uncommitted rows.
+            var connection = step.Transaction.Connection
+                ?? throw new InvalidOperationException("The write transaction has no connection.");
+            baseCount = CountInTransaction(connection, step.Transaction, tables.BaseTable, step.GlobalRecordId);
+            firstPageCount = CountInTransaction(connection, step.Transaction, firstPageTable, step.GlobalRecordId);
+            throw forced;
+        }
+
+        var store = new SqlServerDataStore(new DataStoreOptions
+        {
+            ConnectionString = _fixture.Database.ConnectionString,
+            WriteObserver = Observe,
+        });
+
+        // Values reach the store already validated and typed (text family: string), keyed by stored field names,
+        // with one value on each page.
+        var form = await store.GetFormAsync(tables.ViewId, ct);
+        var marker = $"it-{Guid.NewGuid():N}";
+        var firstField = WritableTextField(PageOf(form, tables.Pages[0].PageId), marker.Length, FirstPageField);
+        var secondValue = marker + "-p3";
+        var secondField = WritableTextField(PageOf(form, tables.Pages[1].PageId), secondValue.Length, preferred: null);
+        var values = new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            [firstField] = marker,
+            [secondField] = secondValue,
+        };
+
+        var ex = await Assert.ThrowsAnyAsync<Exception>(() => store.CreateRecordAsync(tables.ViewId, values, ct));
+
+        // The provider is not involved in the failure, so no SqlException subtype is relied on.
+        Assert.IsNotType<DataStoreUnavailableException>(ex);
+        Assert.Same(forced, ex);
+
+        (string Table, string GlobalRecordId)[] steps;
+        lock (seenLock)
+        {
+            steps = [.. seen];
+        }
+
+        Assert.Equal(
+            new[] { tables.BaseTable, firstPageTable, secondPageTable },
+            steps.Select(step => step.Table),
+            StringComparer.OrdinalIgnoreCase);
+        var recordId = Assert.Single(steps.Select(step => step.GlobalRecordId).Distinct(StringComparer.Ordinal));
+        Assert.Matches(GlobalRecordIdPattern, recordId);
+        Assert.Equal<int?>(1, baseCount);
+        Assert.Equal<int?>(1, firstPageCount);
+
+        await using (var connection = await _fixture.Database.OpenAsync(ct))
+        {
+            foreach (var table in tables.AllTables)
+            {
+                var remaining = await connection.ExecuteScalarAsync<int>(new CommandDefinition(
+                    $"SELECT COUNT(*) FROM {Quote(table)} WHERE [GlobalRecordId] = @id",
+                    new { id = recordId },
+                    cancellationToken: ct));
+                Assert.True(remaining == 0, $"{table} holds {remaining} row(s) of the rolled-back record");
+            }
+        }
+
+        var after = await ReadSnapshotAsync(tables, ct);
+        Assert.Equal(before.BaseCount, after.BaseCount);
+        foreach (var table in tables.AllTables)
+        {
+            var (expected, actual) = (before.Ids[table], after.Ids[table]);
+            Assert.True(
+                expected.SetEquals(actual),
+                $"{table}: the GlobalRecordId set changed ({expected.Count} ids before, {actual.Count} after)");
+        }
+    }
 
     [Fact]
     public async Task FailedIsolationResetDiscardsThePhysicalConnection()
@@ -177,4 +298,95 @@ public sealed class TransactionalSaveTests(IntegrationFixture fixture) : IDispos
 
     private static async Task<(Guid ConnectionId, int Level)> ReadSessionStateAsync(SqlCommandRunner runner) =>
         (runner.Connection.ClientConnectionId, await runner.QuerySingleOrDefaultAsync<int>(IsolationLevelSql));
+
+    // The base table is metaViews.Name and each page table metaViews.Name + PageId, in Position, then PageId,
+    // order, each resolved to its catalog spelling the way the store resolves it.
+    private async Task<FormTables> ReadFormTablesAsync(CancellationToken ct)
+    {
+        await using var connection = await _fixture.Database.OpenAsync(ct);
+
+        // Names are compared here, not in SQL, so the database collation cannot decide the match.
+        var views = await connection.QueryAsync<(int ViewId, string Name)>(new CommandDefinition(
+            "SELECT [ViewId], [Name] FROM [dbo].[metaViews]", cancellationToken: ct));
+        var view = Assert.Single(views, row => string.Equals(row.Name, SavedForm, StringComparison.Ordinal));
+
+        var pages = await connection.QueryAsync<(int PageId, int Position)>(new CommandDefinition(
+            "SELECT [PageId], [Position] FROM [dbo].[metaPages] WHERE [ViewId] = @viewId ORDER BY [Position], [PageId]",
+            new { viewId = view.ViewId },
+            cancellationToken: ct));
+
+        var catalog = (await connection.QueryAsync<string>(new CommandDefinition(
+            "SELECT [name] FROM sys.tables WHERE [schema_id] = SCHEMA_ID(N'dbo')", cancellationToken: ct))).ToArray();
+
+        return new FormTables(
+            view.ViewId,
+            CatalogSpelling(catalog, view.Name),
+            [.. pages.Select(page => new PageTable(
+                page.PageId,
+                CatalogSpelling(catalog, view.Name + page.PageId.ToString(CultureInfo.InvariantCulture))))]);
+    }
+
+    // An exact match wins; otherwise exactly one table may match ignoring case.
+    private static string CatalogSpelling(IReadOnlyList<string> catalog, string name) =>
+        catalog.FirstOrDefault(table => string.Equals(table, name, StringComparison.Ordinal))
+        ?? Assert.Single(catalog, table => string.Equals(table, name, StringComparison.OrdinalIgnoreCase));
+
+    private async Task<Snapshot> ReadSnapshotAsync(FormTables tables, CancellationToken ct)
+    {
+        await using var connection = await _fixture.Database.OpenAsync(ct);
+
+        var baseCount = await connection.ExecuteScalarAsync<int>(new CommandDefinition(
+            $"SELECT COUNT(*) FROM {Quote(tables.BaseTable)}", cancellationToken: ct));
+
+        var ids = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        foreach (var table in tables.AllTables)
+        {
+            var rows = await connection.QueryAsync<string>(new CommandDefinition(
+                $"SELECT [GlobalRecordId] FROM {Quote(table)}", cancellationToken: ct));
+            ids.Add(table, new HashSet<string>(rows, StringComparer.Ordinal));
+        }
+
+        return new Snapshot(baseCount, ids);
+    }
+
+    private static int CountInTransaction(
+        SqlConnection connection, SqlTransaction transaction, string table, string globalRecordId) =>
+        connection.ExecuteScalar<int>(new CommandDefinition(
+            $"SELECT COUNT(*) FROM {Quote(table)} WHERE [GlobalRecordId] = @id",
+            new { id = globalRecordId },
+            transaction));
+
+    private static PageDef PageOf(FormDefinition form, int pageId) =>
+        Assert.Single(form.Pages, page => page.PageId == pageId);
+
+    // The preferred field when it is a writable text field of the page, otherwise the page's first one in tab
+    // order; either must hold a value of the given length.
+    private static string WritableTextField(PageDef page, int valueLength, string? preferred)
+    {
+        bool Writable(FieldDef field) =>
+            field.FieldType == FieldType.Text
+            && !field.Validation.ReadOnly
+            && (field.Validation.MaxLength is null || field.Validation.MaxLength >= valueLength);
+
+        var chosen = preferred is null
+            ? page.Fields.FirstOrDefault(Writable)
+            : page.Fields.FirstOrDefault(field =>
+                string.Equals(field.Name, preferred, StringComparison.OrdinalIgnoreCase) && Writable(field));
+
+        Assert.True(chosen is not null,
+            $"Page {page.Name} has no writable text field{(preferred is null ? string.Empty : $" named {preferred}")}");
+        return chosen.Name;
+    }
+
+    // Table names come from sys.tables; brackets are doubled so any catalog name quotes safely.
+    private static string Quote(string table) => $"[dbo].[{table.Replace("]", "]]", StringComparison.Ordinal)}]";
+
+    private sealed record PageTable(int PageId, string Table);
+
+    private sealed record FormTables(int ViewId, string BaseTable, IReadOnlyList<PageTable> Pages)
+    {
+        public IEnumerable<string> AllTables => Pages.Select(page => page.Table).Prepend(BaseTable);
+    }
+
+    private sealed record Snapshot(int BaseCount, IReadOnlyDictionary<string, HashSet<string>> Ids);
 }
