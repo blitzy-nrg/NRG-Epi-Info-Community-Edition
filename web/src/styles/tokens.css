@@ -1,0 +1,75 @@
+/*
+ * Design tokens for the Data Entry client.
+ *
+ * This file is the only place a colour, font size, spacing step, radius or
+ * shadow value is written. app.css and every other file read these values as
+ * var(--token), and the SC-12 tests hold that rule: noHexLiterals.test.ts
+ * skips only this file, and contrast.test.ts checks text on background, text
+ * on surface, muted text on surface and text on accent at 4.5:1 or more in
+ * both palettes.
+ *
+ * Layout: one light palette with the scales on the root element, then the
+ * dark palette in the colour-scheme media query below. Each colour token is
+ * declared once per palette, one declaration per line, as six-digit hex; the
+ * translucent backdrop and shadow colours use rgb() numbers. color-scheme is
+ * set by app.css, not here. No web font is loaded.
+ */
+
+:root {
+  /* Light palette */
+  --color-bg: #f8fafc;
+  --color-surface: #ffffff;
+  --color-border: #e2e8f0;
+  --color-text: #0f172a;
+  --color-text-muted: #475569;
+  --color-accent: #4f46e5;
+  --color-on-accent: #ffffff;
+  --color-danger: #dc2626;
+  --color-backdrop: rgb(15 23 42 / 0.5);
+
+  /* Spacing scale: 4, 8, 12, 16, 24 and 32 px */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+
+  /* Shape: card and control radius, and the pill shape of page tabs and badges */
+  --radius: 8px;
+  --radius-pill: 9999px;
+
+  /* Typography: system font stack only */
+  --font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-size-sm: 0.875rem;
+  --font-size-md: 1rem;
+  --font-size-lg: 1.25rem;
+  --font-size-xl: 1.5rem;
+
+  /* Elevation: bars and cards, then dialogs */
+  --shadow-sm: 0 1px 2px rgb(15 23 42 / 0.06);
+  --shadow-md: 0 8px 24px rgb(15 23 42 / 0.16);
+
+  /* Focus and motion: transitions stay at 150 ms or less */
+  --focus-ring-width: 2px;
+  --transition-duration: 150ms;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    /* Dark palette */
+    --color-bg: #0f172a;
+    --color-surface: #1e293b;
+    --color-border: #334155;
+    --color-text: #e2e8f0;
+    --color-text-muted: #94a3b8;
+    --color-accent: #818cf8;
+    --color-on-accent: #0f172a;
+    --color-danger: #f87171;
+    --color-backdrop: rgb(0 0 0 / 0.6);
+
+    /* Elevation reads against a dark background only with darker shadows */
+    --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.4);
+    --shadow-md: 0 8px 24px rgb(0 0 0 / 0.5);
+  }
+}
