@@ -5,15 +5,16 @@ using EpiInfo.Domain.Contracts;
 using EpiInfo.Domain.Exceptions;
 using EpiInfo.Domain.Metadata;
 using EpiInfo.Domain.Permissions;
+using EpiInfo.Domain.Search;
 using EpiInfo.Domain.Values;
 
 namespace EpiInfo.Api.Tests.Infrastructure;
 
 // The in-memory store behind every database-free API test. It honours the IDataStore rules the services rely
 // on (unknown form, own-status positions, null for absent records, 409 and 204 semantics, the 200-item search
-// cap) without SQL, so contract tests prove the API layer alone. It deliberately does not re-implement the
-// domain's validation or the search-criterion parser: those run in the API before the store is reached, and
-// the SQL semantics of search and the q filter are proven against SQL Server by the integration tests.
+// cap) without SQL, so contract tests prove the API layer alone. Search applies the shared parser's typed
+// predicates in memory using ordinal case-insensitive matching, not the database collation. The integration
+// tests prove the SQL semantics of search and the q filter against SQL Server.
 
 /// <summary>One form the fake store holds: its definition, its check-code program and its seeded records.</summary>
 /// <param name="Definition">
@@ -370,8 +371,9 @@ public sealed record FakeCall(string Method, int? ViewId, string? GlobalRecordId
 /// <see cref="FormNotFoundException"/>; records are ordered by <c>UniqueKey</c>; a record's position and count
 /// are over the active records when it is active and over every record when it is deleted; absent records give
 /// null or false; an update of a deleted record throws <see cref="RecordDeletedException"/> and writes nothing;
-/// deleting a deleted record writes nothing and returns true. Search is a simplified equality matcher and the
-/// <c>q</c> filter a plain contains match; their SQL semantics are proven by the integration tests.
+/// deleting a deleted record writes nothing and returns true. Search applies the shared parser's typed predicates
+/// in memory with ordinal comparisons instead of full SQL collation; the <c>q</c> filter is a plain contains match.
+/// Integration tests prove their SQL semantics against SQL Server.
 /// </para>
 /// <para>
 /// Every member logs a <see cref="FakeCall"/> first, then applies the failure selector, then honours the
@@ -409,7 +411,10 @@ public sealed class FakeDataStore : IDataStore
     /// Two forms share a view id, a grid column names no data field, or a seed has a status other than 0 or 1,
     /// a key that names no data field, or an id already used in its form.
     /// </exception>
-    /// <exception cref="InvalidOperationException">A seeded value is not of its field's column-family CLR type.</exception>
+    /// <exception cref="InvalidOperationException">
+    /// A non-<c>null</c> seeded value does not have its field's exact column-family CLR type, or is a
+    /// non-finite <see cref="double"/>.
+    /// </exception>
     public FakeDataStore(params FakeForm[] forms)
     {
         ArgumentNullException.ThrowIfNull(forms);
@@ -527,6 +532,7 @@ public sealed class FakeDataStore : IDataStore
             lock (gate)
             {
                 IReadOnlyList<FormSummary> summaries = Array.AsReadOnly(forms.Values
+                    .OrderBy(form => form.Definition.ViewId)
                     .Select(form => new FormSummary(form.Definition.ViewId, form.Definition.Name, form.Definition.Pages.Count))
                     .ToArray());
                 return summaries;
@@ -680,9 +686,10 @@ public sealed class FakeDataStore : IDataStore
             lock (gate)
             {
                 var form = FormOf(viewId);
+                var predicates = form.ParseCriteria(criteria);
                 var matches = form.SetOf(includeDeleted)
                     .Select((record, index) => (Record: record, Position: index + 1))
-                    .Where(candidate => form.Matches(candidate.Record, criteria))
+                    .Where(candidate => StoredForm.Matches(candidate.Record, predicates))
                     .ToList();
 
                 var items = matches.Take(SearchCap).Select(match => new SearchResult(
@@ -880,13 +887,13 @@ public sealed class FakeDataStore : IDataStore
             return record;
         }
 
-        // Maps each supplied key to its stored data-field name and checks that the value is of the field's
-        // column-family CLR type, so a write that fails here has changed nothing. The domain layer passes only
-        // data fields; any other key is a defect of the caller, reported instead of silently written.
+        // Resolves every key to its stored data-field name and checks all values before any write. The domain
+        // has already validated the fields; this seam accepts null or the exact column-family CLR type, and
+        // rejects non-finite doubles because SQL Server float cannot store them.
         public IReadOnlyDictionary<string, object?> Resolve(IReadOnlyDictionary<string, object?> values)
         {
             var resolved = new Dictionary<string, object?>(StringComparer.Ordinal);
-            foreach (var (key, supplied) in values)
+            foreach (var (key, value) in values)
             {
                 if (index.Resolve(key) is not { Class: FieldClass.Data, Field: { } field })
                 {
@@ -894,8 +901,31 @@ public sealed class FakeDataStore : IDataStore
                         "The store received a value for a name that is not a data field of the form.", nameof(values));
                 }
 
-                var value = supplied is DBNull ? null : supplied;
-                _ = FieldValueCodec.ToScalar(field.FieldType, value);
+                if (value is not null)
+                {
+                    var expected = ColumnFamilies.ForFieldType(field.FieldType) switch
+                    {
+                        ColumnFamily.Text or ColumnFamily.LongText => typeof(string),
+                        ColumnFamily.Number => typeof(double),
+                        ColumnFamily.Int16 => typeof(short),
+                        ColumnFamily.Boolean => typeof(bool),
+                        ColumnFamily.Date => typeof(DateTime),
+                        _ => throw new InvalidOperationException($"A {field.FieldType} data field has no column family."),
+                    };
+
+                    if (value.GetType() != expected)
+                    {
+                        throw new InvalidOperationException(
+                            $"A value of CLR type {value.GetType().Name} cannot be written to a {field.FieldType} field.");
+                    }
+
+                    if (value is double number && !double.IsFinite(number))
+                    {
+                        throw new InvalidOperationException(
+                            $"A {field.FieldType} field cannot store a non-finite value of CLR type {nameof(Double)}.");
+                    }
+                }
+
                 if (!resolved.TryAdd(field.Name, value))
                 {
                     throw new ArgumentException("The store received two values for one field.", nameof(values));
@@ -940,22 +970,142 @@ public sealed class FakeDataStore : IDataStore
             gridFields.Any(field => TextForm(Scalar(field, record)) is { } text
                 && text.Contains(q, StringComparison.OrdinalIgnoreCase));
 
-        // Every criterion must hold: an empty value matches a stored NULL, never a stored empty string, as
-        // with SQL IS NULL. Any other value matches the value's text form ignoring case. Criteria arrive
-        // validated, so a name that is no data field is a caller defect.
-        public bool Matches(StoredRecord record, IReadOnlyList<SearchCriterion> criteria) =>
-            criteria.All(criterion =>
+        // Parse every criterion before examining rows, as the real store does. Invalid criteria are caller defects.
+        public (string Field, ParsedCriterion Predicate)[] ParseCriteria(IReadOnlyList<SearchCriterion> criteria)
+        {
+            var predicates = new (string, ParsedCriterion)[criteria.Count];
+            for (var i = 0; i < criteria.Count; i++)
             {
+                var criterion = criteria[i];
                 if (index.Resolve(criterion.Field) is not { Class: FieldClass.Data, Field: { } field })
                 {
                     throw new ArgumentException("A search criterion names no data field of the form.", nameof(criteria));
                 }
 
-                return string.IsNullOrEmpty(criterion.Value)
-                    ? record.Values.GetValueOrDefault(field.Name) is null
-                    : TextForm(Scalar(field, record)) is { } text
-                        && string.Equals(text, criterion.Value, StringComparison.OrdinalIgnoreCase);
-            });
+                predicates[i] = (field.Name, SearchCriterionParser.ParseValidated(field.FieldType, criterion.Value));
+            }
+
+            return predicates;
+        }
+
+        public static bool Matches(StoredRecord record, IReadOnlyList<(string Field, ParsedCriterion Predicate)> predicates) =>
+            predicates.All(criterion => Matches(record.Values.GetValueOrDefault(criterion.Field), criterion.Predicate));
+
+        private static bool Matches(object? value, ParsedCriterion predicate)
+        {
+            // IS NULL matches only a stored NULL, never a stored empty string.
+            if (predicate.Operator == SearchOperator.IsNull)
+            {
+                return value is null;
+            }
+
+            // A comparison with SQL NULL is unknown, which is not a match even for <>.
+            if (value is null)
+            {
+                return false;
+            }
+
+            return (value, predicate.Operand, predicate.Operator) switch
+            {
+                (string text, string operand, SearchOperator.Equal) => TextEquals(text, operand),
+                (string text, string operand, SearchOperator.Prefix255Equal) => TextEquals(
+                    text.AsSpan(0, Math.Min(text.Length, 255)), operand.AsSpan(0, Math.Min(operand.Length, 255))),
+                (string text, string operand, SearchOperator.Like) => Like(text, operand),
+                (double number, double operand, var op) => Compare(number.CompareTo(operand), op),
+                (short option, short operand, var op) => Compare(option.CompareTo(operand), op),
+                (DateTime date, DateTime operand, var op) => Compare(date.CompareTo(operand), op),
+                (bool flag, bool operand, var op) => Compare(flag.CompareTo(operand), op),
+                _ => throw new InvalidOperationException("A search predicate does not match the stored field type."),
+            };
+        }
+
+        private static bool Compare(int order, SearchOperator op) => op switch
+        {
+            SearchOperator.Equal => order == 0,
+            SearchOperator.NotEqual => order != 0,
+            SearchOperator.Less => order < 0,
+            SearchOperator.LessOrEqual => order <= 0,
+            SearchOperator.Greater => order > 0,
+            SearchOperator.GreaterOrEqual => order >= 0,
+            _ => throw new InvalidOperationException("A search predicate has an invalid comparison operator."),
+        };
+
+        private static bool TextEquals(ReadOnlySpan<char> value, ReadOnlySpan<char> operand) =>
+            value.TrimEnd(' ').Equals(operand.TrimEnd(' '), StringComparison.OrdinalIgnoreCase);
+
+        // Equality and LIKE use case-insensitive ordinal comparisons, not SQL collation expansions (ß = ss,
+        // Æ = ae), culture-specific range order or punctuation handling in ranges. Other differences include
+        // equivalence of composed and decomposed accents and collation-specific supplementary-character matching.
+        private static bool Like(string value, string pattern)
+        {
+            // reachable[j] says the pattern so far matches the first j code units. For a one-character token,
+            // walk backwards to read the previous row in place. For %, walk forwards so it can consume any length.
+            var reachable = new bool[value.Length + 1];
+            reachable[0] = true;
+            for (var i = 0; i < pattern.Length; i++)
+            {
+                var symbol = pattern[i];
+                if (symbol == '%')
+                {
+                    for (var j = 1; j < reachable.Length; j++)
+                    {
+                        reachable[j] |= reachable[j - 1];
+                    }
+
+                    continue;
+                }
+
+                var token = pattern.AsSpan(i, 1);
+                if (symbol == '[')
+                {
+                    var remaining = pattern.AsSpan(i + 1);
+                    var end = remaining.IndexOf(']');
+                    token = end < 0 ? remaining : remaining[..end];
+                    i += 1 + token.Length;
+                }
+
+                for (var j = reachable.Length - 1; j > 0; j--)
+                {
+                    reachable[j] = reachable[j - 1] && (symbol == '_'
+                        || (symbol == '['
+                            ? InLikeClass(value.AsSpan(j - 1, 1), token)
+                            : value.AsSpan(j - 1, 1).Equals(token, StringComparison.OrdinalIgnoreCase)));
+                }
+
+                reachable[0] = false;
+            }
+
+            return reachable[value.Length];
+        }
+
+        private static bool InLikeClass(ReadOnlySpan<char> value, ReadOnlySpan<char> members)
+        {
+            var negated = !members.IsEmpty && members[0] == '^';
+            if (negated)
+            {
+                members = members[1..];
+            }
+
+            for (var i = 0; i < members.Length; i++)
+            {
+                if (i + 2 < members.Length && members[i + 1] == '-')
+                {
+                    if (value.CompareTo(members.Slice(i, 1), StringComparison.OrdinalIgnoreCase) >= 0
+                        && value.CompareTo(members.Slice(i + 2, 1), StringComparison.OrdinalIgnoreCase) <= 0)
+                    {
+                        return !negated;
+                    }
+
+                    i += 2;
+                }
+                else if (value.Equals(members.Slice(i, 1), StringComparison.OrdinalIgnoreCase))
+                {
+                    return !negated;
+                }
+            }
+
+            return negated;
+        }
 
         private static object? Scalar(FieldDef field, StoredRecord record) =>
             FieldValueCodec.ToScalar(field.FieldType, record.Values.GetValueOrDefault(field.Name));
@@ -1072,13 +1222,15 @@ public sealed class FakeFormPermissions : IFormPermissions
     /// <inheritdoc />
     public Task<FormPermissions> GetAsync(int viewId, CancellationToken ct)
     {
+        FormPermissions snapshot;
         lock (gate)
         {
             calls.Add(viewId);
+            snapshot = new FormPermissions(canInsert, canUpdate);
         }
 
         return ct.IsCancellationRequested
             ? Task.FromCanceled<FormPermissions>(ct)
-            : Task.FromResult(new FormPermissions(CanInsert, CanUpdate));
+            : Task.FromResult(snapshot);
     }
 }

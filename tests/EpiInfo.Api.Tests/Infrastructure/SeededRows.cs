@@ -18,7 +18,8 @@ public sealed record SeededRow(string GlobalRecordId, int RecStatus);
 /// <para>
 /// Membership comes from the seed keys, never from the current table contents: earlier tests leave their own
 /// <c>it-</c>, <c>e2e-</c> and <c>perf-</c> records behind, and the seeded set stays exact whatever the test order.
-/// Tests never write seeded rows, so the set stays valid across reruns without a reset.
+/// Each script must contribute rows for both forms. Tests never write seeded rows, so the set stays valid across
+/// reruns without a reset.
 /// </para>
 /// <para>
 /// On the shipped seed the parse yields 1,159 + 250 CaseReport rows (17 soft-deleted, all synthetic) and
@@ -44,7 +45,9 @@ public static class SeededRows
     /// </summary>
     /// <param name="form"><c>CaseReport</c> or <c>FoodHistory</c>, matched ignoring case.</param>
     /// <exception cref="ArgumentException"><paramref name="form"/> is not one of <see cref="Forms"/>.</exception>
-    /// <exception cref="InvalidOperationException">A seed script is malformed, repeats an id or holds no row of a form.</exception>
+    /// <exception cref="InvalidOperationException">
+    /// A seed script is malformed or holds no rows for a seeded form, or an id repeats across the seed rows.
+    /// </exception>
     public static IReadOnlyList<SeededRow> For(string form) => rows.Value[ResolveForm(form)];
 
     /// <summary>The seeded rows of <paramref name="form"/> with <c>RecStatus</c> 0, in the order of <see cref="For"/>.</summary>
@@ -88,34 +91,57 @@ public static class SeededRows
     }
 
     /// <summary>
-    /// Reads every base-table statement of <paramref name="form"/> in <paramref name="sqlText"/> and returns its
-    /// rows in file order. Only <c>[dbo].[&lt;form&gt;]</c> matches: the closing bracket right after the name
-    /// excludes the page tables (<c>CaseReport1</c>, <c>FoodHistory2</c>, <c>FoodHistory3</c>) and <c>metaLinks</c>.
+    /// Reads every active base-table INSERT of <paramref name="form"/> in <paramref name="sqlText"/> and returns its
+    /// rows in file order. The exact target name excludes page tables and <c>metaLinks</c>.
     /// </summary>
     /// <remarks>
-    /// Each statement's own column list decides where <c>GlobalRecordId</c> and <c>RecStatus</c> sit, because the
-    /// sample script lists <c>UniqueKey</c> first and the synthetic script omits it. The VALUES body is read by a
-    /// literal-aware scanner up to the first <c>;</c> outside a string literal.
+    /// Each base-table INSERT must use the seed header with an explicit column list and VALUES. The column list decides
+    /// where <c>GlobalRecordId</c> and <c>RecStatus</c> sit. A literal-aware scanner reads the original VALUES body up to
+    /// the first <c>;</c> outside a string literal.
     /// </remarks>
     /// <param name="sqlText">The text of a seed script.</param>
     /// <param name="form">The exact base-table name.</param>
     /// <param name="sourceName">The script's file name, used in every error message.</param>
-    /// <exception cref="InvalidOperationException">A statement of <paramref name="form"/> is malformed.</exception>
+    /// <exception cref="InvalidOperationException">A base-table INSERT or a delimited SQL token is malformed.</exception>
     internal static IReadOnlyList<SeededRow> Parse(string sqlText, string form, string sourceName)
     {
         ArgumentNullException.ThrowIfNull(sqlText);
         ArgumentException.ThrowIfNullOrEmpty(form);
         ArgumentException.ThrowIfNullOrEmpty(sourceName);
 
-        var header = new Regex(
-            @"INSERT\s+INTO\s+\[dbo\]\.\[" + Regex.Escape(form) + @"\]\s*\(([^)]*)\)\s*VALUES",
-            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        var (activeText, quotedIdentifiers) = MaskInactiveSql(sqlText, sourceName);
+        var table = Regex.Escape(form);
+        const RegexOptions options = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
+        var statements = new Regex(@"(?<![\w@#$])(?:INSERT|MERGE)(?![\w@#$])", options);
+        var header = new Regex(@"\GINSERT\s+INTO\s+\[dbo\]\.\[" + table + @"\]\s*\(([^)]*)\)\s*VALUES\b", options);
 
         var result = new List<SeededRow>();
         var position = 0;
 
-        for (var match = header.Match(sqlText, position); match.Success; match = header.Match(sqlText, position))
+        for (var statement = statements.Match(activeText, position); statement.Success; statement = statements.Match(activeText, position))
         {
+            var statementOffset = statement.Index;
+            position = statementOffset + statement.Length;
+            if (quotedIdentifiers[statementOffset] || !TargetsBaseTable(activeText, quotedIdentifiers, position, form))
+            {
+                continue;
+            }
+
+            if (statement.ValueSpan.Equals("MERGE", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException(
+                    $"{sourceName}: {form} MERGE at offset {statementOffset} ({LineOf(sqlText, statementOffset)}) " +
+                    $"is not supported; seed rows must use INSERT INTO [dbo].[{form}] (<columns>) VALUES");
+            }
+
+            var match = header.Match(activeText, statementOffset);
+            if (!match.Success)
+            {
+                throw new InvalidOperationException(
+                    $"{sourceName}: {form} insert at offset {statementOffset} ({LineOf(sqlText, statementOffset)}) " +
+                    $"is not INSERT INTO [dbo].[{form}] (<columns>) VALUES");
+            }
+
             var columns = match.Groups[1].Value
                 .Split(',')
                 .Select(column => column.Trim().TrimStart('[').TrimEnd(']').Trim())
@@ -142,13 +168,245 @@ public static class SeededRows
                 result.Add(ToRow(tuple[idIndex], tuple[statusIndex], sourceName, form, result.Count + 1, offset, sqlText));
             }
 
-            // The next statement is searched after this one's terminator, so a header can never be matched twice. A
-            // header quoted inside another statement's literal cannot add a row: its id literal would carry doubled
-            // quotes, which end the string early and make the scanner throw.
+            // Resume active header discovery after the original VALUES scanner's statement terminator.
             position = scanner.Position;
         }
 
         return result.AsReadOnly();
+    }
+
+    private static bool TargetsBaseTable(string text, bool[] quotedIdentifiers, int position, string form)
+    {
+        if (TryReadKeyword("TOP"))
+        {
+            if (!TryRead('('))
+            {
+                return false;
+            }
+
+            for (var depth = 1; depth > 0; position++)
+            {
+                if (position == text.Length)
+                {
+                    return false;
+                }
+
+                if (!quotedIdentifiers[position])
+                {
+                    depth += text[position] switch { '(' => 1, ')' => -1, _ => 0 };
+                }
+            }
+
+            TryReadKeyword("PERCENT");
+        }
+
+        TryReadKeyword("INTO");
+        var table = ReadIdentifier();
+        string? schema = null;
+        while (TryRead('.'))
+        {
+            schema = table;
+            table = ReadIdentifier();
+        }
+
+        return string.Equals(table, form, StringComparison.OrdinalIgnoreCase) &&
+            (string.IsNullOrEmpty(schema) || string.Equals(schema, "dbo", StringComparison.OrdinalIgnoreCase));
+
+        string? ReadIdentifier()
+        {
+            SkipWhitespace();
+            if (position == text.Length)
+            {
+                return null;
+            }
+
+            var first = text[position];
+            if (first is '[' or '"')
+            {
+                var delimiter = first == '[' ? ']' : '"';
+                var start = ++position;
+                while (position < text.Length)
+                {
+                    if (text[position++] != delimiter)
+                    {
+                        continue;
+                    }
+
+                    if (position == text.Length || text[position] != delimiter)
+                    {
+                        var quote = delimiter.ToString();
+                        return text[start..(position - 1)].Replace(quote + quote, quote, StringComparison.Ordinal);
+                    }
+
+                    position++;
+                }
+
+                return null;
+            }
+
+            if (!IsIdentifierStart(first))
+            {
+                return null;
+            }
+
+            var nameStart = position++;
+            while (position < text.Length && IsIdentifierPart(text[position]))
+            {
+                position++;
+            }
+
+            return text[nameStart..position];
+        }
+
+        bool TryReadKeyword(string keyword)
+        {
+            SkipWhitespace();
+            if (!text.AsSpan(position).StartsWith(keyword, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            var end = position + keyword.Length;
+            if (end < text.Length && IsIdentifierPart(text[end]))
+            {
+                return false;
+            }
+
+            position = end;
+            return true;
+        }
+
+        bool TryRead(char token)
+        {
+            SkipWhitespace();
+            if (position == text.Length || text[position] != token)
+            {
+                return false;
+            }
+
+            position++;
+            return true;
+        }
+
+        void SkipWhitespace()
+        {
+            while (position < text.Length && char.IsWhiteSpace(text[position]))
+            {
+                position++;
+            }
+        }
+
+        static bool IsIdentifierStart(char c) => char.IsLetter(c) || c is '_' or '@' or '#';
+        static bool IsIdentifierPart(char c) => IsIdentifierStart(c) || char.IsDigit(c) || c == '$';
+    }
+
+    private static (string Text, bool[] QuotedIdentifiers) MaskInactiveSql(string sqlText, string sourceName)
+    {
+        var text = sqlText.ToCharArray();
+        var quotedIdentifiers = new bool[text.Length];
+
+        for (var position = 0; position < text.Length;)
+        {
+            var start = position;
+            var c = sqlText[position];
+            var next = position + 1 < text.Length ? sqlText[position + 1] : '\0';
+
+            if (c == '-' && next == '-')
+            {
+                position += 2;
+                while (position < text.Length && sqlText[position] is not ('\r' or '\n'))
+                {
+                    position++;
+                }
+
+                Blank(start, position);
+            }
+            else if (c == '/' && next == '*')
+            {
+                position += 2;
+                var depth = 1;
+                while (depth > 0 && position + 1 < text.Length)
+                {
+                    switch (sqlText[position], sqlText[position + 1])
+                    {
+                        case ('/', '*'):
+                            depth++;
+                            position += 2;
+                            break;
+                        case ('*', '/'):
+                            depth--;
+                            position += 2;
+                            break;
+                        default:
+                            position++;
+                            break;
+                    }
+                }
+
+                if (depth != 0)
+                {
+                    throw Unterminated("block comment", start);
+                }
+
+                Blank(start, position);
+            }
+            else if ((c is 'N' or 'n') && next == '\'')
+            {
+                text[position++] = ' ';
+            }
+            else if (c is '\'' or '[' or '"')
+            {
+                position = EndOfQuotedToken(start, c == '[' ? ']' : c);
+                if (c == '\'')
+                {
+                    // Retain the quote boundaries so the literal cannot join two pieces of a header.
+                    Blank(start + 1, position - 1);
+                }
+                else
+                {
+                    // Retain identifiers for header matching, but never start an INSERT match inside one.
+                    quotedIdentifiers.AsSpan(start, position - start).Fill(true);
+                }
+            }
+            else
+            {
+                position++;
+            }
+        }
+
+        return (new string(text), quotedIdentifiers);
+
+        void Blank(int start, int end)
+        {
+            for (var i = start; i < end; i++)
+            {
+                if (sqlText[i] is not ('\r' or '\n'))
+                {
+                    text[i] = ' ';
+                }
+            }
+        }
+
+        int EndOfQuotedToken(int start, char delimiter)
+        {
+            for (var i = start + 1; i < text.Length; i++)
+            {
+                if (sqlText[i] == delimiter)
+                {
+                    if (i + 1 == text.Length || sqlText[i + 1] != delimiter)
+                    {
+                        return i + 1;
+                    }
+
+                    i++;
+                }
+            }
+
+            throw Unterminated(delimiter == '\'' ? "string literal" : "delimited identifier", start);
+        }
+
+        InvalidOperationException Unterminated(string token, int offset) =>
+            new($"{sourceName}: unterminated {token} at offset {offset} ({LineOf(sqlText, offset)})");
     }
 
     private static SeededRow ToRow(
@@ -172,24 +430,17 @@ public static class SeededRows
         return new SeededRow(id.Text, recStatus);
     }
 
-    private static IReadOnlyDictionary<string, IReadOnlyList<SeededRow>> Load()
-    {
-        var sample = File.ReadAllText(RepositoryPaths.SampleRecordsSql);
-        var synthetic = File.ReadAllText(RepositoryPaths.SyntheticRecordsSql);
+    private static IReadOnlyDictionary<string, IReadOnlyList<SeededRow>> Load() =>
+        Load(File.ReadAllText(RepositoryPaths.SampleRecordsSql), File.ReadAllText(RepositoryPaths.SyntheticRecordsSql));
 
+    private static IReadOnlyDictionary<string, IReadOnlyList<SeededRow>> Load(string sample, string synthetic)
+    {
         var result = new Dictionary<string, IReadOnlyList<SeededRow>>(StringComparer.OrdinalIgnoreCase);
         foreach (var form in Forms)
         {
-            var formRows = Parse(sample, form, SampleSourceName)
-                .Concat(Parse(synthetic, form, SyntheticSourceName))
+            var formRows = ParseRequired(sample, form, SampleSourceName)
+                .Concat(ParseRequired(synthetic, form, SyntheticSourceName))
                 .ToList();
-
-            // An empty set would make every membership check pass vacuously.
-            if (formRows.Count == 0)
-            {
-                throw new InvalidOperationException(
-                    $"{SampleSourceName} and {SyntheticSourceName} hold no {form} rows");
-            }
 
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var row in formRows)
@@ -212,6 +463,17 @@ public static class SeededRows
         }
 
         return result;
+    }
+
+    private static IReadOnlyList<SeededRow> ParseRequired(string sqlText, string form, string sourceName)
+    {
+        var sourceRows = Parse(sqlText, form, sourceName);
+        if (sourceRows.Count == 0)
+        {
+            throw new InvalidOperationException($"{sourceName} holds no {form} rows");
+        }
+
+        return sourceRows;
     }
 
     private static IReadOnlyList<SeededRow> WithStatus(string form, int recStatus) =>
@@ -238,7 +500,7 @@ public static class SeededRows
         var line = 1;
         for (var i = 0; i < offset && i < text.Length; i++)
         {
-            if (text[i] == '\n')
+            if (text[i] == '\n' || (text[i] == '\r' && (i + 1 == text.Length || text[i + 1] != '\n')))
             {
                 line++;
             }

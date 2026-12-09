@@ -48,26 +48,45 @@ public static class RepositoryPaths
             .ToArray();
 
     /// <summary>
-    /// The path of <paramref name="segments"/> below <see cref="Root"/>, one directory or file name per segment, so
-    /// the result uses the platform's separator.
+    /// Builds a path below <see cref="Root"/> using one safe directory or file name per segment and the platform's
+    /// separator. Returns <see cref="Root"/> if no segments are supplied.
     /// </summary>
     /// <exception cref="ArgumentNullException"><paramref name="segments"/> or one of its elements is null.</exception>
-    /// <exception cref="ArgumentException">A segment is rooted, which would discard <see cref="Root"/>.</exception>
+    /// <exception cref="ArgumentException">
+    /// A segment is empty, <c>.</c>, <c>..</c>, rooted, or contains a forward slash, backslash, or invalid file name
+    /// character.
+    /// </exception>
     public static string Combine(params string[] segments)
     {
         ArgumentNullException.ThrowIfNull(segments);
 
+        var invalidFileNameChars = Path.GetInvalidFileNameChars();
         foreach (var segment in segments)
         {
             ArgumentNullException.ThrowIfNull(segment, nameof(segments));
 
-            // Path.Combine restarts at a rooted segment, so such a segment would silently name a file outside the
-            // checkout.
+            if (segment is "" or "." or "..")
+            {
+                throw new ArgumentException(
+                    $"Segment '{segment}' must name a directory or file and cannot be empty, '.' or '..'.",
+                    nameof(segments));
+            }
+
             if (Path.IsPathRooted(segment))
             {
                 throw new ArgumentException(
                     $"Segment '{segment}' is rooted; segments are relative to the repository root.",
                     nameof(segments));
+            }
+
+            if (segment.Contains('/') || segment.Contains('\\'))
+            {
+                throw new ArgumentException($"Segment '{segment}' contains a directory separator.", nameof(segments));
+            }
+
+            if (segment.IndexOfAny(invalidFileNameChars) >= 0)
+            {
+                throw new ArgumentException($"Segment '{segment}' contains an invalid file name character.", nameof(segments));
             }
         }
 

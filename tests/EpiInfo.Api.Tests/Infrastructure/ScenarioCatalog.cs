@@ -293,4 +293,3 @@ public static class ScenarioCatalog
     private static InvalidOperationException Missing(string id, string member, string expected) =>
         new($"Scenario {id}: '{member}' is missing or is not {expected}");
 }
-

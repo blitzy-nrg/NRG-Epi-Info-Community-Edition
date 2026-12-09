@@ -2,22 +2,23 @@ using System.Globalization;
 using System.Net;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Options;
 
 namespace EpiInfo.Api.Hosting;
 
 /// <summary>
-/// Thrown when the listen configuration, or the set of addresses the server actually bound, is not
-/// exactly one plain-HTTP endpoint on <c>127.0.0.1</c>.
+/// Thrown when the listen configuration or the server's reported addresses do not establish a
+/// plain-HTTP binding on <c>127.0.0.1</c> only, or the framework log floor is not registered.
 /// </summary>
 /// <remarks>
-/// Every message is a fixed sentence chosen by <see cref="LoopbackGuard"/>. It names at most the
-/// offending URL, listening address or configuration key, never any other configuration value, so
-/// it can be written to standard error or a log without carrying a connection string.
+/// The messages chosen by <see cref="LoopbackGuard"/> may include a configuration key or counts,
+/// but never a configured or reported value. They are safe to write to standard error or a log.
 /// </remarks>
 public sealed class LoopbackGuardException : InvalidOperationException
 {
-    /// <summary>Creates the exception with a fixed, value-free message.</summary>
-    /// <param name="message">The sentence that names the refused URL, address or key.</param>
+    /// <summary>Creates the exception with a diagnostic safe to emit.</summary>
+    /// <param name="message">The diagnostic, without any configured or reported value.</param>
     public LoopbackGuardException(string message)
         : base(message)
     {
@@ -33,7 +34,8 @@ public sealed class LoopbackGuardException : InvalidOperationException
 /// <see cref="Validate"/> runs before the host is built, so a refused configuration binds nothing;
 /// the caller then makes the returned port authoritative with an explicit
 /// <c>Listen(IPAddress.Loopback, port)</c>. <see cref="VerifyListening(WebApplication)"/> runs after
-/// start-up and only verifies what the server reports; stopping the host is the caller's job.
+/// start-up to verify the server's reported addresses and the <see cref="FrameworkLogFloor"/>
+/// registration; stopping the host on failure is the caller's job.
 /// </para>
 /// <para>Stateless and thread-safe.</para>
 /// </remarks>
@@ -42,7 +44,7 @@ public static class LoopbackGuard
     private const string LoopbackHost = "127.0.0.1";
     private const string HttpScheme = "http://";
     private const int MaxPortDigits = 5;
-    private const string KestrelEndpointsSection = "Kestrel:Endpoints";
+    private const string KestrelEndpointsKey = "Endpoints";
     private const string LoggerCategory = "EpiInfo.Api.Hosting";
 
     // WebApplication.CreateBuilder strips the ASPNETCORE_ and DOTNET_ prefixes into http_ports and
@@ -66,11 +68,11 @@ public static class LoopbackGuard
     /// <remarks>
     /// The checks run in this order and the first failure throws:
     /// <list type="number">
-    /// <item>the <c>Kestrel:Endpoints</c> section must be absent, because Kestrel binds the endpoints
-    /// it declares in addition to the ones defined in code;</item>
+    /// <item>the <c>Kestrel:Endpoints</c> section must be absent, not merely empty, because Kestrel
+    /// binds the endpoints it declares in addition to the ones defined in code;</item>
     /// <item><c>http_ports</c>, <c>https_ports</c> and their <c>ASPNETCORE_</c> and <c>DOTNET_</c>
-    /// spellings must be empty or unset (an empty value passes, which is how a container image
-    /// clears the default port of its base image);</item>
+    /// spellings must be unset or exactly empty. A whitespace-only value is refused; an empty
+    /// string passes so a container image can clear the default port of its base image;</item>
     /// <item>the effective <c>urls</c> value, whichever source set it (<c>appsettings.json</c>, the
     /// <c>Urls</c> or <c>ASPNETCORE_URLS</c> variable, <c>--urls</c> or <c>UseUrls</c>), split on
     /// <c>;</c> with blank parts dropped, must hold exactly one URL with scheme <c>http</c>, host
@@ -81,12 +83,17 @@ public static class LoopbackGuard
     /// </remarks>
     /// <param name="configuration">The host builder's configuration.</param>
     /// <returns>The validated port.</returns>
-    /// <exception cref="LoopbackGuardException">The configuration names any other listener.</exception>
+    /// <exception cref="LoopbackGuardException">
+    /// The configuration failed a check. The diagnostic never includes configuration values.
+    /// </exception>
     public static int Validate(IConfiguration configuration)
     {
         ArgumentNullException.ThrowIfNull(configuration);
 
-        if (configuration.GetSection(KestrelEndpointsSection).Exists())
+        var kestrel = configuration.GetSection("Kestrel");
+        // Empty objects can appear as child keys with null values, which Exists() does not detect.
+        if (kestrel.GetSection(KestrelEndpointsKey).Exists()
+            || kestrel.GetChildren().Any(section => string.Equals(section.Key, KestrelEndpointsKey, StringComparison.OrdinalIgnoreCase)))
         {
             throw new LoopbackGuardException(
                 "The configuration section 'Kestrel:Endpoints' is not allowed; the API listens only on its Urls address.");
@@ -94,7 +101,7 @@ public static class LoopbackGuard
 
         foreach (var key in PortKeys)
         {
-            if (!string.IsNullOrWhiteSpace(configuration[key]))
+            if (!string.IsNullOrEmpty(configuration[key]))
             {
                 throw new LoopbackGuardException(
                     $"The setting '{key}' must be empty; the API listens only on its Urls address.");
@@ -121,7 +128,7 @@ public static class LoopbackGuard
         if (!TryParseLoopbackUrl(url, out var port))
         {
             throw new LoopbackGuardException(
-                $"The listen URL '{url}' was refused; the API listens only on http://127.0.0.1:<port>.");
+                "The listen URL was refused; the API listens only on http://127.0.0.1:<port>.");
         }
 
         return port;
@@ -133,62 +140,100 @@ public static class LoopbackGuard
     /// </summary>
     /// <param name="addresses">The listening addresses, as in <see cref="IServerAddressesFeature.Addresses"/>.</param>
     /// <exception cref="LoopbackGuardException">
-    /// The list is empty, so nothing proves a loopback-only binding, or an address is not a
-    /// <c>127.0.0.1</c> HTTP address.
+    /// The list is empty or contains a null or invalid address. The diagnostic reports counts only,
+    /// never the addresses themselves.
     /// </exception>
     public static void VerifyListening(IEnumerable<string> addresses)
     {
         ArgumentNullException.ThrowIfNull(addresses);
 
-        var listening = addresses.ToList();
-        if (listening.Count == 0)
-        {
-            throw new LoopbackGuardException(
-                "The server reported no listening address; the host was stopped.");
-        }
-
-        foreach (var address in listening)
-        {
-            if (address is null || !TryParseLoopbackUrl(address, out _))
-            {
-                throw new LoopbackGuardException(
-                    $"The server is listening on '{address}', which is not 127.0.0.1; the host was stopped.");
-            }
-        }
+        var (refusedCount, addressCount) = CountAddresses(addresses);
+        VerifyAddressCounts(refusedCount, addressCount);
     }
 
     /// <summary>
-    /// Verifies the addresses a started application's server reports, through
-    /// <see cref="VerifyListening(IEnumerable{string})"/>. Call it after <c>StartAsync</c>, when the
-    /// server reports the addresses it actually bound, including the port chosen for port 0.
+    /// Applies the same checks as <see cref="VerifyListening(IEnumerable{string})"/> to a started
+    /// application's reported addresses, then verifies that the <see cref="FrameworkLogFloor"/>
+    /// is registered. Call it after <c>StartAsync</c>, when the server reports the addresses it
+    /// actually bound, including the port chosen for port 0.
     /// </summary>
     /// <remarks>
     /// A missing <see cref="IServerAddressesFeature"/> counts as no address. On failure the method
-    /// writes one <see cref="LogLevel.Critical"/> entry in the category <c>EpiInfo.Api.Hosting</c>
-    /// that holds the addresses only, and rethrows; it does not stop the host.
+    /// writes one <see cref="LogLevel.Critical"/> entry in the category <c>EpiInfo.Api.Hosting</c>.
+    /// The message includes only the refused and total counts, or is fixed for a missing address
+    /// or log floor. The caller is responsible for stopping the host.
     /// </remarks>
     /// <param name="app">The started application.</param>
-    /// <exception cref="LoopbackGuardException">The server listens anywhere but <c>127.0.0.1</c>.</exception>
+    /// <exception cref="LoopbackGuardException">
+    /// The server reports no addresses or at least one refused address, or the framework log floor
+    /// is not registered. The diagnostic never includes addresses.
+    /// </exception>
     public static void VerifyListening(WebApplication app)
     {
         ArgumentNullException.ThrowIfNull(app);
 
         var feature = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>();
-        string[] addresses = feature is null ? [] : [.. feature.Addresses];
+        var (refusedCount, addressCount) = CountAddresses(feature?.Addresses ?? []);
 
         try
         {
-            VerifyListening(addresses);
+            VerifyAddressCounts(refusedCount, addressCount);
         }
         catch (LoopbackGuardException)
         {
-            // A string, not the array: an array argument would be spread over the params parameter
-            // and the JSON console formatter renders array state as its type name.
-            var rendered = addresses.Length == 0 ? "(none)" : string.Join(", ", addresses);
-            app.Services.GetRequiredService<ILoggerFactory>()
-                .CreateLogger(LoggerCategory)
-                .LogCritical("Refusing to run: listening addresses {Addresses} are not all 127.0.0.1.", rendered);
+            var logger = app.Services.GetRequiredService<ILoggerFactory>().CreateLogger(LoggerCategory);
+            if (addressCount == 0)
+            {
+                logger.LogCritical("Refusing to run: the server reported no listening address.");
+            }
+            else
+            {
+                logger.LogCritical(
+                    "Refusing to run: the server reported invalid listening addresses (refused: {RefusedCount}, total: {AddressCount}).",
+                    refusedCount,
+                    addressCount);
+            }
+
             throw;
+        }
+
+        if (!FrameworkLogFloor.IsApplied(app.Services))
+        {
+            var logger = app.Services.GetRequiredService<ILoggerFactory>().CreateLogger(LoggerCategory);
+            logger.LogCritical("Refusing to run: the framework log floor is not registered.");
+            throw new LoopbackGuardException(
+                "The framework log floor is not registered; call FrameworkLogFloor.Apply(builder.Logging) before builder.Build(); the host was stopped.");
+        }
+    }
+
+    private static (int RefusedCount, int AddressCount) CountAddresses(IEnumerable<string> addresses)
+    {
+        var refusedCount = 0;
+        var addressCount = 0;
+        foreach (var address in addresses)
+        {
+            addressCount++;
+            if (address is null || !TryParseLoopbackUrl(address, out _))
+            {
+                refusedCount++;
+            }
+        }
+
+        return (refusedCount, addressCount);
+    }
+
+    private static void VerifyAddressCounts(int refusedCount, int addressCount)
+    {
+        if (addressCount == 0)
+        {
+            throw new LoopbackGuardException("The server reported no listening address; the host was stopped.");
+        }
+
+        if (refusedCount > 0)
+        {
+            throw new LoopbackGuardException(string.Create(
+                CultureInfo.InvariantCulture,
+                $"The server reported invalid listening addresses (refused: {refusedCount}, total: {addressCount}); the host was stopped."));
         }
     }
 
@@ -244,5 +289,91 @@ public static class LoopbackGuard
 
         port = parsed;
         return true;
+    }
+}
+
+/// <summary>
+/// Prevents every logging provider from writing entries below <see cref="LogLevel.Warning"/> in
+/// <c>Microsoft.AspNetCore</c> and its subcategories. These entries can contain raw request paths,
+/// query strings, and bad-request details. Disables scope capture for every logging provider.
+/// </summary>
+/// <remarks>
+/// <para>
+/// Environment variables, command-line values, settings files and reloads, provider-specific rules,
+/// more specific and wildcard category rules, code filters, <c>SetMinimumLevel</c>, and logging
+/// settings from diagnostics listeners cannot lower this floor. Stricter levels such as
+/// <see cref="LogLevel.Error"/> and <see cref="LogLevel.None"/> still apply, and every other category
+/// remains configurable.
+/// </para>
+/// <para>
+/// Logging scopes are neither captured nor projected from the current activity, even when a
+/// provider or formatter is configured to include them. Call <c>FrameworkLogFloor.Apply(builder.Logging)</c>
+/// in <c>ApiApplication.Build</c> after the configure callback and before <c>LoopbackGuard.Validate</c>
+/// and <c>builder.Build()</c>.
+/// <see cref="LoopbackGuard.VerifyListening(WebApplication)"/> refuses a host without the registration.
+/// </para>
+/// </remarks>
+public static class FrameworkLogFloor
+{
+    /// <summary>The root category whose log level is protected, including its subcategories.</summary>
+    public const string Category = "Microsoft.AspNetCore";
+
+    /// <summary>The lowest enabled level for the protected categories.</summary>
+    public const LogLevel MinimumLevel = LogLevel.Warning;
+
+    /// <summary>
+    /// Registers the logging option guards that run after configuration. Log filters are guarded
+    /// again on reload.
+    /// </summary>
+    /// <param name="logging">The application's logging builder.</param>
+    /// <returns>The same logging builder.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="logging"/> is null.</exception>
+    public static ILoggingBuilder Apply(ILoggingBuilder logging)
+    {
+        ArgumentNullException.ThrowIfNull(logging);
+
+        logging.Services.TryAddEnumerable(
+            ServiceDescriptor.Singleton<IPostConfigureOptions<LoggerFilterOptions>, GuardLoggerFilters>());
+        logging.Services.TryAddEnumerable(
+            ServiceDescriptor.Singleton<IPostConfigureOptions<LoggerFactoryOptions>, GuardActivityScopes>());
+        return logging;
+    }
+
+    /// <summary>Reports whether the host registered the logging options guard.</summary>
+    internal static bool IsApplied(IServiceProvider services) =>
+        services.GetServices<IPostConfigureOptions<LoggerFilterOptions>>().Any(guard => guard is GuardLoggerFilters);
+
+    private static bool Allows(string? category, LogLevel level) =>
+        level >= MinimumLevel || category is null ||
+        (!category.Equals(Category, StringComparison.OrdinalIgnoreCase) &&
+         !category.StartsWith(Category + ".", StringComparison.OrdinalIgnoreCase));
+
+    private sealed class GuardLoggerFilters : IPostConfigureOptions<LoggerFilterOptions>
+    {
+        public void PostConfigure(string? name, LoggerFilterOptions options)
+        {
+            // Hosting request scopes contain the raw path independently of the log level.
+            options.CaptureScopes = false;
+
+            // Only the winning rule's filter runs, so guard every rule without changing its priority.
+            for (var index = 0; index < options.Rules.Count; index++)
+            {
+                var rule = options.Rules[index];
+                options.Rules[index] = new LoggerFilterRule(rule.ProviderName, rule.CategoryName, rule.LogLevel,
+                    (provider, category, level) => Allows(category, level) &&
+                        (rule.Filter?.Invoke(provider, category, level) ?? true));
+            }
+
+            // The fallback guards unmatched categories without taking precedence over a configured Default.
+            options.Rules.Insert(0, new LoggerFilterRule(null, null, options.MinLevel,
+                static (_, category, level) => Allows(category, level)));
+        }
+    }
+
+    private sealed class GuardActivityScopes : IPostConfigureOptions<LoggerFactoryOptions>
+    {
+        // Ambient activity is projected into provider scopes even when scope capture is disabled.
+        public void PostConfigure(string? name, LoggerFactoryOptions options) =>
+            options.ActivityTrackingOptions = ActivityTrackingOptions.None;
     }
 }
