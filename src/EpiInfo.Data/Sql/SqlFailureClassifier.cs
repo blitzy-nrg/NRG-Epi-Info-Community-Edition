@@ -81,11 +81,13 @@ internal static class SqlFailureClassifier
     /// </returns>
     /// <remarks>
     /// Availability failures are: a <see cref="SqlException"/> raised while opening, or whose own or any
-    /// listed error satisfies <see cref="IsUnavailable"/>; a <see cref="TimeoutException"/>; and, while
-    /// opening only, an <see cref="InvalidOperationException"/>. Everything else, such as a permission
-    /// error, a constraint violation, truncation, a conversion overflow, <see cref="FormNotFoundException"/>,
-    /// <see cref="RecordDeletedException"/>, <see cref="OperationCanceledException"/> or the exception a test's
-    /// write observer throws between two statements, is returned unchanged.
+    /// listed error satisfies <see cref="IsUnavailable"/>; a <see cref="TimeoutException"/>. Everything
+    /// else, such as a permission error, a constraint violation, truncation, a conversion overflow,
+    /// <see cref="FormNotFoundException"/>, <see cref="RecordDeletedException"/>,
+    /// <see cref="OperationCanceledException"/>, an <see cref="InvalidOperationException"/> raised while
+    /// opening (SqlClient uses that type for both a pool-wait time-out and options that parse to nothing,
+    /// and provider text is never read to tell them apart) or the exception a test's write observer
+    /// throws between two statements, is returned unchanged.
     /// </remarks>
     /// <exception cref="ArgumentNullException"><paramref name="ex"/> is null.</exception>
     internal static Exception Classify(Exception ex, bool duringOpen)
@@ -98,11 +100,6 @@ internal static class SqlFailureClassifier
             SqlException sql when IsUnavailable(sql.Number, sql.Class, duringOpen) || AnyErrorUnavailable(sql.Errors) =>
                 new DataStoreUnavailableException(ex),
             TimeoutException => new DataStoreUnavailableException(ex),
-
-            // SqlClient reports a connection-pool wait that ran out of time as an InvalidOperationException
-            // from OpenAsync: the open-time equivalent of a timeout. Outside opening, the same type signals a
-            // programming error and stays a 500.
-            InvalidOperationException when duringOpen => new DataStoreUnavailableException(ex),
             _ => ex,
         };
     }

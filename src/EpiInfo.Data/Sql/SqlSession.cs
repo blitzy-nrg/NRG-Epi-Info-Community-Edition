@@ -14,7 +14,9 @@ namespace EpiInfo.Data.Sql;
 /// Every reader and writer runs its SQL through the <see cref="SqlCommandRunner"/> this class hands out:
 /// none opens a connection, begins a transaction or catches a provider exception itself. Each call gets
 /// its own <see cref="SqlConnection"/>, opened from the pool and disposed when the call ends, so the
-/// instance holds no mutable state and is shared by every request.
+/// instance holds no mutable state and is shared by every request. After an attempt to begin a transaction
+/// at a non-default isolation level, the runner restores Read Committed before reuse. If the reset fails
+/// while the connection is open, the runner attempts to clear its pool so the connection is discarded on close.
 /// </para>
 /// <para>
 /// Every query runs as the login of the configured connection string (<c>ConnectionStrings:EpiInfo</c>);
@@ -22,7 +24,8 @@ namespace EpiInfo.Data.Sql;
 /// retried: a failure reaches the caller once, classified, and the API answers it without a second attempt.
 /// </para>
 /// <para>
-/// Failure rule of one call, applied in this order to whatever the open or the work throws:
+/// A token already cancelled at entry is rejected before checking the connection configuration. A confirmed
+/// commit returns its result even if cancellation was requested. For an open or work failure, the rule is:
 /// </para>
 /// <list type="number">
 /// <item><description>A <see cref="DataStoreUnavailableException"/> whose
@@ -43,9 +46,20 @@ namespace EpiInfo.Data.Sql;
 /// </para>
 /// </remarks>
 /// <param name="options">The store settings: the connection string, the command timeout and the reporting hooks.</param>
+/// <exception cref="ArgumentNullException"><paramref name="options"/> is null.</exception>
+/// <exception cref="ArgumentOutOfRangeException">
+/// <see cref="DataStoreOptions.CommandTimeoutSeconds"/> is below <see cref="DataStoreOptions.MinimumCommandTimeoutSeconds"/>.
+/// </exception>
 internal sealed class SqlSession(DataStoreOptions options)
 {
-    private readonly DataStoreOptions _options = options ?? throw new ArgumentNullException(nameof(options));
+    private readonly DataStoreOptions _options = ValidateOptions(options);
+
+    private static DataStoreOptions ValidateOptions(DataStoreOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        options.Validate();
+        return options;
+    }
 
     /// <summary>
     /// Opens one connection, runs <paramref name="work"/> on it and disposes it, translating any failure
@@ -66,6 +80,7 @@ internal sealed class SqlSession(DataStoreOptions options)
     internal async Task<T> WithConnectionAsync<T>(Func<SqlCommandRunner, Task<T>> work, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(work);
+        ct.ThrowIfCancellationRequested();
 
         var connectionString = _options.ConnectionString;
         if (string.IsNullOrWhiteSpace(connectionString))
@@ -328,25 +343,27 @@ internal sealed class SqlCommandRunner
     /// Callers choose the level: <see cref="IsolationLevel.ReadCommitted"/> for writes, which serialise
     /// on their per-form application lock, and <see cref="IsolationLevel.Serializable"/> for reads that
     /// span the base table and its page tables, so counts, positions and values come from one committed
-    /// state.
+    /// state. A token already cancelled before begin prevents the transaction from starting.
     /// </para>
     /// <list type="bullet">
     /// <item><description>When the work throws, the transaction is rolled back and the work's exception
     /// propagates unchanged; <see cref="SqlSession"/> classifies it.</description></item>
-    /// <item><description>A <see cref="TransactionResult{T}.Rollback"/> result is rolled back and its
-    /// value returned.</description></item>
+    /// <item><description>A <see cref="TransactionResult{T}.Rollback"/> result is rolled back. After
+    /// cleanup, cancellation takes precedence over returning its value.</description></item>
     /// <item><description>A <see cref="TransactionResult{T}.Commit"/> result is committed unless the token
     /// has been cancelled, in which case it is rolled back and <see cref="OperationCanceledException"/> is
-    /// thrown. The value is returned only after the commit succeeded. A commit that throws leaves the
-    /// outcome unknown, because the server may have applied it, and becomes a
-    /// <see cref="DataStoreUnavailableException"/> with
+    /// thrown. Commit is non-cancellable; once it succeeds the value is returned even if cancellation
+    /// arrived in the meantime. A commit that throws leaves the outcome unknown, because the server may have
+    /// applied it, and becomes a <see cref="DataStoreUnavailableException"/> with
     /// <see cref="DataStoreUnavailableException.OutcomeUnknown"/> set.</description></item>
     /// </list>
     /// <para>
-    /// A rollback, or the disposal of the transaction, that throws is suppressed so that the primary
-    /// failure propagates, and only the type name of what it threw reaches
-    /// <see cref="DataStoreOptions.RollbackFailureSink"/>. A deadlock victim's transaction has already been
-    /// rolled back by the server, so nothing is sent for it.
+    /// After a non-default begin attempt, even one that throws, the runner tries to reset the open connection
+    /// to Read Committed. If the reset fails and the connection is still open, the runner tries to clear its
+    /// pool so that it is discarded on close. Rollback and cleanup do not observe cancellation. Any failures
+    /// in them are suppressed so they cannot replace the primary failure or a confirmed commit; only their
+    /// type names reach <see cref="DataStoreOptions.RollbackFailureSink"/>. A deadlock victim's transaction
+    /// has already been rolled back by the server, so nothing is sent for it.
     /// </para>
     /// </remarks>
     /// <typeparam name="T">The result type of the work.</typeparam>
@@ -354,6 +371,7 @@ internal sealed class SqlCommandRunner
     /// <param name="work">The statements of the transaction, run through a runner bound to it.</param>
     /// <returns>The value of the work's result.</returns>
     /// <exception cref="InvalidOperationException">This runner is already inside a transaction.</exception>
+    /// <exception cref="OperationCanceledException">The call's token was cancelled.</exception>
     internal async Task<T> InTransactionAsync<T>(
         IsolationLevel level,
         Func<SqlCommandRunner, Task<TransactionResult<T>>> work)
@@ -365,10 +383,13 @@ internal sealed class SqlCommandRunner
             throw new InvalidOperationException("Transactions cannot be nested.");
         }
 
-        var transaction = (SqlTransaction)await Connection.BeginTransactionAsync(level, Token);
+        Token.ThrowIfCancellationRequested();
+
+        SqlTransaction? transaction = null;
+        TransactionResult<T> result;
         try
         {
-            TransactionResult<T> result;
+            transaction = (SqlTransaction)await Connection.BeginTransactionAsync(level, Token);
             try
             {
                 result = await work(new SqlCommandRunner(Connection, transaction, _options, Token));
@@ -379,39 +400,44 @@ internal sealed class SqlCommandRunner
                 throw;
             }
 
-            if (!result.Commits)
+            if (result.Commits)
             {
-                await RollbackQuietlyAsync(transaction);
+                if (Token.IsCancellationRequested)
+                {
+                    await RollbackQuietlyAsync(transaction);
+                    throw new OperationCanceledException(Token);
+                }
+
+                try
+                {
+                    // Never cancelled: once sent, a commit's outcome must be learned, not abandoned.
+                    await transaction.CommitAsync(CancellationToken.None);
+                }
+                catch (Exception ex)
+                {
+                    throw new DataStoreUnavailableException(ex, outcomeUnknown: true);
+                }
+
                 return result.Value;
             }
 
-            if (Token.IsCancellationRequested)
-            {
-                await RollbackQuietlyAsync(transaction);
-                throw new OperationCanceledException(Token);
-            }
-
-            try
-            {
-                // Never cancelled: once sent, a commit's outcome must be learned, not abandoned.
-                await transaction.CommitAsync(CancellationToken.None);
-            }
-            catch (Exception ex)
-            {
-                throw new DataStoreUnavailableException(ex, outcomeUnknown: true);
-            }
-
-            return result.Value;
+            await RollbackQuietlyAsync(transaction);
         }
         finally
         {
-            await DisposeQuietlyAsync(transaction);
+            if (transaction is not null)
+            {
+                await DisposeQuietlyAsync(transaction);
+            }
 
             if (level != IsolationLevel.ReadCommitted)
             {
                 await RestoreDefaultIsolationQuietlyAsync();
             }
         }
+
+        Token.ThrowIfCancellationRequested();
+        return result.Value;
     }
 
     // The single builder of every command: the configured timeout, this runner's transaction and token,
@@ -488,6 +514,19 @@ internal sealed class SqlCommandRunner
         catch (Exception ex)
         {
             ReportSuppressed(ex);
+
+            if (Connection.State == ConnectionState.Open)
+            {
+                try
+                {
+                    // ClearPool marks connections in use for discard when they are closed.
+                    SqlConnection.ClearPool(Connection);
+                }
+                catch (Exception clearFailure)
+                {
+                    ReportSuppressed(clearFailure);
+                }
+            }
         }
     }
 
@@ -540,7 +579,7 @@ internal readonly record struct TransactionResult<T>
 
     /// <summary>
     /// Asks for a rollback with nothing kept, for reads and for writes that find nothing to change;
-    /// <paramref name="value"/> is returned after the rollback.
+    /// <paramref name="value"/> is returned after rollback and cleanup only if the call was not cancelled.
     /// </summary>
     /// <param name="value">The value to return.</param>
     /// <returns>The rollback result.</returns>

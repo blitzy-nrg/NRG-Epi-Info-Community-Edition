@@ -80,8 +80,8 @@ public sealed class RecordDeletedException : Exception
 /// <remarks>
 /// <para>
 /// The store's failure classifier raises it, keeping the original exception as
-/// <see cref="Exception.InnerException"/>, for: an unreachable server, including any provider
-/// exception raised while opening the connection; a failed login (error 18456) or a database that
+/// <see cref="Exception.InnerException"/>, for: an unreachable server, including any <c>SqlException</c>
+/// raised while opening the connection; a failed login (error 18456) or a database that
 /// cannot be opened (4060); a deadlock (1205); a command timeout (error -2, or a
 /// <see cref="TimeoutException"/>); an error of class 20 or above; a missing connection string; and a
 /// negative <c>sp_getapplock</c> result.
