@@ -5,7 +5,7 @@ using EpiInfo.Domain.Contracts;
 namespace EpiInfo.CheckCode;
 
 /// <summary>
-/// One non-empty event section of a <c>Field</c> block of a check-code program, as
+/// One accepted, explicitly declared event section of a <c>Field</c> block of a check-code program, as
 /// <see cref="CheckCodeInterpreter.ListBlocks"/> reports it.
 /// </summary>
 /// <param name="Field">
@@ -95,13 +95,12 @@ public class CheckCodeInterpreter : ICheckCodeInterpreter
     }
 
     /// <summary>
-    /// Lists every non-empty <c>Before</c>, <c>After</c> and <c>Click</c> section of the program's <c>Field</c> blocks,
-    /// in program order.
+    /// Lists the accepted <c>Before</c>, <c>After</c> and <c>Click</c> sections of the program's <c>Field</c> blocks,
+    /// in program order. Empty and comment-only declarations are included; absent and rejected sections are not.
     /// </summary>
     /// <remarks>
     /// The form service uses this to report blocks attached to fields that never raise events, such as a command
-    /// button's <c>Click</c> section. A block whose section is empty is not listed. Parsing never throws, so no
-    /// program text makes this call throw.
+    /// button's <c>Click</c> section. Parsing never throws, so no program text makes this call throw.
     /// </remarks>
     /// <param name="program">The <c>metaViews.CheckCode</c> text, or null when the form has no program.</param>
     /// <returns>The sections; an empty list for a null or blank program.</returns>

@@ -1,8 +1,9 @@
 namespace EpiInfo.CheckCode.Parsing;
 
 /// <summary>
-/// Where one non-empty event section of a <c>Field</c> block sits in the program text. The interpreter's
-/// <c>ListBlocks</c> maps these to its own block record, so this folder never depends on the interpreter.
+/// The location of one accepted, explicitly declared event section of a <c>Field</c> block, including an empty or
+/// comment-only section. The interpreter's <c>ListBlocks</c> maps these to its own block record, so this folder
+/// never depends on the interpreter.
 /// </summary>
 /// <param name="Field">The block's field identifier as written, without the brackets of the bracketed form.</param>
 /// <param name="Event">Exactly <c>"Before"</c>, <c>"After"</c> or <c>"Click"</c>.</param>
@@ -28,7 +29,7 @@ public sealed record BlockLocation(string Field, string Event, int Line)
 }
 
 /// <summary>
-/// The result of parsing one check-code program: its field blocks, the index of their non-empty sections, and every
+/// The result of parsing one check-code program: its field blocks, the index of their accepted sections, and every
 /// finding the parse raised. The parser builds it; the interpreter and the evaluator only read it.
 /// </summary>
 /// <remarks>
@@ -40,20 +41,22 @@ public sealed record BlockLocation(string Field, string Event, int Line)
 /// <see cref="FieldBlocks"/>. The seeded programs name no field twice, so no seeded scenario differs.
 /// </para>
 /// <para>
-/// Instances are immutable: the lists are arrays or read-only wrappers handed in by the parser and never changed,
-/// and the type holds no other state. One instance can therefore be cached by program text and read by concurrent
-/// runs. Record equality compares the list members by reference, not element by element.
+/// Instances take read-only snapshots of their input lists at construction and expose them through get-only
+/// properties. A caller cannot change the tree by modifying the input lists or replacing the collection properties.
+/// The tree can therefore be cached by program text and read by concurrent runs. Record equality compares the lists
+/// by reference, not element by element.
 /// </para>
 /// </remarks>
 /// <param name="FieldBlocks">Every <c>Field</c> block that parsed, in program order.</param>
 /// <param name="Blocks">
-/// One entry per non-empty section (<see cref="EventSection.IsEmpty"/> false) of every block in
-/// <see cref="FieldBlocks"/>: in block order, and within a block in the order its sections appear in the source.
+/// One entry per accepted, explicitly declared section of every block in <see cref="FieldBlocks"/>,
+/// including empty and comment-only sections, in source order.
 /// </param>
 /// <param name="Diagnostics">
 /// Every parse warning (statement, <c>IF</c>, section, field-block and program level, unsupported blocks included)
-/// plus one <see cref="EpiInfo.Domain.Contracts.DiagnosticSeverity.Info"/> per parsed <c>GEOCODE</c>, ordered by
-/// line ascending with ties in the order they were raised. This is exactly what <c>Analyze</c> returns.
+/// plus one <see cref="EpiInfo.Domain.Contracts.DiagnosticSeverity.Info"/> per <c>GEOCODE</c> statement of the
+/// program, including in skipped constructs. Findings are ordered by line ascending with ties in the order they
+/// were raised. This is exactly what <c>Analyze</c> returns.
 /// </param>
 public sealed record ParsedProgram(
     IReadOnlyList<FieldBlock> FieldBlocks,
@@ -73,16 +76,16 @@ public sealed record ParsedProgram(
     /// <summary>Every <c>Field</c> block that parsed, in program order.</summary>
     /// <exception cref="ArgumentNullException">The value is null.</exception>
     public IReadOnlyList<FieldBlock> FieldBlocks { get; } =
-        FieldBlocks ?? throw new ArgumentNullException(nameof(FieldBlocks));
+        SyntaxCollection.Snapshot(FieldBlocks, nameof(FieldBlocks));
 
-    /// <summary>The non-empty sections of <see cref="FieldBlocks"/>, in program order.</summary>
+    /// <summary>The accepted sections of <see cref="FieldBlocks"/>, including empty sections, in program order.</summary>
     /// <exception cref="ArgumentNullException">The value is null.</exception>
-    public IReadOnlyList<BlockLocation> Blocks { get; } = Blocks ?? throw new ArgumentNullException(nameof(Blocks));
+    public IReadOnlyList<BlockLocation> Blocks { get; } = SyntaxCollection.Snapshot(Blocks, nameof(Blocks));
 
     /// <summary>Every parse finding of the program, ordered by line.</summary>
     /// <exception cref="ArgumentNullException">The value is null.</exception>
     public IReadOnlyList<SourceDiagnostic> Diagnostics { get; } =
-        Diagnostics ?? throw new ArgumentNullException(nameof(Diagnostics));
+        SyntaxCollection.Snapshot(Diagnostics, nameof(Diagnostics));
 
     /// <summary>
     /// Returns, in program order, the <paramref name="eventKeyword"/> section of every <c>Field</c> block whose

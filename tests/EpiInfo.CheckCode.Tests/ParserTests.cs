@@ -1,3 +1,4 @@
+using System.Runtime.ExceptionServices;
 using EpiInfo.CheckCode.Parsing;
 using EpiInfo.Domain.Contracts;
 using Xunit;
@@ -256,7 +257,7 @@ public sealed class ParserTests
     }
 
     [Fact]
-    public void EmptySectionsAreKeptButOnlyNonEmptySectionsAreListedInBlocks()
+    public void ExplicitEmptyAndCommentOnlySectionsAreKeptAndListedInBlocks()
     {
         ParsedProgram parsed = Parser.Parse(Lines(
             "Field Sex",
@@ -294,7 +295,14 @@ public sealed class ParserTests
                 Assert.Null(block.After);
                 Assert.Null(block.Click);
             });
-        Assert.Equal(new[] { new BlockLocation("Sex", "After", 4) }, parsed.Blocks);
+        Assert.Equal(
+            new[]
+            {
+                new BlockLocation("Sex", "Before", 2),
+                new BlockLocation("Sex", "After", 4),
+                new BlockLocation("Sex", "Click", 7),
+            },
+            parsed.Blocks);
     }
 
     [Fact]
@@ -340,6 +348,54 @@ public sealed class ParserTests
         Assert.Equal(new[] { "C" }, Assert.IsType<EnableStatement>(Assert.Single(inner.Then)).Fields);
         Assert.Empty(inner.Else);
         Assert.Equal(new[] { "C" }, Assert.IsType<DisableStatement>(Assert.Single(outer.Else)).Fields);
+    }
+
+    [Theory]
+    [InlineData(65, false)]
+    [InlineData(65, true)]
+    [InlineData(500, false)]
+    [InlineData(500, true)]
+    [InlineData(1_000, false)]
+    [InlineData(1_000, true)]
+    [InlineData(20_000, false)]
+    [InlineData(20_000, true)]
+    [InlineData(150_000, true)]
+    public void DeepIfsAndCallsKeepTheirSyntaxTreeOnDefaultAndSmallStacks(int depth, bool smallStack)
+    {
+        string body = NestingTestStack.Repeat("IF A = \"1\" THEN ", depth)
+            + "ASSIGN X = " + NestingTestStack.Repeat("YEARS(", depth) + "Start"
+            + NestingTestStack.Repeat(", Finish)", depth)
+            + " ELSE ASSIGN X = " + NestingTestStack.Repeat("EPIWEEK(", depth) + "(.)" + new string(')', depth) + " "
+            + NestingTestStack.Repeat("END-IF ", depth) + "ENABLE Sentinel";
+
+        NestingTestStack.Run(smallStack, () =>
+        {
+            EventSection section = ParseAfter(body, out ParsedProgram parsed);
+
+            Assert.Empty(parsed.Diagnostics);
+            Assert.Equal(2, section.Statements.Count);
+            Assert.Equal(new[] { SentinelField }, Assert.IsType<EnableStatement>(section.Statements[1]).Fields);
+
+            IfStatement inner = Assert.IsType<IfStatement>(section.Statements[0]);
+            for (int i = 1; i < depth; i++)
+            {
+                Assert.Empty(inner.Else);
+                inner = Assert.IsType<IfStatement>(Assert.Single(inner.Then));
+            }
+
+            Expr years = Assert.IsType<AssignStatement>(Assert.Single(inner.Then)).Value;
+            Expr epiWeek = Assert.IsType<AssignStatement>(Assert.Single(inner.Else)).Value;
+            for (int i = 0; i < depth; i++)
+            {
+                YearsCall yearsCall = Assert.IsType<YearsCall>(years);
+                Assert.Equal(Id("Finish"), yearsCall.Second);
+                years = yearsCall.First;
+                epiWeek = Assert.IsType<EpiWeekCall>(epiWeek).Date;
+            }
+
+            Assert.Equal(Id("Start"), years);
+            Assert.IsType<MissingLiteral>(epiWeek);
+        });
     }
 
     [Fact]
@@ -629,9 +685,9 @@ public sealed class ParserTests
     [InlineData("IF A like \"1*\" THEN ENABLE C END-IF", 3, "LIKE")]
     [InlineData("IF A & B = \"1\" THEN ENABLE C END-IF", 3, "&")]
     [InlineData("IF -A = \"1\" THEN ENABLE C END-IF", 3, "-")]
-    [InlineData("IF A = 1 THEN ENABLE C END-IF", 3, "1")]
+    [InlineData("IF A = 1 THEN ENABLE C END-IF", 3, "number literal")]
     [InlineData("IF A = (+) THEN ENABLE C END-IF", 3, "(+)")]
-    [InlineData("IF A = 01-15-2011 THEN ENABLE C END-IF", 3, "01-15-2011")]
+    [InlineData("IF A = 01-15-2011 THEN ENABLE C END-IF", 3, "date literal")]
     [InlineData("IF Round(A) = \"1\" THEN ENABLE C END-IF", 3, "ROUND")]
     [InlineData("IF A = \"1\"\n   OR B = \"2\" THEN\n  ENABLE C\nEND-IF", 3, "OR")]
     public void UnsupportedElementInAnIfConditionSkipsTheWholeIf(string construct, int line, string command) =>
@@ -696,12 +752,12 @@ public sealed class ParserTests
     [InlineData("ASSIGN X = -A", 3, "-")]
     [InlineData("ASSIGN X = +A", 3, "+")]
     [InlineData("ASSIGN X = (+)", 3, "(+)")]
-    [InlineData("ASSIGN X = 5", 3, "5")]
-    [InlineData("ASSIGN X = 2.5", 3, "2.5")]
-    [InlineData("ASSIGN X = YEARS(DOB, 5)", 3, "5")]
-    [InlineData("ASSIGN D = 01/15/2011", 3, "01/15/2011")]
-    [InlineData("ASSIGN D = 12-31-2012", 3, "12-31-2012")]
-    [InlineData("ASSIGN T = 13:45", 3, "13:45")]
+    [InlineData("ASSIGN X = 5", 3, "number literal")]
+    [InlineData("ASSIGN X = 2.5", 3, "number literal")]
+    [InlineData("ASSIGN X = YEARS(DOB, 5)", 3, "number literal")]
+    [InlineData("ASSIGN D = 01/15/2011", 3, "date literal")]
+    [InlineData("ASSIGN D = 12-31-2012", 3, "date literal")]
+    [InlineData("ASSIGN T = 13:45", 3, "time literal")]
     [InlineData("ASSIGN X = Round(A)", 3, "ROUND")]
     [InlineData("ASSIGN X = SYSTEMDATE", 3, "SYSTEMDATE")]
     [InlineData("ENABLE A & B", 3, "&")]
@@ -720,6 +776,22 @@ public sealed class ParserTests
     [InlineData("ASSIGN X = EPIWEEK(OnsetDate, A)", 3, "A")]
     public void MalformedSupportedStatementIsSkippedWithASyntaxWarning(string construct, int line, string command) =>
         AssertSkipped(construct, line, command, $"Unsupported syntax near '{command}'.");
+
+    [Fact]
+    public void StatementStarterKeywordsMatchTheGrammarAlternatives()
+    {
+        // First keyword of each alternative in <Statement> (grammar L76-142), with shared starters listed once.
+        string[] expected =
+        [
+            "ALWAYS", "ASSIGN", "AUTOSEARCH", "BEEP", "CALL", "CLEAR", "COMMANDLINE", "DIALOG", "DISABLE", "ENABLE",
+            "EXECUTE", "EXIT", "FILEDIALOG", "GEOCODE", "GETPATH", "GOTO", "GOTOFORM", "GOTOPAGE", "HELP", "HIDE",
+            "HIGHLIGHT", "IF", "IOCODE", "LET", "NEWRECORD", "QUIT", "SAVE-RECORD", "SET-NOT-REQUIRED", "SET-REQUIRED",
+            "UNDEFINE", "UNHIDE", "UNHIGHLIGHT", "WAITFOR", "WAITFOREXIT", "WAITFORFILEEXISTS",
+        ];
+
+        Assert.Equal(expected, Keywords.StatementStarters.OrderBy(word => word, StringComparer.Ordinal));
+        Assert.True(Lexer.Tokenize("define")[0].IsKeyword("DEFINE"));
+    }
 
     // Every other command (grammar L76-144), LET and simple assignment (L283-285), the dialog variants (L365-381)
     // and ALWAYS (L275) are reported by their first token and skipped.
@@ -792,7 +864,10 @@ public sealed class ParserTests
     }
 
     [Theory]
+    [InlineData("Page P1 End-Page")]
+    [InlineData("Page P1 Before End-Before End-Page")]
     [InlineData("Page [Page 1]\n Before\n End-Before\n After\n End-After\nEnd-Page")]
+    [InlineData("View End-View")]
     [InlineData("Record\nEnd-Record")]
     [InlineData("Record\n // nothing to run yet\nEnd-Record")]
     [InlineData("View\n Before\n End-Before\nEnd-View")]
@@ -954,6 +1029,7 @@ public sealed class ParserTests
         "Field X After After End-After End-After End-Field",
         "Field 5 After ENABLE A End-After End-Field",
         "\0 ~ ` \u00AC",
+        // These are malformed because their closers are missing, not because of their nesting depth.
         InField("Deep", "After", string.Concat(Enumerable.Repeat("IF A = \"1\" THEN ", 500))),
         InField("Deep", "After", "ASSIGN X = " + string.Concat(Enumerable.Repeat("YEARS(", 500))),
     };
@@ -982,13 +1058,16 @@ public sealed class ParserTests
             });
     }
 
-    // A block keyword with nothing after it holds nothing that could run, so only the absence of a throw and of
-    // any field block is asserted.
+    // At EOF, report the missing closer only once, even if the identifier or an event terminator is also missing.
     [Theory]
-    [InlineData("Page")]
-    [InlineData("Sub")]
-    [InlineData("DefineVariables")]
-    public void UnterminatedEmptyUnsupportedBlockNeverThrows(string program)
+    [InlineData("Page", 1)]
+    [InlineData("Page P1", 1)]
+    [InlineData("Page P Before", 1)]
+    [InlineData("Page P\nBefore", 2)]
+    [InlineData("Page P1\nBefore\nEnd-Before\n", 4)]
+    [InlineData("Sub", 1)]
+    [InlineData("DefineVariables", 1)]
+    public void UnterminatedEmptyUnsupportedBlockNeverThrows(string program, int line)
     {
         ParsedProgram? parsed = null;
 
@@ -998,6 +1077,70 @@ public sealed class ParserTests
         ParsedProgram result = Assert.IsType<ParsedProgram>(parsed);
         Assert.Empty(result.FieldBlocks);
         Assert.Empty(result.Blocks);
+        var expected = new SourceDiagnostic(DiagnosticSeverity.Warning, line, "end of program",
+            "Unsupported syntax near 'end of program'.");
+        Assert.Equal(expected, Assert.Single(result.Diagnostics));
+        Assert.Equal(expected.ToDiagnostic("Synthetic"),
+            Assert.Single(new CheckCodeInterpreter().Analyze("Synthetic", program)));
+    }
+
+    [Theory]
+    [InlineData("Page\nBefore\nEnd-Before\nEnd-Page", "BEFORE")]
+    [InlineData("Sub\nEnd-Sub", "END-SUB")]
+    [InlineData("Sub\nBefore\nEnd-Before\nEnd-Sub", "BEFORE")]
+    public void UnsupportedBlockWithMatchingEndStillRequiresItsIdentifier(string block, string offendingToken)
+    {
+        ParsedProgram parsed = Parser.Parse(block + "\n" + InField("Following", "After", "ENABLE B"));
+
+        Assert.Equal(
+            new SourceDiagnostic(DiagnosticSeverity.Warning, 2, offendingToken,
+                $"Unsupported syntax near '{offendingToken}'."),
+            Assert.Single(parsed.Diagnostics));
+        AssertFollowingFieldBlockParsed(parsed, LineCount(block) + 1);
+    }
+
+    [Theory]
+    [InlineData("\"private value\"", "string literal")]
+    [InlineData("123456", "number literal")]
+    public void UnsupportedBlockHeaderDiagnosticNamesTheLiteralKindOnly(string literal, string literalKind)
+    {
+        ParsedProgram parsed = Parser.Parse($"Page\n{literal}\nEnd-Page");
+
+        Assert.Equal(
+            new[]
+            {
+                new SourceDiagnostic(DiagnosticSeverity.Warning, 1, "PAGE", "Page blocks are not run."),
+                new SourceDiagnostic(DiagnosticSeverity.Warning, 2, literalKind,
+                    $"Unsupported syntax near '{literalKind}'."),
+            },
+            parsed.Diagnostics);
+    }
+
+    [Fact]
+    public void UnsupportedBlockReportsMissingIdentifierAndCloserAtDistinctTokens()
+    {
+        ParsedProgram parsed = Parser.Parse("Page\nBefore\nEnd-Before\n" + InField("Following", "After", "ENABLE B"));
+
+        Assert.Collection(
+            parsed.Diagnostics,
+            warning => Assert.Equal(
+                new SourceDiagnostic(DiagnosticSeverity.Warning, 2, "BEFORE", "Unsupported syntax near 'BEFORE'."),
+                warning),
+            warning => Assert.Equal(
+                new SourceDiagnostic(DiagnosticSeverity.Warning, 4, "FIELD", "Unsupported syntax near 'FIELD'."),
+                warning));
+        AssertFollowingFieldBlockParsed(parsed, 4);
+    }
+
+    [Fact]
+    public void ACloserAlreadyPairedWithAnInnerBlockDoesNotCloseTheOuterBlock()
+    {
+        ParsedProgram parsed = Parser.Parse("Page P1\nPage P2 End-Page\n" + InField("Following", "After", "ENABLE B"));
+
+        Assert.Equal(
+            new SourceDiagnostic(DiagnosticSeverity.Warning, 2, "PAGE", "Unsupported syntax near 'PAGE'."),
+            Assert.Single(parsed.Diagnostics));
+        AssertFollowingFieldBlockParsed(parsed, 3);
     }
 
     [Fact]
@@ -1091,5 +1234,36 @@ public sealed class ParserTests
     {
         Assert.Equal(new[] { "Pregnant" }, fields);
         Assert.Equal(line, statement.Line);
+    }
+}
+
+internal static class NestingTestStack
+{
+    internal static string Repeat(string text, int count) => string.Concat(Enumerable.Repeat(text, count));
+
+    internal static void Run(bool smallStack, Action action)
+    {
+        if (!smallStack)
+        {
+            action();
+            return;
+        }
+
+        ExceptionDispatchInfo? failure = null;
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                action();
+            }
+            catch (Exception exception)
+            {
+                failure = ExceptionDispatchInfo.Capture(exception);
+            }
+        }, 256 * 1024)
+        { IsBackground = true };
+        thread.Start();
+        thread.Join();
+        failure?.Throw();
     }
 }

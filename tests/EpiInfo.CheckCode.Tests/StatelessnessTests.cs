@@ -389,6 +389,93 @@ public sealed class StatelessnessTests
         Assert.True(mutable.Count == 0, $"{type.Name} declares mutable fields: {string.Join(", ", mutable)}");
     }
 
+    [Theory]
+    [InlineData(typeof(Condition))]
+    [InlineData(typeof(IfStatement))]
+    [InlineData(typeof(EnableStatement))]
+    [InlineData(typeof(DisableStatement))]
+    [InlineData(typeof(ClearStatement))]
+    [InlineData(typeof(EventSection))]
+    [InlineData(typeof(ParsedProgram))]
+    public void SyntaxCollectionsOwnReadOnlySnapshots(Type nodeType)
+    {
+        var comparison = new Comparison(new IdentifierRef("A", 1), new FalseLiteral(1), false, 1);
+        var condition = new Condition([comparison], 1);
+        Statement statement = new EnableStatement(["A"], 2);
+        var warning = new SourceDiagnostic(DiagnosticSeverity.Warning, 3, "HIDE", "Command HIDE was skipped.");
+
+        switch (nodeType.Name)
+        {
+            case nameof(Condition):
+                AssertSyntaxSnapshot(comparison, terms => new Condition(terms, 1), node => node.Terms,
+                    nameof(Condition.Terms));
+                break;
+            case nameof(IfStatement):
+                AssertSyntaxSnapshot(statement, then => new IfStatement(condition, then, [], 1), node => node.Then,
+                    nameof(IfStatement.Then));
+                AssertSyntaxSnapshot(statement, otherwise => new IfStatement(condition, [], otherwise, 1),
+                    node => node.Else, nameof(IfStatement.Else));
+                break;
+            case nameof(EnableStatement):
+                AssertSyntaxSnapshot("A", fields => new EnableStatement(fields, 1), node => node.Fields,
+                    nameof(EnableStatement.Fields));
+                break;
+            case nameof(DisableStatement):
+                AssertSyntaxSnapshot("A", fields => new DisableStatement(fields, 1), node => node.Fields,
+                    nameof(DisableStatement.Fields));
+                break;
+            case nameof(ClearStatement):
+                AssertSyntaxSnapshot("A", fields => new ClearStatement(fields, 1), node => node.Fields,
+                    nameof(ClearStatement.Fields));
+                break;
+            case nameof(EventSection):
+                AssertSyntaxSnapshot(statement, statements => new EventSection("After", 1, statements, [], false),
+                    node => node.Statements, nameof(EventSection.Statements));
+                AssertSyntaxSnapshot(warning, warnings => new EventSection("After", 1, [], warnings, false),
+                    node => node.Warnings, nameof(EventSection.Warnings));
+                break;
+            case nameof(ParsedProgram):
+                var section = new EventSection("After", 2, [statement], [], false);
+                var field = new FieldBlock("A", 1, null, section, null);
+                var location = new BlockLocation("A", "After", 2);
+                AssertSyntaxSnapshot(field, fields => new ParsedProgram(fields, [location], []),
+                    node => node.FieldBlocks, nameof(ParsedProgram.FieldBlocks));
+                AssertSyntaxSnapshot(location, blocks => new ParsedProgram([field], blocks, []),
+                    node => node.Blocks, nameof(ParsedProgram.Blocks));
+                AssertSyntaxSnapshot(warning, diagnostics => new ParsedProgram([field], [location], diagnostics),
+                    node => node.Diagnostics, nameof(ParsedProgram.Diagnostics));
+                break;
+            default:
+                throw new ArgumentOutOfRangeException(nameof(nodeType), nodeType, "No syntax collection case exists.");
+        }
+    }
+
+    private static void AssertSyntaxSnapshot<TItem, TNode>(
+        TItem item,
+        Func<IReadOnlyList<TItem>, TNode> construct,
+        Func<TNode, IReadOnlyList<TItem>> read,
+        string propertyName)
+    {
+        var input = new List<TItem> { item };
+        TNode node = construct(input);
+        input.Clear();
+
+        IList<TItem> snapshot = Assert.IsAssignableFrom<IList<TItem>>(read(node));
+        Assert.Equal(item, Assert.Single(snapshot));
+        Assert.True(snapshot.IsReadOnly);
+        Assert.Throws<NotSupportedException>(() => snapshot.Add(item));
+        Assert.Throws<NotSupportedException>(() => snapshot[0] = item);
+
+        PropertyInfo? property = typeof(TNode).GetProperty(propertyName);
+        Assert.NotNull(property);
+        Assert.Null(property.GetSetMethod(nonPublic: true));
+        Assert.Throws<ArgumentNullException>(propertyName, () => construct(null!));
+
+        TNode empty = construct(input);
+        input.Add(item);
+        Assert.Empty(read(empty));
+    }
+
     private static string AfterBlock(string field, string statement) => string.Join(
         "\n",
         $"Field {field}",

@@ -379,10 +379,33 @@ public sealed class EpiWeekTests
         Assert.Empty(response.Dialogs);
     }
 
+    // These literals overflow double, so the first day stays Sunday.
+    public static TheoryData<string, string, int> OverflowingSecondArguments => new()
+    {
+        { "OnsetDate, 1e309", FirstDayProbeDate, FirstDayProbeSundayWeek },
+        { "OnsetDate, 1E999", FirstDayProbeDate, FirstDayProbeSundayWeek },
+        { "OnsetDate, #" + string.Concat(Enumerable.Repeat("1A", 129)), FirstDayProbeDate, FirstDayProbeSundayWeek },
+    };
+
     [Theory]
     // EC-WEEK-03 through the interpreter, and the second argument parsed from the program text.
     [InlineData("OnsetDate", "2011-05-04", 18)]
     [InlineData("OnsetDate, 2", FirstDayProbeDate, FirstDayProbeMondayWeek)]
+    [InlineData("OnsetDate, 2L", FirstDayProbeDate, FirstDayProbeMondayWeek)]
+    [InlineData("OnsetDate, 2u", FirstDayProbeDate, FirstDayProbeMondayWeek)]
+    [InlineData("OnsetDate, 2UL", FirstDayProbeDate, FirstDayProbeMondayWeek)]
+    [InlineData("OnsetDate, 2lu", FirstDayProbeDate, FirstDayProbeMondayWeek)]
+    [InlineData("OnsetDate, .2E1", FirstDayProbeDate, FirstDayProbeMondayWeek)]
+    [InlineData("OnsetDate, 20e-1", FirstDayProbeDate, FirstDayProbeMondayWeek)]
+    [InlineData("OnsetDate, 2.5", FirstDayProbeDate, FirstDayProbeSundayWeek)]
+    // epi_functions.py gives week 50 for first day 25 and week 31 for first day 153.
+    [InlineData("OnsetDate, 26", FirstDayProbeDate, 50)]
+    [InlineData("OnsetDate, #1a", FirstDayProbeDate, 50)]
+    [InlineData("OnsetDate, #1A", FirstDayProbeDate, 50)]
+    [InlineData("OnsetDate, #9A", FirstDayProbeDate, 31)]
+    // The hex value fits in a double, not a UInt64 or the evaluator's Int32 first-day argument.
+    [InlineData("OnsetDate, #1A2B3C4D5E6F7A8B9C", FirstDayProbeDate, FirstDayProbeSundayWeek)]
+    [MemberData(nameof(OverflowingSecondArguments))]
     public void PresentDateAssignsTheWeek(string arguments, string onsetDate, int expectedWeek)
     {
         FieldEventResponse response = RunOnsetDateAfter(arguments, ParseDate(onsetDate));
@@ -391,6 +414,26 @@ public sealed class EpiWeekTests
         Assert.True(response.Assigned.TryGetValue(OnsetWeek, out object? week));
         Assert.Equal(expectedWeek, Convert.ToDouble(week, CultureInfo.InvariantCulture));
         Assert.Empty(response.Cleared);
+        Assert.Equal(SurroundingFields, response.Enabled);
+    }
+
+    public static TheoryData<string, string> UnsupportedSecondArguments => new()
+    {
+        { "-2", "-" },
+        { "+2", "+" },
+    };
+
+    [Theory]
+    [MemberData(nameof(UnsupportedSecondArguments))]
+    public void UnsupportedSecondArgumentWarnsWithoutEchoingItsValue(string argument, string command)
+    {
+        FieldEventResponse response = RunOnsetDateAfter($"OnsetDate, {argument}", ParseDate(FirstDayProbeDate));
+
+        Assert.Equal(
+            new Diagnostic(DiagnosticSeverity.Warning, FormName, 4, command,
+                $"{command} is not supported; the statement was skipped."),
+            Assert.Single(response.Diagnostics));
+        Assert.Empty(response.Assigned);
         Assert.Equal(SurroundingFields, response.Enabled);
     }
 

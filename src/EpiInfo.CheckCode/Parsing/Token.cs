@@ -37,6 +37,12 @@ public enum TokenKind
 
     /// <summary>The single token that ends every token list.</summary>
     EndOfInput,
+
+    /// <summary>A URL (grammar L26), recognised only for reporting; diagnostics never echo its contents.</summary>
+    Url,
+
+    /// <summary>A file path (grammar L25), recognised only for reporting; diagnostics never echo its contents.</summary>
+    File,
 }
 
 /// <summary>One token of a check-code program.</summary>
@@ -91,10 +97,11 @@ public static class Keywords
 {
     /// <summary>
     /// Every command keyword that starts a grammar <c>&lt;Statement&gt;</c> (L76-142), supported or not. The parser
-    /// synchronises on these after an unsupported or malformed statement.
+    /// synchronises on these after an unsupported or malformed statement. <c>DEFINE</c> starts only declarations
+    /// inside <c>DefineVariables</c> (L338-343, L613-624), so it is reserved but not a statement starter.
     /// </summary>
     public static IReadOnlySet<string> StatementStarters { get; } = Create(
-        "ALWAYS", "ASSIGN", "LET", "AUTOSEARCH", "BEEP", "CALL", "CLEAR", "COMMANDLINE", "DEFINE", "DIALOG",
+        "ALWAYS", "ASSIGN", "LET", "AUTOSEARCH", "BEEP", "CALL", "CLEAR", "COMMANDLINE", "DIALOG",
         "DISABLE", "ENABLE", "NEWRECORD", "EXECUTE", "EXIT", "FILEDIALOG", "GEOCODE", "IOCODE", "GETPATH", "GOTO",
         "GOTOPAGE", "GOTOFORM", "HELP", "HIDE", "HIGHLIGHT", "UNHIGHLIGHT", "IF", "QUIT", "UNDEFINE", "UNHIDE",
         "WAITFOR", "WAITFOREXIT", "WAITFORFILEEXISTS", "SET-REQUIRED", "SET-NOT-REQUIRED", "SAVE-RECORD");
@@ -157,7 +164,7 @@ public static class Keywords
             "DBVALUES", "DBVIEWS", "DATABASES", "DBVARIABLES", "READ", "WRITE", "DATEFORMAT", "TIMEFORMAT",
             "DATETIMEFORMAT", "FORMAT", "NOWAITFOREXIT", "STANDARD", "GLOBAL", "PERMANENT", "DLLOBJECT", "NETOBJECT",
             "GROUPVAR", "DISPLAYLIST", "PGMNAME", "VIEWNAME", "SYSBARCODE", "SYSLATITUDE", "SYSLONGITUDE",
-            "SYSALTITUDE", "SYSTEMTIME", "SYSTEMDATE", "RECORDCOUNT", "BEFORE", "AFTER", "CLICK",
+            "SYSALTITUDE", "SYSTEMTIME", "SYSTEMDATE", "RECORDCOUNT", "BEFORE", "AFTER", "CLICK", "DEFINE",
         };
 
         foreach (IReadOnlySet<string> subset in new[]

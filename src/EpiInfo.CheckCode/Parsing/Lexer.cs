@@ -4,8 +4,8 @@ namespace EpiInfo.CheckCode.Parsing;
 /// The lexer of the check-code language. It follows the terminals of
 /// <c>Epi.Core.EnterInterpreter/grammar/EpiInfo.Enter.Grammar.grm</c> (L5-51): keywords match ignoring case (L5),
 /// identifiers take the plain and the bracketed form (L15-16, L30), strings have no escapes (L24), and <c>//</c> and
-/// <c>/* */</c> are comments (L49-51). Numbers, dates, times and character literals are recognised only so that
-/// the parser can report them, because the subset does not support them.
+/// <c>/* */</c> are comments (L49-51). File paths, URLs, numbers, dates, times and character literals are recognised
+/// so that the parser can report them when they are outside the subset.
 /// </summary>
 /// <remarks>
 /// The lexer scans the text by index and holds no state between calls, so concurrent calls are safe. It never
@@ -64,7 +64,8 @@ public static class Lexer
                     continue;
                 }
 
-                if (char.IsWhiteSpace(c))
+                // The grammar's NewLine noise includes U+2028/U+2029, but only CR and LF advance the line.
+                if (GrammarWhiteSpace.Contains(c, StringComparison.Ordinal) || c is '\u2028' or '\u2029')
                 {
                     _pos++;
                 }
@@ -151,6 +152,14 @@ public static class Lexer
             {
                 ScanBracketed();
             }
+            else if ((c is 'h' or 'H') && ScanUrl())
+            {
+                return;
+            }
+            else if ((c is '\'' or '\\' or '.' || (char.IsAsciiLetter(c) && CharAt(_pos + 1) == ':')) && ScanFile())
+            {
+                return;
+            }
             else if (IsIdHead(c))
             {
                 ScanWord();
@@ -173,31 +182,136 @@ public static class Lexer
             }
         }
 
-        // Grammar String (L24): no escapes and no line break inside. An unterminated string is reported by its
-        // opening quote alone, so none of its content reaches a diagnostic, and scanning resumes at the line break.
-        private void ScanString()
+        // Grammar Url (L18, L26): the case-insensitive prefix must have at least one URL character after it.
+        private bool ScanUrl()
         {
-            int end = _pos + 1;
-            while (end < _text.Length && _text[end] is not ('"' or '\r' or '\n'))
+            const string prefix = "http://";
+            if (!_text.AsSpan(_pos).StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            int start = _pos + prefix.Length;
+            int end = start;
+            while (end < _text.Length && IsUrlChar(_text[end]))
             {
                 end++;
             }
 
-            if (end < _text.Length && _text[end] == '"')
+            if (end == start)
+            {
+                return false;
+            }
+
+            Emit(TokenKind.Url, end);
+            return true;
+
+            static bool IsUrlChar(char c) => c is >= '\u0021' and <= '\u007E' or '\u009F'
+                or >= '\u00C0' and <= '\u00D6' or >= '\u00D8' and <= '\u00F6'
+                or >= '\u00F8' and <= '\u00FF' or '\u0178';
+        }
+
+        // File consumes the longest printable run when unquoted, or through its last single quote when quoted.
+        private bool ScanFile()
+        {
+            bool quoted = _text[_pos] == '\'';
+            int start = _pos + (quoted ? 1 : 0);
+            int end = MatchFilePrefix(start);
+            if (end == start)
+            {
+                return false;
+            }
+
+            int closingQuote = -1;
+            while (end < _text.Length && _text[end] is >= ' ' and <= '~' or '\u00A0')
+            {
+                if (_text[end] == '\'')
+                {
+                    closingQuote = end;
+                }
+
+                end++;
+            }
+
+            if (quoted)
+            {
+                // With no closing quote there is no File match; the three-character tie belongs to CharLiteral.
+                if (closingQuote <= _pos + 2)
+                {
+                    return false;
+                }
+
+                end = closingQuote + 1;
+            }
+
+            Emit(TokenKind.File, end);
+            return true;
+        }
+
+        private int MatchFilePrefix(int start)
+        {
+            char head = CharAt(start);
+            char next = CharAt(start + 1);
+            if (head == '\\')
+            {
+                // A single backslash already matches. A server name can extend the prefix with characters
+                // outside Printable, which are not allowed in the remainder of the path.
+                int end = start + 1;
+                if (next == '\\')
+                {
+                    end++;
+                    while (IsServerNameChar(CharAt(end)))
+                    {
+                        end++;
+                    }
+                }
+
+                return end;
+            }
+
+            if ((char.IsAsciiLetter(head) && next == ':') || (head == '.' && next == '\\'))
+            {
+                return start + 2;
+            }
+
+            // Any further parent-directory components are part of the printable run.
+            return head == '.' && next == '.' && CharAt(start + 2) == '\\' ? start + 3 : start;
+        }
+
+        private static bool IsServerNameChar(char c) =>
+            char.IsAsciiLetterOrDigit(c) || c is '-' or '_' || IsExtendedLetter(c);
+
+        // Grammar String (L10, L24): no escapes, only String Chars between the quotes. Report only the opening
+        // quote of a malformed string, then resume after its closing quote or at the line break or end of input.
+        private void ScanString()
+        {
+            int end = _pos + 1;
+            bool valid = true;
+            while (end < _text.Length && _text[end] is not ('"' or '\r' or '\n'))
+            {
+                valid &= IsStringChar(_text[end]);
+                end++;
+            }
+
+            bool closed = end < _text.Length && _text[end] == '"';
+            if (closed && valid)
             {
                 Emit(TokenKind.String, end + 1, _text.Substring(_pos + 1, end - _pos - 1));
                 return;
             }
 
             _tokens.Add(new Token(TokenKind.Invalid, "\"", "\"", _line));
-            _pos = end;
+            _pos = closed ? end + 1 : end;
         }
+
+        private static bool IsStringChar(char c) => c is >= ' ' and <= '!' or >= '#' and <= '~' or '\u00A0'
+            || IsExtendedLetter(c) || IsCyrillic(c);
 
         // Grammar Boolean (L42): exactly "(+)", "(-)" or "(.)", with no space inside.
         private bool IsBooleanLiteral() =>
             CharAt(_pos + 1) is ('+' or '-' or '.') && CharAt(_pos + 2) == ')';
 
-        // Grammar Identifier, bracketed form (L30): '[' (ID Head | '#') (ID Tail | space | tab)* ']'. A '[' whose
+        // Grammar Identifier, bracketed form (L30): '[' (ID Head | '#') (ID Tail | WhiteSpace)* ']'. A '[' whose
         // next character cannot start a name is the index symbol; one that starts a name but is never closed on
         // the run of name characters is reported on its own, and the name is then lexed as plain words.
         private void ScanBracketed()
@@ -210,15 +324,22 @@ public static class Lexer
             }
 
             int end = _pos + 2;
-            while (end < _text.Length && (IsIdTail(_text[end]) || _text[end] is (' ' or '\t')))
+            int lineBreaks = 0;
+            while (end < _text.Length && (IsIdTail(_text[end])
+                || GrammarWhiteSpace.Contains(_text[end], StringComparison.Ordinal)))
             {
+                if (_text[end] == '\r' || (_text[end] == '\n' && _text[end - 1] != '\r'))
+                {
+                    lineBreaks++;
+                }
+
                 end++;
             }
 
             if (end < _text.Length && _text[end] == ']')
             {
-                string name = _text.Substring(_pos + 1, end - _pos - 1).Trim(' ', '\t');
-                Emit(TokenKind.Identifier, end + 1, name);
+                string name = _text.AsSpan(_pos + 1, end - _pos - 1).TrimEnd(GrammarWhiteSpace).ToString();
+                Emit(TokenKind.Identifier, end + 1, name, lineBreaks);
                 return;
             }
 
@@ -286,8 +407,8 @@ public static class Lexer
             Emit(TokenKind.Number, MatchNumber());
         }
 
-        // ({Digit})?{Digit}[/-]({Digit})?{Digit}[/-]({Digit})?{Digit}({Digit}{Digit})?: the year takes the longest
-        // run of up to four digits.
+        // Grammar Date (L44): two one- or two-digit parts and a one- to four-digit year, separated by '/' or '-'.
+        // Take the longest matching prefix without checking calendar ranges.
         private bool TryMatchDate(out int end)
         {
             end = _pos;
@@ -316,18 +437,20 @@ public static class Lexer
             return true;
         }
 
-        // h?h:m?m with an optional :s?s.
+        // Grammar Time (L45): one digit or 00–24 for the hour; one digit or 00–59 for minutes and optional
+        // seconds. Take the longest valid prefix: "9:60" starts with the time "9:6", but "25:30" has no time prefix.
         private bool TryMatchTime(out int end)
         {
             end = _pos;
             int hours = CountDigits(_pos, 2);
             int p = _pos + hours;
-            if (CharAt(p) != ':')
+            if (CharAt(p) != ':'
+                || (hours == 2 && (_text[_pos] > '2' || (_text[_pos] == '2' && _text[_pos + 1] > '4'))))
             {
                 return false;
             }
 
-            int minutes = CountDigits(p + 1, 2);
+            int minutes = CountMinuteOrSecondDigits(p + 1);
             if (minutes == 0)
             {
                 return false;
@@ -336,7 +459,7 @@ public static class Lexer
             p += 1 + minutes;
             if (CharAt(p) == ':')
             {
-                int seconds = CountDigits(p + 1, 2);
+                int seconds = CountMinuteOrSecondDigits(p + 1);
                 if (seconds > 0)
                 {
                     p += 1 + seconds;
@@ -345,6 +468,9 @@ public static class Lexer
 
             end = p;
             return true;
+
+            int CountMinuteOrSecondDigits(int start) =>
+                CountDigits(start, CharAt(start) is >= '0' and <= '5' ? 2 : 1);
         }
 
         // RealLiteral (L35-36): {Digit}*'.'{Digit}+ ('E'[+-]?{Digit}+)? | {Digit}+ 'E'[+-]?{Digit}+; DecLiteral
@@ -388,16 +514,17 @@ public static class Lexer
             return p;
         }
 
-        // A hexadecimal literal: '#' and one or more hex digits. A '#' without one is reported alone.
+        // Grammar HexLiteral (L39): '#' followed by one or more pairs, each a digit then A–F (ignoring case, L5).
+        // If there is no complete pair, report only the '#'.
         private void ScanHex()
         {
-            int digits = 0;
-            while (char.IsAsciiHexDigit(CharAt(_pos + 1 + digits)))
+            int end = _pos + 1;
+            while (char.IsAsciiDigit(CharAt(end)) && CharAt(end + 1) is >= 'A' and <= 'F' or >= 'a' and <= 'f')
             {
-                digits++;
+                end += 2;
             }
 
-            Emit(digits > 0 ? TokenKind.Number : TokenKind.Invalid, _pos + 1 + digits);
+            Emit(end > _pos + 1 ? TokenKind.Number : TokenKind.Invalid, end);
         }
 
         // Grammar CharLiteral (L41): ' + one character + '. The subset has no character literals, so the whole
@@ -427,21 +554,21 @@ public static class Lexer
             return false;
         }
 
-        // A character that starts no token. A surrogate pair is kept whole, so the reported text is always a
-        // well-formed string.
+        // A character that starts no token. A valid surrogate pair is kept whole; a lone surrogate is emitted
+        // unchanged.
         private void ScanInvalidCharacter()
         {
             int length = char.IsHighSurrogate(_text[_pos]) && char.IsLowSurrogate(CharAt(_pos + 1)) ? 2 : 1;
             Emit(TokenKind.Invalid, _pos + length);
         }
 
-        // Adds the token spanning _pos to end, on the current line, and moves past it. Tokens never span a line
-        // break, so the line of the first character is the line of the whole token.
-        private void Emit(TokenKind kind, int end, string? value = null)
+        // Adds the token on its opening line, then moves past it and any line breaks the caller matched inside it.
+        private void Emit(TokenKind kind, int end, string? value = null, int lineBreaks = 0)
         {
             string text = _text.Substring(_pos, end - _pos);
             _tokens.Add(new Token(kind, text, value ?? text, _line));
             _pos = end;
+            _line += lineBreaks;
         }
 
         // The character at index, or '\0' past the end, so that look-ahead never needs a bounds check.
@@ -458,11 +585,20 @@ public static class Lexer
             return count;
         }
 
-        // Grammar {ID Head} (L15): a letter, '_' or '@'.
-        private static bool IsIdHead(char c) => char.IsLetter(c) || c is '_' or '@';
+        // Grammar {WhiteSpace} (L12, L23, L30).
+        private const string GrammarWhiteSpace = "\t\n\v\f\r \u00A0";
 
-        // Grammar {ID Tail} (L16): a letter, a digit, '_', '@', '#' or '$'.
-        private static bool IsIdTail(char c) => char.IsLetterOrDigit(c) || c is '_' or '@' or '#' or '$';
+        // Grammar {Letter Extended} and {Cyrillic} (L10, L15-16).
+        private static bool IsExtendedLetter(char c) => c is '\u009F' or >= '\u00C0' and <= '\u00D6'
+            or >= '\u00D8' and <= '\u00F6' or >= '\u00F8' and <= '\u00FF' or '\u0178';
+
+        private static bool IsCyrillic(char c) => c is >= '\u0400' and <= '\u04FF';
+
+        // Grammar {ID Head} (L15): Letter, '_', '@', Letter Extended or Cyrillic.
+        private static bool IsIdHead(char c) => char.IsAsciiLetter(c) || c is '_' or '@'
+            || IsExtendedLetter(c) || IsCyrillic(c);
+
+        // Grammar {ID Tail} (L16) also allows ASCII digits, '#' and '$'.
+        private static bool IsIdTail(char c) => IsIdHead(c) || char.IsAsciiDigit(c) || c is '#' or '$';
     }
 }
-

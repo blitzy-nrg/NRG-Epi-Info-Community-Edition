@@ -21,30 +21,28 @@ namespace EpiInfo.CheckCode.Parsing;
 /// <remarks>
 /// <para>
 /// Recovery synchronises on tokens, because newlines are whitespace in the grammar: a skipped statement ends at
-/// the next command keyword or construct closer, a skipped <c>IF</c> or <c>ALWAYS</c> ends at the closer that
-/// returns the nesting depth to its starting level, and no skip crosses a section or block boundary, so a later
-/// valid statement, section or block always still parses. Source lines are used only to report diagnostics.
+/// the next command keyword or construct closer, and a skipped <c>IF</c> or <c>ALWAYS</c> ends at the closer that
+/// returns the nesting depth to its starting level. Statement-level skips stop before a section or block terminator.
+/// An unsupported block is skipped through its matching <c>End-&lt;block&gt;</c>, even across nested block starters;
+/// if unclosed, the skip stops at the next block starter or the end of input. Source lines are used only to report
+/// diagnostics.
 /// </para>
 /// <para>
-/// Each call parses with its own private state and the type holds none, so concurrent calls are safe and the
-/// result depends only on the program text. No input makes <see cref="Parse"/> throw.
+/// Nested <c>IF</c> statements and function calls use explicit stacks of open constructs rather than growing
+/// the call stack. Each call parses with its own private state, so concurrent calls are safe and the result
+/// depends only on the program text. No input makes <see cref="Parse"/> throw.
 /// </para>
 /// </remarks>
 public static class Parser
 {
-    // Function calls and IF statements nested deeper than this are reported as unsupported syntax instead of
-    // being parsed, so a pathological program cannot exhaust the stack of the request thread (the parser must
-    // never throw). Neither seeded program nests deeper than 1.
-    private const int MaxNesting = 64;
-
-    private const string GeocodeMessage = "GEOCODE is not run; the statement was skipped.";
     private const string BareEndMessage = "IF must end with END-IF; the IF statement was skipped.";
     private const string ElseIfMessage = "ELSE-IF is not supported; the IF statement was skipped.";
 
     /// <summary>Parses one check-code program.</summary>
     /// <param name="program">The program text (<c>metaViews.CheckCode</c>); null or blank is the empty program.</param>
     /// <returns>
-    /// The field blocks that parsed, the index of their non-empty sections, and every diagnostic, ordered by line.
+    /// The field blocks that parsed, one index entry per accepted, explicitly declared section (including empty
+    /// and comment-only sections), and every diagnostic, ordered by line.
     /// </returns>
     public static ParsedProgram Parse(string? program)
     {
@@ -91,12 +89,18 @@ public static class Parser
         _ => "Click",
     };
 
-    // How a token is named in a diagnostic. String content never appears, so no message carries a field value.
+    // Diagnostics can reach response bodies and logs, so name literals by kind rather than exposing their values.
     private static string Describe(Token token) => token.Kind switch
     {
         TokenKind.Keyword => token.Value,
         TokenKind.String => "string literal",
         TokenKind.Invalid when token.Text == "\"" => "string literal",
+        TokenKind.Invalid when token.Text.StartsWith('\'') => "character literal",
+        TokenKind.Number => "number literal",
+        TokenKind.Date => "date literal",
+        TokenKind.Time => "time literal",
+        TokenKind.Url => "URL",
+        TokenKind.File => "file path",
         TokenKind.EndOfInput => "end of program",
         _ => token.Text,
     };
@@ -121,11 +125,6 @@ public static class Parser
 
     // '[' after an identifier opens a grid id and '.' a qualified id (grammar L173-182); the subset has neither.
     private static bool IsQualifier(Token token) => token.IsSymbol("[") || token.IsSymbol(".");
-
-    // The section keywords and terminators an unsupported block may hold without counting as non-empty.
-    private static bool IsSectionFrame(Token token) =>
-        token.Kind == TokenKind.Keyword
-        && token.Value is "BEFORE" or "END-BEFORE" or "AFTER" or "END-AFTER" or "CLICK" or "END-CLICK";
 
     // The keywords that turn DIALOG "text" into one of the dialog variants of grammar L365-381.
     private static bool IsDialogVariantKeyword(Token token) =>
@@ -157,8 +156,6 @@ public static class Parser
         private readonly IReadOnlyList<Token> _tokens;
         private readonly List<SourceDiagnostic> _diagnostics = [];
         private int _position;
-        private int _ifDepth;
-        private int _callDepth;
 
         public Session(IReadOnlyList<Token> tokens) => _tokens = tokens;
 
@@ -190,6 +187,7 @@ public static class Parser
                 }
             }
 
+            CollectSkippedGeocodeDiagnostics();
             return new ParsedProgram(Freeze(fieldBlocks), Freeze(locations), Freeze(SortByLine(_diagnostics)));
         }
 
@@ -210,7 +208,11 @@ public static class Parser
             return token;
         }
 
-        // FIELD id { section } END-FIELD (grammar L627). Sections may come in any order, each at most once.
+        // A bracket qualifier may be lexed as a symbol or as a bracketed identifier; use its source spelling.
+        private static string? QualifierText(Token token) =>
+            token.IsSymbol(".") ? "." : token.Text.StartsWith('[') ? "[" : null;
+
+        // FIELD id [BEFORE ...] [AFTER ...] [CLICK ...] END-FIELD (grammar L620–627).
         private void ParseFieldBlock(List<FieldBlock> fieldBlocks, List<BlockLocation> locations)
         {
             Token fieldKeyword = Advance();
@@ -218,35 +220,61 @@ public static class Parser
             if (header.Kind != TokenKind.Identifier)
             {
                 WarnSyntax(header, header.Line);
-                SkipHeaderlessFieldBlock();
+                SkipMalformedFieldBlock();
                 return;
             }
 
             Advance();
+            Token suffix = Current;
+            if (QualifierText(suffix) is { } qualifier)
+            {
+                Warn(suffix.Line, qualifier, SyntaxMessage(qualifier));
+                SkipMalformedFieldBlock();
+                return;
+            }
+
             EventSection? before = null;
             EventSection? after = null;
             EventSection? click = null;
             var inSourceOrder = new List<EventSection>(3);
+            int lastDeclaredOrder = 0;
+            int warnedOpenerPosition = -1;
             while (true)
             {
                 Token token = Current;
                 if (IsIn(token, Keywords.SectionKeywords))
                 {
-                    EventSection? existing = token.Value switch
+                    int order = token.Value switch
                     {
-                        "BEFORE" => before,
-                        "AFTER" => after,
-                        _ => click,
+                        "BEFORE" => 1,
+                        "AFTER" => 2,
+                        _ => 3,
                     };
 
-                    if (existing is not null)
+                    if (order <= lastDeclaredOrder)
                     {
-                        WarnSyntax(token, token.Line);
-                        SkipRepeatedSection();
+                        if (_position != warnedOpenerPosition)
+                        {
+                            WarnSyntax(token, token.Line);
+                        }
+
+                        SkipRejectedSection();
                         continue;
                     }
 
-                    EventSection section = ParseSection();
+                    lastDeclaredOrder = order;
+                    if (ParseSection() is not { } section)
+                    {
+                        // A missing terminator is reported at the next opener if that is where the section stopped.
+                        // A mismatched terminator can instead be reported and consumed before reaching the opener.
+                        if (IsIn(Current, Keywords.SectionKeywords) && _diagnostics[^1].Command == Current.Value)
+                        {
+                            warnedOpenerPosition = _position;
+                        }
+
+                        continue;
+                    }
+
                     switch (token.Value)
                     {
                         case "BEFORE":
@@ -271,28 +299,26 @@ public static class Parser
                          || IsIn(token, Keywords.BlockStarters)
                          || IsIn(token, Keywords.BlockEnds))
                 {
-                    // END-FIELD is missing: the block ends here and keeps the sections that parsed.
+                    // Keep the diagnostics, but publish no sections from a field without END-FIELD.
                     WarnSyntax(token, token.Line);
-                    break;
+                    return;
                 }
                 else
                 {
                     WarnSyntax(token, token.Line);
-                    Advance();
+                    SkipMalformedFieldBlock();
+                    return;
                 }
             }
 
             fieldBlocks.Add(new FieldBlock(header.Value, fieldKeyword.Line, before, after, click));
             foreach (EventSection section in inSourceOrder)
             {
-                if (!section.IsEmpty)
-                {
-                    locations.Add(new BlockLocation(header.Value, section.Event, section.Line));
-                }
+                locations.Add(new BlockLocation(header.Value, section.Event, section.Line));
             }
         }
 
-        private void SkipHeaderlessFieldBlock()
+        private void SkipMalformedFieldBlock()
         {
             while (Current.Kind != TokenKind.EndOfInput && !IsIn(Current, Keywords.BlockStarters))
             {
@@ -303,8 +329,8 @@ public static class Parser
             }
         }
 
-        // A second section of one kind is skipped whole, up to its own terminator, without running anything.
-        private void SkipRepeatedSection()
+        // Skip a duplicate or out-of-order section through its own terminator, or stop at the next boundary.
+        private void SkipRejectedSection()
         {
             string terminator = "END-" + Advance().Value;
             while (true)
@@ -326,83 +352,228 @@ public static class Parser
         }
 
         // BEFORE stmts END-BEFORE, AFTER stmts END-AFTER or CLICK stmts END-CLICK (grammar L620-622).
-        private EventSection ParseSection()
+        private EventSection? ParseSection()
         {
             Token keyword = Advance();
             string terminator = "END-" + keyword.Value;
             bool isEmpty = Current.IsKeyword(terminator);
             int firstDiagnostic = _diagnostics.Count;
-            IReadOnlyList<Statement> statements = Freeze(ParseStatements(insideIf: false));
+            List<Statement> statements = ParseStatements();
 
-            // Statements stop only at a hard stop, so the section ends at one of these.
+            // A different section's terminator is consumed once. Other boundaries belong to the caller.
             Token end = Current;
-            if (end.IsKeyword(terminator))
+            if (!end.IsKeyword(terminator))
             {
-                Advance();
-            }
-            else if (IsIn(end, Keywords.SectionTerminators) && !end.IsKeyword("END-FIELD"))
-            {
-                // Another section's terminator closes this one: reported once and consumed.
                 WarnSyntax(end, end.Line);
-                Advance();
-            }
-            else
-            {
-                // The terminator is missing; END-FIELD, the next section or block, or the end follows.
-                WarnSyntax(end, end.Line);
+                if (IsIn(end, Keywords.SectionTerminators) && !end.IsKeyword("END-FIELD"))
+                {
+                    Advance();
+                }
+
+                return null;
             }
 
+            Advance();
             IReadOnlyList<SourceDiagnostic> warnings = Freeze(SortByLine(
                 _diagnostics
                     .Skip(firstDiagnostic)
                     .Where(diagnostic => diagnostic.Severity == DiagnosticSeverity.Warning)));
 
-            return new EventSection(SectionEvent(keyword.Value), keyword.Line, statements, warnings, isEmpty);
+            return new EventSection(SectionEvent(keyword.Value), keyword.Line, Freeze(statements), warnings, isEmpty);
         }
 
-        // Page, Record, View, Form, DefineVariables and Sub blocks (grammar L624-640) are never run. The skip
-        // crosses section terminators and stops at the block's own end, or before the next block.
+        private Dictionary<int, int>? _unsupportedBlockEnds;
+
+        // Page, Record, View, Form, DefineVariables and Sub blocks (grammar L624-640) are never run. A matched
+        // closer bounds the skip even across nested block starters; only an unclosed block stops at the next starter.
         private void SkipUnsupportedBlock()
         {
+            int opener = _position;
             Token keyword = Advance();
-            string end = "END-" + keyword.Value;
-            if (keyword.Value is "PAGE" or "SUB" && Current.Kind == TokenKind.Identifier)
+            _unsupportedBlockEnds ??= MatchUnsupportedBlockEnds();
+            bool hasCloser = _unsupportedBlockEnds.TryGetValue(opener, out int closer);
+            int? missingIdentifierAt = null;
+            if (keyword.Value is "PAGE" or "SUB")
             {
-                Advance();
+                if (Current.Kind == TokenKind.Identifier)
+                {
+                    Advance();
+                }
+                else
+                {
+                    missingIdentifierAt = _position;
+                }
             }
 
+            bool allowsSections = keyword.Value is "PAGE" or "RECORD" or "VIEW" or "FORM";
             bool hasContent = false;
-            while (Current.Kind != TokenKind.EndOfInput && !IsIn(Current, Keywords.BlockStarters))
+            string? lastFrame = null;
+            int? invalidFrameAt = null;
+            while (hasCloser
+                ? _position < closer
+                : Current.Kind != TokenKind.EndOfInput && !IsIn(Current, Keywords.BlockStarters))
             {
+                int tokenIndex = _position;
                 Token token = Advance();
-                if (token.IsKeyword(end))
+                if (token.Kind != TokenKind.Keyword
+                    || token.Value is not ("BEFORE" or "END-BEFORE" or "AFTER" or "END-AFTER" or "CLICK" or "END-CLICK"))
                 {
-                    break;
+                    hasContent = true;
                 }
+                else if (!hasContent && invalidFrameAt is null)
+                {
+                    bool validFrame = allowsSections && (token.Value switch
+                    {
+                        "BEFORE" => lastFrame is null,
+                        "END-BEFORE" => lastFrame is "BEFORE",
+                        "AFTER" => lastFrame is null or "END-BEFORE",
+                        "END-AFTER" => lastFrame is "AFTER",
+                        _ => false,
+                    });
+                    if (!validFrame)
+                    {
+                        invalidFrameAt = tokenIndex;
+                    }
 
-                hasContent |= !IsSectionFrame(token);
+                    lastFrame = token.Value;
+                }
             }
 
             if (hasContent)
             {
                 Warn(keyword.Line, keyword.Value, UnsupportedBlockMessage(keyword.Value));
             }
+            else if (hasCloser && invalidFrameAt is null && lastFrame is ("BEFORE" or "AFTER"))
+            {
+                // A matched block closer cannot also close an open section. Without a match, the fallback
+                // already diagnoses the boundary where the skip stopped.
+                invalidFrameAt = _position;
+            }
+
+            if (missingIdentifierAt is int index)
+            {
+                Token offending = TokenAt(index);
+                WarnSyntax(offending, offending.Line);
+            }
+
+            if (!hasContent && invalidFrameAt is int invalidIndex && invalidIndex != missingIdentifierAt)
+            {
+                Token offending = TokenAt(invalidIndex);
+                WarnSyntax(offending, offending.Line);
+            }
+
+            if (hasCloser)
+            {
+                Advance();
+            }
+            else if (missingIdentifierAt != _position)
+            {
+                // A missing identifier and closer at the same token need just one syntax warning.
+                WarnSyntax(Current, Current.Line);
+            }
         }
 
-        // Statements until a hard stop, or, inside an IF body, until the IF's ELSE, ELSE-IF, END-IF or END.
-        private List<Statement> ParseStatements(bool insideIf)
+        // Pair the latest opener of each kind in one pass, so nested blocks use their own closers and a series
+        // of unterminated blocks doesn't cause repeated scans of the remaining input.
+        private Dictionary<int, int> MatchUnsupportedBlockEnds()
         {
-            var statements = new List<Statement>();
-            while (!IsHardStop(Current) && !(insideIf && IsIfCloser(Current)))
+            var ends = new Dictionary<int, int>();
+            var openers = new Dictionary<string, Stack<int>>(StringComparer.Ordinal);
+            for (int i = 0; i < _tokens.Count; i++)
             {
-                Statement? statement = ParseStatement();
-                if (statement is not null)
+                Token token = _tokens[i];
+                if (IsIn(token, Keywords.BlockStarters) && !token.IsKeyword("FIELD"))
                 {
-                    statements.Add(statement);
+                    if (!openers.TryGetValue(token.Value, out Stack<int>? ofKind))
+                    {
+                        ofKind = new Stack<int>();
+                        openers.Add(token.Value, ofKind);
+                    }
+
+                    ofKind.Push(i);
+                }
+                else if (IsIn(token, Keywords.BlockEnds)
+                         && openers.TryGetValue(token.Value[4..], out Stack<int>? matching)
+                         && matching.TryPop(out int opener))
+                {
+                    ends.Add(opener, i);
                 }
             }
 
-            return statements;
+            return ends;
+        }
+
+        private sealed class IfFrame(Condition condition, int line, int thenStart)
+        {
+            public Condition Condition { get; } = condition;
+            public int Line { get; } = line;
+            public int BranchStart { get; private set; } = thenStart;
+            public bool EmptyThen { get; private set; }
+            public List<Statement> Then { get; } = [];
+            public List<Statement>? Else { get; private set; }
+            public List<Statement> Body => Else ?? Then;
+
+            public void BeginElse(int position, bool emptyThen)
+            {
+                EmptyThen = emptyThen;
+                BranchStart = position;
+                Else = [];
+            }
+        }
+
+        // A hard stop closes every open IF for recovery, but remains unconsumed for the enclosing section.
+        private List<Statement> ParseStatements()
+        {
+            var statements = new List<Statement>();
+            var open = new Stack<IfFrame>();
+            while (true)
+            {
+                Token token = Current;
+                bool hardStop = IsHardStop(token);
+                open.TryPeek(out IfFrame? frame);
+                Statement? statement;
+                if (frame is not null && (hardStop || IsIfCloser(token)))
+                {
+                    if (frame.Else is null && token.IsKeyword("ELSE"))
+                    {
+                        bool emptyThen = _position == frame.BranchStart;
+                        if (emptyThen)
+                        {
+                            WarnSyntax(token, frame.Line);
+                        }
+
+                        Advance();
+                        frame.BeginElse(_position, emptyThen);
+                        continue;
+                    }
+
+                    open.Pop();
+                    statement = FinishIf(frame, token);
+                    open.TryPeek(out frame);
+                }
+                else if (hardStop)
+                {
+                    return statements;
+                }
+                else if (token.IsKeyword("IF"))
+                {
+                    if (ParseIfHeader() is { } header)
+                    {
+                        open.Push(header);
+                    }
+
+                    continue;
+                }
+                else
+                {
+                    statement = ParseStatement();
+                }
+
+                if (statement is not null)
+                {
+                    (frame?.Body ?? statements).Add(statement);
+                }
+            }
         }
 
         // Every path consumes at least the statement's first token, so the statement loop always progresses.
@@ -413,8 +584,6 @@ public static class Parser
             {
                 switch (first.Value)
                 {
-                    case "IF":
-                        return ParseIf();
                     case "ALWAYS":
                         Warn(first.Line, first.Value, UnsupportedCommandMessage(first.Value));
                         Advance();
@@ -464,7 +633,98 @@ public static class Parser
             string command = Describe(first);
             Warn(first.Line, command, UnsupportedCommandMessage(command));
             Advance();
+            SkipUnsupportedCommandModifiers(first);
             SkipToSync();
+        }
+
+        // Consume clause keywords before synchronising or interpreting block depth (grammar L290-293, L392-400).
+        private void SkipUnsupportedCommandModifiers(Token command)
+        {
+            if (command.IsKeyword("AUTOSEARCH") && SkipAutoSearchIdentifierList())
+            {
+                if (Current.IsKeyword("DISPLAYLIST"))
+                {
+                    Advance();
+                    if (!SkipAutoSearchIdentifierList())
+                    {
+                        return;
+                    }
+                }
+
+                // A bare END paired with this ALWAYS makes it a separate block, not an AUTOSEARCH modifier.
+                if (Current.IsKeyword("ALWAYS") && !(_matchedAlwaysOpeners ??= MatchAlwaysBlocks()).Contains(_position))
+                {
+                    Advance();
+                }
+            }
+            else if (command.IsKeyword("EXECUTE")
+                     && (Current.IsKeyword("WAITFOREXIT") || Current.IsKeyword("NOWAITFOREXIT")))
+            {
+                Advance();
+            }
+        }
+
+        private HashSet<int>? _matchedAlwaysOpeners;
+
+        // Pair each bare END with its innermost opener in one pass. END-IF closes only an IF and leaves any
+        // intervening ALWAYS candidates unmatched, so an AUTOSEARCH modifier cannot take the IF's closer.
+        private HashSet<int> MatchAlwaysBlocks()
+        {
+            var matched = new HashSet<int>();
+            var openers = new Stack<int>();
+            for (int index = 0; index < _tokens.Count; index++)
+            {
+                Token token = _tokens[index];
+                if (IsHardStop(token))
+                {
+                    openers.Clear();
+                }
+                else if (token.IsKeyword("IF") || token.IsKeyword("ALWAYS"))
+                {
+                    openers.Push(index);
+                }
+                else if (token.IsKeyword("END-IF"))
+                {
+                    while (openers.TryPop(out int opener))
+                    {
+                        if (_tokens[opener].IsKeyword("IF"))
+                        {
+                            break;
+                        }
+                    }
+                }
+                else if (token.IsKeyword("END") && openers.TryPop(out int closedOpener)
+                         && _tokens[closedOpener].IsKeyword("ALWAYS"))
+                {
+                    matched.Add(closedOpener);
+                }
+            }
+
+            return matched;
+        }
+
+        // IdentifierList includes bracketed identifiers and GridFieldId (grammar L168-179).
+        private bool SkipAutoSearchIdentifierList()
+        {
+            int start = _position;
+            while (Current.Kind == TokenKind.Identifier)
+            {
+                if (MatchOptionalGridIndex(_position + 1) is not int next)
+                {
+                    break;
+                }
+
+                // Do not take the leading identifier of a following simple assignment or qualified name.
+                Token afterIdentifier = TokenAt(next);
+                if (afterIdentifier.IsSymbol("=") || afterIdentifier.IsSymbol("."))
+                {
+                    break;
+                }
+
+                _position = next;
+            }
+
+            return _position != start;
         }
 
         // ENABLE, DISABLE or CLEAR over a whitespace-separated identifier list (grammar L168-171, L301, L423-425).
@@ -475,6 +735,12 @@ public static class Parser
             Problem? problem = null;
             while (Current.Kind == TokenKind.Identifier)
             {
+                // Only a nonempty list can end before a simple assignment. Otherwise, ENABLE X = 1 is malformed.
+                if (fields.Count > 0 && IsSimpleAssignmentStart(_position))
+                {
+                    break;
+                }
+
                 Token next = Peek();
                 if (IsQualifier(next))
                 {
@@ -482,7 +748,7 @@ public static class Parser
                     break;
                 }
 
-                // An identifier followed by '(' is a function call, which the statement-end check reports.
+                // A parenthesized argument is not part of a field list. If the list is empty, report the call below.
                 if (next.IsSymbol("("))
                 {
                     break;
@@ -535,9 +801,10 @@ public static class Parser
                 return Fail(problem);
             }
 
-            if (Current.Kind == TokenKind.Identifier || IsDialogVariantKeyword(Current))
+            if ((Current.Kind == TokenKind.Identifier && !IsSimpleAssignmentStart(_position))
+                || IsDialogVariantKeyword(Current))
             {
-                // DIALOG "text" followed by a variable is one of the dialog variants (grammar L365-381).
+                // An identifier can start a dialog variant unless it is the target of a separate simple assignment.
                 Warn(keyword.Line, keyword.Value, UnsupportedCommandMessage(keyword.Value));
                 SkipToSync();
                 return null;
@@ -561,36 +828,71 @@ public static class Parser
             return new DialogStatement(message, title, keyword.Line);
         }
 
+        private readonly HashSet<int> _reportedGeocodes = [];
+
         // GEOCODE address, latitude, longitude (grammar L636). It parses, and the interpreter skips it.
         private Statement? ParseGeocode()
         {
+            int index = _position;
             Token keyword = Advance();
-            if (!TryReadFieldName(out string? address, out Problem? problem)
-                || !TryExpectSymbol(",", out problem)
-                || !TryReadFieldName(out string? latitude, out problem)
-                || !TryExpectSymbol(",", out problem)
-                || !TryReadFieldName(out string? longitude, out problem)
-                || !TryEndStatement(out problem))
+            if (!TryReadGeocodeOperands(
+                    out string? address, out string? latitude, out string? longitude, out Problem? problem))
             {
                 return Fail(problem);
             }
 
-            _diagnostics.Add(new SourceDiagnostic(DiagnosticSeverity.Info, keyword.Line, keyword.Value, GeocodeMessage));
+            if (_reportedGeocodes.Add(index))
+            {
+                _diagnostics.Add(GeocodeSkipDiagnostic.Create(keyword.Line));
+            }
+
             return new GeocodeStatement(address, latitude, longitude, keyword.Line);
         }
 
-        // IF cond THEN stmts [ELSE stmts] END-IF (grammar L434, L437). Every other IF form is skipped whole.
-        private Statement? ParseIf()
+        private bool TryReadGeocodeOperands(
+            [NotNullWhen(true)] out string? address,
+            [NotNullWhen(true)] out string? latitude,
+            [NotNullWhen(true)] out string? longitude,
+            [NotNullWhen(false)] out Problem? problem)
         {
-            int afterIf = _position + 1;
-            Token ifToken = Advance();
-            if (_ifDepth >= MaxNesting)
-            {
-                WarnSyntax(ifToken, ifToken.Line);
-                SkipNested();
-                return null;
-            }
+            latitude = null;
+            longitude = null;
+            return TryReadFieldName(out address, out problem)
+                && TryExpectSymbol(",", out problem)
+                && TryReadFieldName(out latitude, out problem)
+                && TryExpectSymbol(",", out problem)
+                && TryReadFieldName(out longitude, out problem)
+                && TryEndStatement(out problem);
+        }
 
+        // Recovery can bypass a complete GEOCODE statement. Probe its syntax without running recovery or building a node.
+        private void CollectSkippedGeocodeDiagnostics()
+        {
+            int savedPosition = _position;
+            for (int index = 0; index < _tokens.Count; index++)
+            {
+                Token keyword = _tokens[index];
+                if (!keyword.IsKeyword(GeocodeSkipDiagnostic.Keyword) || _reportedGeocodes.Contains(index))
+                {
+                    continue;
+                }
+
+                _position = index;
+                Advance();
+                bool valid = TryReadGeocodeOperands(out _, out _, out _, out _);
+                _position = savedPosition;
+                if (valid)
+                {
+                    _diagnostics.Add(GeocodeSkipDiagnostic.Create(keyword.Line));
+                }
+            }
+        }
+
+        // IF cond THEN stmts [ELSE stmts] END-IF (grammar L434, L437). Every other IF form is skipped whole.
+        private IfFrame? ParseIfHeader()
+        {
+            Token ifToken = Advance();
+            int afterIf = _position;
             if (!TryParseCondition(out Condition? condition, out Problem? problem))
             {
                 Warn(
@@ -602,50 +904,35 @@ public static class Parser
                 return null;
             }
 
-            _ifDepth++;
-            try
-            {
-                return ParseIfBodies(condition, ifToken.Line);
-            }
-            finally
-            {
-                _ifDepth--;
-            }
+            return new IfFrame(condition, ifToken.Line, _position);
         }
 
-        // The statements of each branch recover on their own; the IF itself runs only when END-IF closes it.
-        private Statement? ParseIfBodies(Condition condition, int ifLine)
+        private Statement? FinishIf(IfFrame frame, Token closer)
         {
-            IReadOnlyList<Statement> thenBody = Freeze(ParseStatements(insideIf: true));
-            Token closer = Current;
             if (closer.IsKeyword("END-IF"))
             {
-                Advance();
-                return new IfStatement(condition, thenBody, Array.Empty<Statement>(), ifLine);
-            }
+                // Each present branch needs source statements, even if recovery drops them all.
+                bool emptyBranch = _position == frame.BranchStart;
+                if (emptyBranch && !frame.EmptyThen)
+                {
+                    WarnSyntax(closer, frame.Line);
+                }
 
-            if (!closer.IsKeyword("ELSE"))
-            {
-                return AbandonIf(closer, ifLine);
-            }
-
-            Advance();
-            IReadOnlyList<Statement> elseBody = Freeze(ParseStatements(insideIf: true));
-            closer = Current;
-            if (closer.IsKeyword("END-IF"))
-            {
                 Advance();
-                return new IfStatement(condition, thenBody, elseBody, ifLine);
+                return emptyBranch || frame.EmptyThen
+                    ? null
+                    : new IfStatement(frame.Condition, Freeze(frame.Then),
+                        frame.Else is { } otherwise ? Freeze(otherwise) : Array.Empty<Statement>(), frame.Line);
             }
 
             if (closer.IsKeyword("ELSE"))
             {
-                WarnSyntax(closer, ifLine);
+                WarnSyntax(closer, frame.Line);
                 SkipNested();
                 return null;
             }
 
-            return AbandonIf(closer, ifLine);
+            return AbandonIf(closer, frame.Line);
         }
 
         // An IF that reached ELSE-IF, a bare END or a hard stop instead of END-IF. Warnings raised in its bodies
@@ -717,126 +1004,112 @@ public static class Parser
         // value := id | string | (.) | (-) | YEARS(value, value) | EPIWEEK(value [, number]) (grammar L525-529).
         private bool TryParseValue([NotNullWhen(true)] out Expr? value, [NotNullWhen(false)] out Problem? problem)
         {
-            Token token = Current;
-            value = token.Kind switch
-            {
-                TokenKind.String => new StringLiteral(token.Value, token.Line),
-                TokenKind.BooleanLiteral when token.Text == "(.)" => new MissingLiteral(token.Line),
-                TokenKind.BooleanLiteral when token.Text == "(-)" => new FalseLiteral(token.Line),
-                _ => null,
-            };
-
-            if (value is not null)
-            {
-                Advance();
-                problem = null;
-                return true;
-            }
-
-            if (token.Kind == TokenKind.Identifier)
-            {
-                return TryParseIdentifierValue(out value, out problem);
-            }
-
-            problem = ProblemAt(_position);
-            return false;
-        }
-
-        private bool TryParseIdentifierValue(
-            [NotNullWhen(true)] out Expr? value,
-            [NotNullWhen(false)] out Problem? problem)
-        {
             value = null;
-            Token name = Current;
-            Token next = Peek();
-            if (IsQualifier(next))
+            Stack<(Token Name, Expr? First)>? calls = null;
+            while (true)
             {
-                problem = new Problem(next, false, Describe(next));
-                return false;
-            }
+                Token token = Current;
+                Expr? parsed;
+                if (token.Kind == TokenKind.Identifier)
+                {
+                    Token next = Peek();
+                    if (IsQualifier(next))
+                    {
+                        problem = new Problem(next, false, Describe(next));
+                        return false;
+                    }
 
-            if (!next.IsSymbol("("))
-            {
+                    if (next.IsSymbol("("))
+                    {
+                        if (!IsSubsetFunction(token.Value))
+                        {
+                            problem = ProblemAt(_position);
+                            return false;
+                        }
+
+                        Advance();
+                        Advance();
+                        (calls ??= new()).Push((token, null));
+                        continue;
+                    }
+
+                    parsed = new IdentifierRef(token.Value, token.Line);
+                }
+                else
+                {
+                    parsed = token.Kind switch
+                    {
+                        TokenKind.String => new StringLiteral(token.Value, token.Line),
+                        TokenKind.BooleanLiteral when token.Text == "(.)" => new MissingLiteral(token.Line),
+                        TokenKind.BooleanLiteral when token.Text == "(-)" => new FalseLiteral(token.Line),
+                        _ => null,
+                    };
+                    if (parsed is null)
+                    {
+                        // A parenthesized grammar value is outside the supported subset.
+                        problem = token.IsSymbol("(") ? new Problem(token, true, token.Text) : ProblemAt(_position);
+                        return false;
+                    }
+                }
+
                 Advance();
-                value = new IdentifierRef(name.Value, name.Line);
-                problem = null;
-                return true;
-            }
+                // Reduce completed arguments into their calls, pausing only to read a YEARS second argument.
+                while (true)
+                {
+                    if (calls is null || !calls.TryPop(out var call))
+                    {
+                        value = parsed;
+                        problem = null;
+                        return true;
+                    }
 
-            if (!IsSubsetFunction(name.Value))
-            {
-                problem = ProblemAt(_position);
-                return false;
-            }
+                    if (string.Equals(call.Name.Value, "EPIWEEK", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (!TryParseEpiWeekArguments(call.Name, parsed, out parsed, out problem))
+                        {
+                            return false;
+                        }
+                    }
+                    else if (call.First is null)
+                    {
+                        if (!TryExpectSymbol(",", out problem))
+                        {
+                            return false;
+                        }
 
-            if (_callDepth >= MaxNesting)
-            {
-                problem = new Problem(name, false, Describe(name));
-                return false;
-            }
+                        calls.Push((call.Name, parsed));
+                        break;
+                    }
+                    else
+                    {
+                        if (!TryExpectSymbol(")", out problem))
+                        {
+                            return false;
+                        }
 
-            _callDepth++;
-            try
-            {
-                Advance();
-                Advance();
-                return string.Equals(name.Value, "YEARS", StringComparison.OrdinalIgnoreCase)
-                    ? TryParseYearsArguments(name, out value, out problem)
-                    : TryParseEpiWeekArguments(name, out value, out problem);
-            }
-            finally
-            {
-                _callDepth--;
+                        parsed = new YearsCall(call.First, parsed, call.Name.Line);
+                    }
+                }
             }
         }
 
-        // The arguments of YEARS(first, second), after the opening parenthesis.
-        private bool TryParseYearsArguments(
-            Token name,
-            [NotNullWhen(true)] out Expr? value,
-            [NotNullWhen(false)] out Problem? problem)
-        {
-            value = null;
-            if (!TryParseValue(out Expr? first, out problem)
-                || !TryExpectSymbol(",", out problem)
-                || !TryParseValue(out Expr? second, out problem)
-                || !TryExpectSymbol(")", out problem))
-            {
-                return false;
-            }
-
-            value = new YearsCall(first, second, name.Line);
-            return true;
-        }
-
-        // The arguments of EPIWEEK(date [, number]), after the opening parenthesis. The optional first day of the
-        // week is a number literal only: unary signs are unsupported, so it is never negative.
+        // The tail of EPIWEEK(date [, number]), after the date argument. The optional first day of the week is a
+        // number literal only: unary signs are unsupported, so it is never negative.
         private bool TryParseEpiWeekArguments(
             Token name,
+            Expr date,
             [NotNullWhen(true)] out Expr? value,
             [NotNullWhen(false)] out Problem? problem)
         {
             value = null;
-            if (!TryParseValue(out Expr? date, out problem))
-            {
-                return false;
-            }
-
             double? firstDay = null;
             if (Current.IsSymbol(","))
             {
                 Advance();
                 Token number = Current;
-                if (number.Kind != TokenKind.Number)
+                if (number.Kind != TokenKind.Number || !TryDecodeNumber(number.Value, out double parsed))
                 {
                     problem = ProblemAt(_position);
-                    return false;
-                }
-
-                // Hexadecimal and suffixed literals (#1F, 2L) lex as numbers but have no double value here.
-                if (!double.TryParse(number.Value, NumberStyles.Float, CultureInfo.InvariantCulture, out double parsed))
-                {
-                    problem = new Problem(number, true, number.Text);
                     return false;
                 }
 
@@ -851,6 +1124,44 @@ public static class Parser
 
             value = new EpiWeekCall(date, firstDay, name.Line);
             return true;
+
+            static bool TryDecodeNumber(ReadOnlySpan<char> text, out double decoded)
+            {
+                // The lexer validates the literal shape. Overflow to infinity is valid here: EPIWEEK
+                // keeps Sunday as the first day when its argument is non-finite.
+                if (text.Length > 1 && text[0] == '#')
+                {
+                    decoded = 0;
+                    foreach (char character in text[1..])
+                    {
+                        int digit = character switch
+                        {
+                            >= '0' and <= '9' => character - '0',
+                            >= 'A' and <= 'F' => character - 'A' + 10,
+                            >= 'a' and <= 'f' => character - 'a' + 10,
+                            _ => -1,
+                        };
+                        if (digit < 0)
+                        {
+                            return false;
+                        }
+
+                        decoded = decoded * 16 + digit;
+                    }
+
+                    return true;
+                }
+
+                // The lexer has already validated any U, L, UL or LU suffix on the decimal form.
+                int end = text.Length;
+                while (end > 0 && text[end - 1] is 'u' or 'U' or 'l' or 'L')
+                {
+                    end--;
+                }
+
+                return double.TryParse(text[..end], NumberStyles.AllowDecimalPoint | NumberStyles.AllowExponent,
+                    CultureInfo.InvariantCulture, out decoded);
+            }
         }
 
         // A field name operand: an identifier that is not a grid or qualified id.
@@ -919,18 +1230,60 @@ public static class Parser
             return false;
         }
 
-        // A supported statement ends where the next statement, a closer or a hard stop begins. Anything else
-        // continues an operand the subset cannot express (ASSIGN X = "a" & "b"), so the statement is dropped.
+        // After complete operands, an identifier starts a separate statement even if followed by '('.
         private bool TryEndStatement([NotNullWhen(false)] out Problem? problem)
         {
-            if (IsSync(Current) || IsHardStop(Current))
+            Token token = Current;
+            if (IsSync(token) || IsHardStop(token) || token.Kind == TokenKind.Identifier)
             {
+                // The lexer can read a malformed grid qualifier such as [B] as one bracketed identifier.
+                if (token.Kind == TokenKind.Identifier && QualifierText(token) is { } qualifier
+                    && !IsSimpleAssignmentStart(_position))
+                {
+                    problem = new Problem(token, false, qualifier);
+                    return false;
+                }
+
                 problem = null;
                 return true;
             }
 
             problem = ProblemAt(_position);
             return false;
+        }
+
+        // Look past a qualified target without consuming it; these assignments are skipped, not executed.
+        private bool IsSimpleAssignmentStart(int index)
+        {
+            if (TokenAt(index).Kind != TokenKind.Identifier)
+            {
+                return false;
+            }
+
+            int next = index + 1;
+            while (TokenAt(next).IsSymbol(".") && TokenAt(next + 1).Kind == TokenKind.Identifier)
+            {
+                next += 2;
+            }
+
+            return MatchOptionalGridIndex(next) is int end && TokenAt(end).IsSymbol("=");
+        }
+
+        // GridFieldId suffix (grammar L177-179). Check the opener's source text because the lexer can mark '['
+        // before a hexadecimal index as invalid. Return index if absent, null if malformed, or the index after ']'.
+        private int? MatchOptionalGridIndex(int index)
+        {
+            if (TokenAt(index).Text != "[")
+            {
+                return index;
+            }
+
+            return TokenAt(index + 1).Kind == TokenKind.Number
+                && TokenAt(index + 2).IsSymbol(",")
+                && TokenAt(index + 3).Kind is (TokenKind.Identifier or TokenKind.Number or TokenKind.String)
+                && TokenAt(index + 4).IsSymbol("]")
+                ? index + 5
+                : null;
         }
 
         // Classifies the token at index as an unsupported element (M2, M4) or misplaced syntax (M3).
@@ -944,7 +1297,8 @@ public static class Parser
                 TokenKind.Keyword when token.Value is "OR" or "XOR" or "LIKE" or "MOD" => token.Value,
                 TokenKind.Keyword when Keywords.FunctionKeywords.Contains(token.Value) => token.Value,
                 TokenKind.BooleanLiteral when token.Text == "(+)" => token.Text,
-                TokenKind.Number or TokenKind.Date or TokenKind.Time => token.Text,
+                TokenKind.Number or TokenKind.Date or TokenKind.Time or TokenKind.Url or TokenKind.File => Describe(token),
+                TokenKind.Invalid when token.Text.Length == 3 && token.Text.StartsWith('\'') => Describe(token),
                 TokenKind.Identifier when TokenAt(index + 1).IsSymbol("(") && !IsSubsetFunction(token.Value) =>
                     token.Value.ToUpperInvariant(),
                 _ => null,
@@ -986,6 +1340,7 @@ public static class Parser
             while (!IsHardStop(Current))
             {
                 Token token = Advance();
+                SkipUnsupportedCommandModifiers(token);
                 if (token.IsKeyword("IF") || token.IsKeyword("ALWAYS"))
                 {
                     depth++;

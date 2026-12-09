@@ -197,16 +197,131 @@ public sealed class LexerTests
     }
 
     [Fact]
-    public void StringLiteralIsOneTokenWithoutItsQuotesAsValue()
+    public void HyphenatedKeywordRequiresTheEndOfAnIdentifier()
     {
-        string program = "\"" + FeverWarning + "\"";
+        Assert.Equal(
+            new[]
+            {
+                (TokenKind.Keyword, "end"), (TokenKind.Symbol, "-"), (TokenKind.Identifier, "ifЖ"),
+                (TokenKind.Keyword, "end-if"), (TokenKind.Invalid, "Ω"),
+            },
+            Pairs("end-ifЖ end-ifΩ"));
+    }
+
+    [Theory]
+    [InlineData("http://a", " ", 1)]
+    [InlineData("HTTP://x.y/z", "\t", 1)]
+    [InlineData("http://\"x\"", "\r\n", 2)]
+    [InlineData("http://!~\u009F\u00C0\u00D6\u00D8\u00F6\u00F8\u00FF\u0178", " ", 1)]
+    public void UrlUsesTheLongestGrammarSpan(string url, string separator, int nextLine)
+    {
+        Assert.Collection(
+            Body(url + separator + "b"),
+            token => Assert.Equal(new Token(TokenKind.Url, url, url, 1), token),
+            token => Assert.Equal(new Token(TokenKind.Identifier, "b", "b", nextLine), token));
+    }
+
+    [Theory]
+    [InlineData("http://", "http")]
+    [InlineData("http:// ENABLE A", "http")]
+    [InlineData("https://x ENABLE A", "https")]
+    [InlineData("http://\u00D7 ENABLE A", "http")]
+    [InlineData("http://\u0401 ENABLE A", "http")]
+    public void TextOutsideTheUrlTerminalLeavesTheSlashesAsCommentTrivia(string program, string identifier)
+    {
+        Assert.Equal(new[] { (TokenKind.Identifier, identifier), (TokenKind.Symbol, ":") }, Pairs(program));
+    }
+
+    [Theory]
+    [InlineData(@"'C:\Reports\GEOCODE Addr, Lat, Lon draft.exe'", TokenKind.File)]
+    [InlineData(@"'C:\a' ENABLE A 'x'", TokenKind.File)]
+    [InlineData(@"C:\x.exe ENABLE A", TokenKind.File)]
+    [InlineData(@"'\'", TokenKind.Invalid)]
+    [InlineData(@"'\x'", TokenKind.File)]
+    [InlineData(@"\", TokenKind.File)]
+    [InlineData(@"\x y", TokenKind.File)]
+    [InlineData(@".\x", TokenKind.File)]
+    [InlineData(@"..\x", TokenKind.File)]
+    [InlineData(@"..\..\x", TokenKind.File)]
+    [InlineData(@"\\srv\x", TokenKind.File)]
+    [InlineData(@"\\", TokenKind.File)]
+    [InlineData(@"'\\'", TokenKind.File)]
+    [InlineData("A:B", TokenKind.File)]
+    [InlineData("a: b", TokenKind.File)]
+    [InlineData("C:", TokenKind.File)]
+    [InlineData("'C:'", TokenKind.File)]
+    [InlineData("a:5", TokenKind.File)]
+    [InlineData("1:2", TokenKind.Time)]
+    [InlineData("C:\\ \u00A0!~", TokenKind.File)]
+    [InlineData("'\\\\x-_1\u009F\u00C0\u00D6\u00D8\u00F6\u00F8\u00FF\u0178\\x'", TokenKind.File)]
+    public void FileTerminalUsesTheLongestGrammarSpan(string source, TokenKind kind)
+    {
+        Assert.Equal(new Token(kind, source, source, 1), Assert.Single(Body(source)));
+    }
+
+    [Theory]
+    [InlineData(@"'C:\a b' ENABLE A", new[] { TokenKind.File, TokenKind.Keyword, TokenKind.Identifier },
+        @"'C:\a b'", "ENABLE", "A")]
+    [InlineData("C:\\x.exe\tENABLE A", new[] { TokenKind.File, TokenKind.Keyword, TokenKind.Identifier },
+        @"C:\x.exe", "ENABLE", "A")]
+    [InlineData("AB:C", new[] { TokenKind.Identifier, TokenKind.Symbol, TokenKind.Identifier }, "AB", ":", "C")]
+    [InlineData("é:x", new[] { TokenKind.Identifier, TokenKind.Symbol, TokenKind.Identifier }, "é", ":", "x")]
+    [InlineData("Ж:x", new[] { TokenKind.Identifier, TokenKind.Symbol, TokenKind.Identifier }, "Ж", ":", "x")]
+    [InlineData("_:x", new[] { TokenKind.Identifier, TokenKind.Symbol, TokenKind.Identifier }, "_", ":", "x")]
+    [InlineData("'C:", new[] { TokenKind.Invalid, TokenKind.File }, "'", "C:")]
+    [InlineData(@"'C:\x é", new[] { TokenKind.Invalid, TokenKind.File, TokenKind.Identifier }, "'", @"C:\x ", "é")]
+    [InlineData("' C:'", new[] { TokenKind.Invalid, TokenKind.File }, "'", "C:'")]
+    [InlineData(@"X = A.\B", new[] { TokenKind.Identifier, TokenKind.Symbol, TokenKind.Identifier, TokenKind.File },
+        "X", "=", "A", @".\B")]
+    [InlineData(@"C:\é", new[] { TokenKind.File, TokenKind.Identifier }, @"C:\", "é")]
+    [InlineData(@"\\srv\é", new[] { TokenKind.File, TokenKind.Identifier }, @"\\srv\", "é")]
+    [InlineData(@"\\×", new[] { TokenKind.File, TokenKind.Invalid }, @"\\", "×")]
+    public void FileTerminalKeepsAdjacentTokensSeparate(string source, TokenKind[] kinds, params string[] texts)
+    {
+        Assert.Equal(kinds.Zip(texts, (kind, text) => new Token(kind, text, text, 1)), Body(source));
+    }
+
+    [Theory]
+    [InlineData("\n", @"C:\a b")]
+    [InlineData("\r", @"'C:\a b'")]
+    [InlineData("\r\n", @"'C:\a b'")]
+    public void FileTerminalDoesNotConsumeLineBreaks(string newline, string file)
+    {
+        Assert.Collection(
+            Lexer.Tokenize(file + newline + "ENABLE A"),
+            token => Assert.Equal(new Token(TokenKind.File, file, file, 1), token),
+            token => Assert.Equal(new Token(TokenKind.Keyword, "ENABLE", "ENABLE", 2), token),
+            token => Assert.Equal(new Token(TokenKind.Identifier, "A", "A", 2), token),
+            token => Assert.Equal(new Token(TokenKind.EndOfInput, string.Empty, string.Empty, 2), token));
+    }
+
+    [Theory]
+    [InlineData(FeverWarning)]
+    [InlineData(" !#~\u009F\u00A0ÀŸЖ")]
+    public void StringLiteralIsOneTokenWithoutItsQuotesAsValue(string content)
+    {
+        string program = $"\"{content}\"";
 
         Token token = Assert.Single(Body(program));
 
         Assert.Equal(TokenKind.String, token.Kind);
         Assert.Equal(program, token.Text);
-        Assert.Equal(FeverWarning, token.Value);
+        Assert.Equal(content, token.Value);
         Assert.Equal(1, token.Line);
+    }
+
+    [Theory]
+    [InlineData('\0')]
+    [InlineData('\t')]
+    [InlineData('\u007F')]
+    [InlineData('\u201C')]
+    public void ClosedStringWithAnInvalidCharacterIsRedactedAndScanningResumes(char character)
+    {
+        Assert.Collection(
+            Body($"\n\"a{character}b\" ENABLE X"),
+            token => Assert.Equal(new Token(TokenKind.Invalid, "\"", "\"", 2), token),
+            token => Assert.Equal(new Token(TokenKind.Keyword, "ENABLE", "ENABLE", 2), token),
+            token => Assert.Equal(new Token(TokenKind.Identifier, "X", "X", 2), token));
     }
 
     [Theory]
@@ -277,6 +392,54 @@ public sealed class LexerTests
     }
 
     [Theory]
+    [InlineData('\u009F')]
+    [InlineData('À')]
+    [InlineData('Ö')]
+    [InlineData('Ø')]
+    [InlineData('ö')]
+    [InlineData('ø')]
+    [InlineData('ÿ')]
+    [InlineData('Ÿ')]
+    [InlineData('Ѐ')]
+    [InlineData('ӿ')]
+    public void ExtendedLettersAreHeadsAndTailsInBothIdentifierForms(char letter)
+    {
+        string name = $"{letter}a{letter}";
+        string bracketed = $"[{name}]";
+
+        Assert.Equal(new Token(TokenKind.Identifier, name, name, 1), Assert.Single(Body(name)));
+        Assert.Equal(new Token(TokenKind.Identifier, bracketed, name, 1), Assert.Single(Body(bracketed)));
+    }
+
+    [Theory]
+    [InlineData('中')]
+    [InlineData('Ω')]
+    [InlineData('\u0663')]
+    [InlineData('\u0301')]
+    [InlineData('\u0500')]
+    [InlineData('×')]
+    [InlineData('÷')]
+    public void CharactersOutsideTheIdentifierSetsAreInvalidInEitherPosition(char character)
+    {
+        string text = character.ToString();
+
+        Assert.Equal(new[] { (TokenKind.Invalid, text), (TokenKind.Identifier, "A") }, Pairs($"{text}A"));
+        Assert.Equal(new[] { (TokenKind.Identifier, "A"), (TokenKind.Invalid, text) }, Pairs($"A{text}"));
+        Assert.Equal(
+            new[]
+            {
+                (TokenKind.Symbol, "["), (TokenKind.Invalid, text), (TokenKind.Identifier, "A"), (TokenKind.Symbol, "]"),
+            },
+            Pairs($"[{text}A]"));
+        Assert.Equal(
+            new[]
+            {
+                (TokenKind.Invalid, "["), (TokenKind.Identifier, "A"), (TokenKind.Invalid, text), (TokenKind.Symbol, "]"),
+            },
+            Pairs($"[A{text}]"));
+    }
+
+    [Theory]
     [InlineData("[Date of Interview]", "Date of Interview")]
     [InlineData("[Sex]", "Sex")]
     [InlineData("[#Code]", "#Code")]
@@ -288,6 +451,35 @@ public sealed class LexerTests
         Assert.Equal(TokenKind.Identifier, token.Kind);
         Assert.Equal(program, token.Text);
         Assert.Equal(name, token.Value);
+    }
+
+    [Theory]
+    [InlineData("\n", 2)]
+    [InlineData("\r", 2)]
+    [InlineData("\r\n", 2)]
+    [InlineData("\v", 0)]
+    [InlineData("\f", 0)]
+    [InlineData("\u00A0", 0)]
+    public void BracketedIdentifierKeepsItsOpeningLineAndAdvancesTheNextToken(string whitespace, int lineBreaks)
+    {
+        string name = $"a{whitespace}b";
+        string bracketed = $"[{name}{whitespace}]";
+
+        Assert.Collection(
+            Lexer.Tokenize($"\n{bracketed} x"),
+            token => Assert.Equal(new Token(TokenKind.Identifier, bracketed, name, 2), token),
+            token => Assert.Equal(new Token(TokenKind.Identifier, "x", "x", 2 + lineBreaks), token),
+            token => Assert.Equal(new Token(TokenKind.EndOfInput, string.Empty, string.Empty, 2 + lineBreaks), token));
+    }
+
+    [Theory]
+    [InlineData("[ a ]")]
+    [InlineData("[\ta]")]
+    public void WhitespaceDirectlyAfterOpeningBracketDoesNotStartAnIdentifier(string program)
+    {
+        Assert.Equal(
+            new[] { (TokenKind.Symbol, "["), (TokenKind.Identifier, "a"), (TokenKind.Symbol, "]") },
+            Pairs(program));
     }
 
     [Fact]
@@ -414,6 +606,59 @@ public sealed class LexerTests
         Assert.Equal(literal, token.Value);
     }
 
+    [Theory]
+    [InlineData("1/2/3", new[] { TokenKind.Date }, "1/2/3")]
+    [InlineData("12-31-201", new[] { TokenKind.Date }, "12-31-201")]
+    [InlineData("1/2/34567", new[] { TokenKind.Date, TokenKind.Number }, "1/2/3456", "7")]
+    [InlineData(
+        "123-4-5",
+        new[] { TokenKind.Number, TokenKind.Symbol, TokenKind.Number, TokenKind.Symbol, TokenKind.Number },
+        "123", "-", "4", "-", "5")]
+    public void DateLiteralsUseGrammarWidths(string program, TokenKind[] kinds, params string[] texts)
+    {
+        IReadOnlyList<Token> tokens = Body(program);
+
+        Assert.Equal(kinds, tokens.Select(token => token.Kind));
+        Assert.Equal(texts, tokens.Select(token => token.Text));
+    }
+
+    [Theory]
+    [InlineData("24:00", new[] { TokenKind.Time }, "24:00")]
+    [InlineData("25:30", new[] { TokenKind.Number, TokenKind.Symbol, TokenKind.Number }, "25", ":", "30")]
+    [InlineData("29:00", new[] { TokenKind.Number, TokenKind.Symbol, TokenKind.Number }, "29", ":", "00")]
+    [InlineData("9:60", new[] { TokenKind.Time, TokenKind.Number }, "9:6", "0")]
+    [InlineData("12:345", new[] { TokenKind.Time, TokenKind.Number }, "12:34", "5")]
+    [InlineData("1:02:60", new[] { TokenKind.Time, TokenKind.Number }, "1:02:6", "0")]
+    [InlineData("1:2", new[] { TokenKind.Time }, "1:2")]
+    [InlineData("07:09:59", new[] { TokenKind.Time }, "07:09:59")]
+    [InlineData("1:", new[] { TokenKind.Number, TokenKind.Symbol }, "1", ":")]
+    [InlineData("1:2:", new[] { TokenKind.Time, TokenKind.Symbol }, "1:2", ":")]
+    public void TimeLiteralsUseTheLongestValidPrefix(string program, TokenKind[] kinds, params string[] texts)
+    {
+        IReadOnlyList<Token> tokens = Body(program);
+
+        Assert.Equal(kinds, tokens.Select(token => token.Kind));
+        Assert.Equal(texts, tokens.Select(token => token.Text));
+    }
+
+    [Theory]
+    [InlineData("#1A", new[] { TokenKind.Number }, "#1A")]
+    [InlineData("#1a2B", new[] { TokenKind.Number }, "#1a2B")]
+    [InlineData("#0F9f", new[] { TokenKind.Number }, "#0F9f")]
+    [InlineData("#1a2", new[] { TokenKind.Number, TokenKind.Number }, "#1a", "2")]
+    [InlineData("#1F2G", new[] { TokenKind.Number, TokenKind.Number, TokenKind.Identifier }, "#1F", "2", "G")]
+    [InlineData("#A", new[] { TokenKind.Invalid, TokenKind.Identifier }, "#", "A")]
+    [InlineData("#11", new[] { TokenKind.Invalid, TokenKind.Number }, "#", "11")]
+    [InlineData("#1G", new[] { TokenKind.Invalid, TokenKind.Number, TokenKind.Identifier }, "#", "1", "G")]
+    [InlineData("#", new[] { TokenKind.Invalid }, "#")]
+    public void HexLiteralsRequireCompleteDigitLetterPairs(string program, TokenKind[] kinds, params string[] texts)
+    {
+        IReadOnlyList<Token> tokens = Body(program);
+
+        Assert.Equal(kinds, tokens.Select(token => token.Kind));
+        Assert.Equal(texts, tokens.Select(token => token.Text));
+    }
+
     [Fact]
     public void LiteralsOutsideTheSubsetReachTheParserAsReportableTokens()
     {
@@ -526,6 +771,7 @@ public sealed class LexerTests
     [InlineData("", 1)]
     [InlineData("   \n\t", 2)]
     [InlineData("\r\n\r\n", 3)]
+    [InlineData("\v\f\u00A0\u2028\u2029", 1)]
     public void BlankProgramsHoldOnlyEndOfInputOnTheLastLine(string? program, int line)
     {
         Token token = Assert.Single(Lexer.Tokenize(program));
@@ -561,12 +807,36 @@ public sealed class LexerTests
             Pairs("~ ` \u00AC \u00A7"));
     }
 
-    [Fact]
-    public void UnclosedBracketIsReportedAndTheNameStillLexes()
+    [Theory]
+    [InlineData("\u0085")]
+    [InlineData("\u1680")]
+    [InlineData("\u2000")]
+    [InlineData("\u200A")]
+    [InlineData("\u3000")]
+    public void OtherUnicodeWhitespaceIsInvalidRatherThanTrivia(string whitespace)
     {
         Assert.Equal(
-            new[] { (TokenKind.Invalid, "["), (TokenKind.Identifier, "unclosed") },
-            Pairs("[unclosed"));
+            new[] { (TokenKind.Identifier, "A"), (TokenKind.Invalid, whitespace), (TokenKind.Identifier, "B") },
+            Pairs($"A{whitespace}B"));
+        Assert.Equal(
+            new[]
+            {
+                (TokenKind.Invalid, "["), (TokenKind.Identifier, "A"), (TokenKind.Invalid, whitespace),
+                (TokenKind.Identifier, "B"), (TokenKind.Symbol, "]"),
+            },
+            Pairs($"[A{whitespace}B]"));
+    }
+
+    [Theory]
+    [InlineData(" ", 1)]
+    [InlineData("\r\n", 2)]
+    public void UnclosedBracketIsReportedAndTheNameStillLexes(string separator, int line)
+    {
+        Assert.Collection(
+            Body($"[unclosed{separator}x"),
+            token => Assert.Equal(new Token(TokenKind.Invalid, "[", "[", 1), token),
+            token => Assert.Equal(new Token(TokenKind.Identifier, "unclosed", "unclosed", 1), token),
+            token => Assert.Equal(new Token(TokenKind.Identifier, "x", "x", line), token));
     }
 
     [Fact]

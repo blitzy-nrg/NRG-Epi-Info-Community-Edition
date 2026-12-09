@@ -500,6 +500,80 @@ public sealed class EvaluatorTests
     // NOT, AND and IF/ELSE.
     // ---------------------------------------------------------------------------------------------------------
 
+    [Theory]
+    [InlineData(65, false)]
+    [InlineData(65, true)]
+    [InlineData(500, false)]
+    [InlineData(500, true)]
+    [InlineData(1_000, false)]
+    [InlineData(1_000, true)]
+    [InlineData(20_000, false)]
+    [InlineData(20_000, true)]
+    [InlineData(150_000, true)]
+    public void DeepIfsAndYearsRunOnDefaultAndSmallStacks(int depth, bool smallStack)
+    {
+        string body = "ENABLE First "
+            + NestingTestStack.Repeat("IF A = \"1\" THEN ", depth)
+            + "ASSIGN Result = " + NestingTestStack.Repeat("YEARS(", depth) + "Start"
+            + NestingTestStack.Repeat(", Finish)", depth)
+            + " ENABLE Inner ELSE ASSIGN Result = " + NestingTestStack.Repeat("EPIWEEK(", depth) + "(.)"
+            + new string(')', depth) + " END-IF ENABLE Parent "
+            + NestingTestStack.Repeat("END-IF ", depth - 1) + "ENABLE Last";
+
+        NestingTestStack.Run(smallStack, () =>
+        {
+            FieldEventResponse response = Run(body,
+                ("A", "1"), ("Start", new DateTime(2000, 1, 1)), ("Finish", new DateTime(2020, 1, 1)),
+                ("Result", 123), ("First", null), ("Inner", null), ("Parent", null), ("Last", null));
+
+            Assert.Empty(response.Diagnostics);
+            Assert.Equal(new[] { "First", "Inner", "Parent", "Last" }, response.Enabled);
+            KeyValuePair<string, object?> assignment = Assert.Single(response.Assigned);
+            Assert.Equal("Result", assignment.Key);
+            // The innermost YEARS returns a number; every enclosing YEARS therefore returns null.
+            Assert.Null(assignment.Value);
+        });
+    }
+
+    [Theory]
+    [InlineData(65, false)]
+    [InlineData(65, true)]
+    [InlineData(1_000, false)]
+    [InlineData(1_000, true)]
+    [InlineData(20_000, false)]
+    [InlineData(20_000, true)]
+    [InlineData(150_000, true)]
+    public void RuntimeErrorInDeepEpiWeekCallsRetainsItsDiagnosticAndSurroundingEffects(int depth, bool smallStack)
+    {
+        string body = Lines("ENABLE First",
+            "ASSIGN Result = " + NestingTestStack.Repeat("EPIWEEK(", depth) + "(.)" + new string(')', depth),
+            "ENABLE Last");
+
+        NestingTestStack.Run(smallStack, () =>
+        {
+            FieldEventResponse response = Run(body, ("Result", 123), ("First", null), ("Last", null));
+
+            Assert.Equal(new[] { "First", "Last" }, response.Enabled);
+            Assert.Empty(response.Assigned);
+            Assert.Equal(
+                new Diagnostic(DiagnosticSeverity.Error, FormName, BodyLine(2), "EPIWEEK",
+                    "EPIWEEK needs a date; the statement was skipped."),
+                Assert.Single(response.Diagnostics));
+        });
+    }
+
+    [Theory]
+    [InlineData("UnknownFirst", "ASSIGN", "Field UnknownFirst is not on this form; the statement was skipped.")]
+    [InlineData("(.)", "EPIWEEK", "EPIWEEK needs a date; the statement was skipped.")]
+    public void YearsEvaluatesItsFirstArgumentBeforeItsSecond(string first, string command, string message)
+    {
+        FieldEventResponse response = Run($"ASSIGN X = YEARS({first}, EPIWEEK((.)))", ("X", null));
+
+        Assert.Empty(response.Assigned);
+        Assert.Equal(new Diagnostic(DiagnosticSeverity.Error, FormName, BodyLine(1), command, message),
+            Assert.Single(response.Diagnostics));
+    }
+
     /// <summary><c>NOT</c> negates its comparison; a missing value is not "1", so its negation holds.</summary>
     [Theory]
     [InlineData("2", true)]

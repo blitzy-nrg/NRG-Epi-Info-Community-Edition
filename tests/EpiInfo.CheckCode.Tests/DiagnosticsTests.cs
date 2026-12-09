@@ -6,7 +6,7 @@ namespace EpiInfo.CheckCode.Tests;
 /// <summary>
 /// Tests of the diagnostics the check-code interpreter reports through its public surface. <c>Analyze</c> reports
 /// every info and warning of the whole program, <c>Run</c> reports only the warnings of the sections it executes, one
-/// info per <c>GEOCODE</c> it skips there and every runtime error, and <c>ListBlocks</c> indexes the non-empty
+/// info per <c>GEOCODE</c> it skips there and every runtime error, and <c>ListBlocks</c> indexes accepted declared
 /// sections. Every diagnostic carries the form, the 1-based line and the command, so no construct is ever silently
 /// ignored, and no message or command ever carries a field value. Every case is database-free.
 /// </summary>
@@ -203,6 +203,12 @@ public sealed class DiagnosticsTests
         { $"ASSIGN Other = \"{ValueSentinel}\" & \"b\"", "&", "& is not supported; the statement was skipped." },
         { "ASSIGN Other = ROUND(Sex)", "ROUND", "ROUND is not supported; the statement was skipped." },
         { "ASSIGN = Sex", "=", "Unsupported syntax near '='." },
+        { "ASSIGN Other = 6.125e1", "number literal", "number literal is not supported; the statement was skipped." },
+        { "ASSIGN Other = 2/3/1978", "date literal", "date literal is not supported; the statement was skipped." },
+        { "ASSIGN Other = 8:45:12", "time literal", "time literal is not supported; the statement was skipped." },
+        { "ASSIGN Other = 'q'", "character literal", "character literal is not supported; the statement was skipped." },
+        { $"ASSIGN Other = http://example.test/{ValueSentinel}", "URL", "URL is not supported; the statement was skipped." },
+        { $"ASSIGN Other = \"{ValueSentinel}", "string literal", "Unsupported syntax near 'string literal'." },
     };
 
     public static TheoryData<string, string, int> GeocodePrograms => new()
@@ -275,6 +281,99 @@ public sealed class DiagnosticsTests
         Assert.Equal(
             new[] { new CheckCodeBlock("A", "After", 2), new CheckCodeBlock("GetCoordinates", "Click", 7) },
             concrete.ListBlocks(MixedProgram));
+    }
+
+    [Theory]
+    [InlineData("Field T\nAfter\nIF A > \"1\" THEN\nGEOCODE Addr, Lat, Lon\nEND-IF\nEnd-After\nEnd-Field", 4)]
+    [InlineData("Field T\nAfter\nALWAYS\nGEOCODE Addr, Lat, Lon\nEND\nEnd-After\nEnd-Field", 4)]
+    [InlineData("Page P\nAfter\nGEOCODE Addr, Lat, Lon\nEnd-After\nEnd-Page", 3)]
+    [InlineData("Field T\nAfter ENABLE A End-After\nAfter\nGEOCODE Addr, Lat, Lon\nEnd-After\nEnd-Field", 4)]
+    [InlineData("Field 123\nAfter\nGEOCODE Addr, Lat, Lon\nEnd-After\nEnd-Field", 3)]
+    [InlineData("GEOCODE Addr, Lat, Lon", 1)]
+    public void AnalyzeReportsGeocodeInSkippedSource(string program, int line)
+    {
+        IReadOnlyList<Diagnostic> analysed = Interpreter.Analyze(Synthetic, program);
+
+        Assert.Equal(
+            new[] { new Diagnostic(DiagnosticSeverity.Info, Synthetic, line, "GEOCODE", GeocodeInfo) },
+            analysed.Where(diagnostic => diagnostic.Severity == DiagnosticSeverity.Info));
+    }
+
+    [Theory]
+    [InlineData("GEOCODE Addr Lat Lon")]
+    [InlineData("GEOCODE Addr, Lat, Lon & X")]
+    [InlineData("GEOCODE Addr.Part, Lat, Lon")]
+    [InlineData("// GEOCODE Addr, Lat, Lon")]
+    [InlineData("DIALOG \"GEOCODE Addr, Lat, Lon\"")]
+    public void AnalyzeDoesNotReportGeocodeInfoForMalformedStatementsOrNonKeywords(string source)
+    {
+        string program = Lines("Page P", "After", source, "End-After", "End-Page");
+
+        Assert.DoesNotContain(
+            Interpreter.Analyze(Synthetic, program), diagnostic => diagnostic.Severity == DiagnosticSeverity.Info);
+    }
+
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public void ExecuteFileTextIsNotAGeocodeStatement(bool inPage, bool quoted)
+    {
+        const string path = @"C:\Reports\GEOCODE Addr, Lat, Lon draft.exe";
+        string execute = quoted ? $"EXECUTE '{path}'" : $"EXECUTE {path}";
+        string program = inPage
+            ? Lines("Page P", "Before", execute, "End-Before", "End-Page")
+            : Lines("Field T", "After", execute, "End-After", "End-Field");
+        Diagnostic expected = inPage
+            ? new(DiagnosticSeverity.Warning, Synthetic, 1, "PAGE", "Page blocks are not run.")
+            : new(DiagnosticSeverity.Warning, Synthetic, 3, "EXECUTE", "Command EXECUTE is not supported and was skipped.");
+
+        Assert.Equal(expected, Assert.Single(Interpreter.Analyze(Synthetic, program)));
+        FieldEventResponse response = Interpreter.Run(Synthetic, program, "FieldAfter", "T", Values(("T", null)));
+        if (inPage)
+        {
+            Assert.Empty(response.Diagnostics);
+        }
+        else
+        {
+            Assert.Equal(expected, Assert.Single(response.Diagnostics));
+        }
+    }
+
+    [Fact]
+    public void AnalyzeCountsGeocodesOnTheSameLineSeparatelyAndKeepsLineOrder()
+    {
+        string program = Lines(
+            "GEOCODE Addr, Lat, Lon",
+            "Field T",
+            "After",
+            "geocode Addr, Lat, Lon ALWAYS GEOCODE Addr, Lat, Lon END",
+            "End-After",
+            "End-Field");
+
+        IReadOnlyList<Diagnostic> analysed = Interpreter.Analyze(Synthetic, program);
+
+        Assert.Equal(analysed.OrderBy(diagnostic => diagnostic.Line), analysed);
+        Assert.Equal(
+            new int?[] { 1, 4, 4 },
+            analysed.Where(diagnostic => diagnostic.Severity == DiagnosticSeverity.Info).Select(diagnostic => diagnostic.Line));
+    }
+
+    [Fact]
+    public void RunDoesNotReportGeocodeFromTheSkippedBranchOfAnUnsupportedIf()
+    {
+        string program = Lines(
+            "Field T", "After", "IF A > \"1\" THEN", "GEOCODE Addr, Lat, Lon", "END-IF", "ENABLE A",
+            "End-After", "End-Field");
+
+        FieldEventResponse response = Interpreter.Run(Synthetic, program, "FieldAfter", "T", Values(("A", "2")));
+
+        Assert.Equal(new[] { "A" }, response.Enabled);
+        Diagnostic warning = Assert.Single(response.Diagnostics);
+        Assert.Equal(
+            new Diagnostic(DiagnosticSeverity.Warning, Synthetic, 3, ">", "> is not supported; the IF statement was skipped."),
+            warning);
     }
 
     [Theory]
@@ -362,6 +461,9 @@ public sealed class DiagnosticsTests
 
         Assert.Equal(
             new[] { new Diagnostic(DiagnosticSeverity.Info, form, line, "GEOCODE", GeocodeInfo) },
+            response.Diagnostics);
+        Assert.Equal(
+            Interpreter.Analyze(form, program).Where(diagnostic => diagnostic.Severity == DiagnosticSeverity.Info),
             response.Diagnostics);
         AssertNoEffect(response);
         AssertCarryNoValue(response.Diagnostics);
@@ -491,23 +593,38 @@ public sealed class DiagnosticsTests
             concrete.ListBlocks(program));
     }
 
-    [Fact]
-    public void ListBlocksLeavesOutEmptySections()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ListBlocksIncludesExplicitEmptyAndCommentOnlySections(bool multiLine)
     {
-        string program = Lines(
+        string program = string.Join(
+            multiLine ? "\n" : " ",
             "Field Sex",
-            "\tBefore",
-            "\tEnd-Before",
-            "\tAfter",
-            "\t\tENABLE Pregnant",
-            "\tEnd-After",
+            "Before",
+            "End-Before",
+            "After",
+            "ENABLE Pregnant",
+            "End-After",
             "End-Field",
-            "Field LastName",
-            "\tClick",
-            "\tEnd-Click",
-            "End-Field");
+            "Field GetCoordinates",
+            "Click",
+            "/* no code yet */",
+            "End-Click",
+            "End-Field",
+            "Field LastName End-Field");
 
-        Assert.Equal(new[] { new CheckCodeBlock("Sex", "After", 4) }, concrete.ListBlocks(program));
+        Assert.Empty(Interpreter.Analyze(Synthetic, program));
+        AssertNoEffectAndNoDiagnostic(Interpreter.Run(Synthetic, program, "FieldBefore", "Sex", Values()));
+        AssertNoEffectAndNoDiagnostic(Interpreter.Run(Synthetic, program, "FieldClick", "GetCoordinates", Values()));
+        Assert.Equal(
+            new[]
+            {
+                new CheckCodeBlock("Sex", "Before", multiLine ? 2 : 1),
+                new CheckCodeBlock("Sex", "After", multiLine ? 4 : 1),
+                new CheckCodeBlock("GetCoordinates", "Click", multiLine ? 9 : 1),
+            },
+            concrete.ListBlocks(program));
     }
 
     private static string Lines(params string[] lines) => string.Join("\n", lines);

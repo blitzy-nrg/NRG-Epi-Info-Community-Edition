@@ -70,7 +70,8 @@ public sealed class CheckCodeRuntimeException : Exception
 /// <para>
 /// Every statement runs on its own. A <see cref="CheckCodeRuntimeException"/> or any other failure while it runs
 /// becomes an <see cref="DiagnosticSeverity.Error"/> diagnostic on its line, the statement leaves no effect, and the
-/// effects of earlier statements are kept.
+/// effects of earlier statements are kept. Explicit stacks track pending branch statements and function arguments
+/// without growing the call stack for nested constructs.
 /// </para>
 /// </remarks>
 public static class Evaluator
@@ -81,11 +82,9 @@ public static class Evaluator
     private const string ClearKeyword = "CLEAR";
     private const string AssignKeyword = "ASSIGN";
     private const string DialogKeyword = "DIALOG";
-    private const string GeocodeKeyword = "GEOCODE";
     private const string YearsFunction = "YEARS";
     private const string EpiWeekFunction = "EPIWEEK";
 
-    private const string GeocodeSkippedMessage = "GEOCODE is not run; the statement was skipped.";
     private const string StatementFailedMessage = "The statement could not be evaluated; the statement was skipped.";
     private const string YearsFailedMessage = "YEARS could not be evaluated; the statement was skipped.";
     private const string EpiWeekNeedsDateMessage = "EPIWEEK needs a date; the statement was skipped.";
@@ -282,13 +281,13 @@ public static class Evaluator
         ClearStatement => ClearKeyword,
         AssignStatement => AssignKeyword,
         DialogStatement => DialogKeyword,
-        GeocodeStatement => GeocodeKeyword,
+        GeocodeStatement => GeocodeSkipDiagnostic.Keyword,
         _ => throw UnknownNode(statement),
     };
 
     private static bool IsGeocodeInfo(SourceDiagnostic diagnostic) =>
-        diagnostic.Severity == DiagnosticSeverity.Info
-        && string.Equals(diagnostic.Command, GeocodeKeyword, StringComparison.OrdinalIgnoreCase);
+        diagnostic.Severity == GeocodeSkipDiagnostic.Severity
+        && string.Equals(diagnostic.Command, GeocodeSkipDiagnostic.Keyword, StringComparison.OrdinalIgnoreCase);
 
     private static NotSupportedException UnknownNode(object? node) =>
         new($"The evaluator does not support the syntax node {node?.GetType().Name ?? "null"}.");
@@ -323,19 +322,35 @@ public static class Evaluator
                 }
             }
 
-            foreach (Statement statement in section.Statements)
+            var pending = new Stack<(IReadOnlyList<Statement> Statements, int Index)>();
+            pending.Push((section.Statements, 0));
+            while (pending.TryPop(out var work))
             {
-                Execute(statement);
+                for (int i = work.Index; i < work.Statements.Count; i++)
+                {
+                    IReadOnlyList<Statement>? branch = Execute(work.Statements[i]);
+                    if (branch is { Count: > 0 })
+                    {
+                        if (i + 1 < work.Statements.Count)
+                        {
+                            pending.Push((work.Statements, i + 1));
+                        }
+
+                        pending.Push((branch, 0));
+                        break;
+                    }
+                }
             }
         }
 
         public FieldEventResponse ToResponse() => effects.ToResponse(diagnostics);
 
         /// <summary>
-        /// Runs one statement. Each handler resolves and evaluates everything it needs before it records an effect
-        /// or changes a working value, so a statement that fails leaves nothing behind.
+        /// Runs one statement or, for an <c>IF</c>, evaluates the condition and returns the chosen branch.
+        /// Each handler resolves and evaluates everything it needs before it records an effect or changes a
+        /// working value, so a statement that fails leaves nothing behind.
         /// </summary>
-        private void Execute(Statement statement)
+        private IReadOnlyList<Statement>? Execute(Statement statement)
         {
             string keyword = KeywordOf(statement);
             try
@@ -343,8 +358,7 @@ public static class Evaluator
                 switch (statement)
                 {
                     case IfStatement ifStatement:
-                        ExecuteIf(ifStatement);
-                        break;
+                        return Holds(ifStatement.Condition) ? ifStatement.Then : ifStatement.Else;
                     case EnableStatement enable:
                         foreach (string name in ResolveNames(enable.Fields))
                         {
@@ -370,8 +384,7 @@ public static class Evaluator
                         break;
                     case GeocodeStatement geocode:
                         // GEOCODE needs an external service; its fields are not resolved and nothing changes.
-                        diagnostics.Add(new Diagnostic(
-                            DiagnosticSeverity.Info, formName, geocode.Line, GeocodeKeyword, GeocodeSkippedMessage));
+                        diagnostics.Add(GeocodeSkipDiagnostic.Create(geocode.Line).ToDiagnostic(formName));
                         break;
                 }
             }
@@ -386,19 +399,8 @@ public static class Evaluator
                 // The exception's own message can quote values, so a fixed sentence is reported instead.
                 AddError(statement.Line, keyword, StatementFailedMessage);
             }
-        }
 
-        /// <summary>
-        /// Evaluates the whole condition, then runs one branch. A failure in the condition skips the whole IF; a
-        /// failure inside a branch skips only that inner statement.
-        /// </summary>
-        private void ExecuteIf(IfStatement statement)
-        {
-            IReadOnlyList<Statement> branch = Holds(statement.Condition) ? statement.Then : statement.Else;
-            foreach (Statement inner in branch)
-            {
-                Execute(inner);
-            }
+            return null;
         }
 
         /// <summary>
@@ -445,23 +447,64 @@ public static class Evaluator
                 ? slot
                 : throw new CheckCodeRuntimeException($"Field {name} is not on this form; the statement was skipped.");
 
-        /// <summary>The value of an expression, reading the working values as earlier statements left them.</summary>
-        private object? Evaluate(Expr expression) => expression switch
+        /// <summary>
+        /// Reads working values as earlier statements left them and reduces nested calls in argument order.
+        /// </summary>
+        private object? Evaluate(Expr expression)
         {
-            IdentifierRef reference => Resolve(reference.Name).Value,
-            StringLiteral literal => literal.Value,
-            MissingLiteral => null,
-            FalseLiteral => false,
-            YearsCall years => EvaluateYears(years),
-            EpiWeekCall epiWeek => EvaluateEpiWeek(epiWeek),
-            _ => throw UnknownNode(expression),
-        };
+            Stack<(Expr Call, bool HasFirst, object? First)>? calls = null;
+            while (true)
+            {
+                switch (expression)
+                {
+                    case YearsCall years:
+                        (calls ??= new()).Push((years, false, null));
+                        expression = years.First;
+                        continue;
+                    case EpiWeekCall epiWeek:
+                        (calls ??= new()).Push((epiWeek, false, null));
+                        expression = epiWeek.Date;
+                        continue;
+                }
+
+                object? value = expression switch
+                {
+                    IdentifierRef reference => Resolve(reference.Name).Value,
+                    StringLiteral literal => literal.Value,
+                    MissingLiteral => null,
+                    FalseLiteral => false,
+                    _ => throw UnknownNode(expression),
+                };
+
+                while (true)
+                {
+                    if (calls is null || !calls.TryPop(out var frame))
+                    {
+                        return value;
+                    }
+
+                    if (frame.Call is EpiWeekCall epiWeek)
+                    {
+                        value = EvaluateEpiWeek(value, epiWeek.SecondArgument);
+                    }
+                    else if (frame.HasFirst)
+                    {
+                        value = EvaluateYears(frame.First, value);
+                    }
+                    else
+                    {
+                        // A null first argument is still a value; the second argument must also be evaluated.
+                        calls.Push((frame.Call, true, value));
+                        expression = ((YearsCall)frame.Call).Second;
+                        break;
+                    }
+                }
+            }
+        }
 
         /// <summary><c>YEARS(a, b)</c>: null unless both arguments are dates; a null result is a value.</summary>
-        private object? EvaluateYears(YearsCall call)
+        private static object? EvaluateYears(object? first, object? second)
         {
-            object? first = Evaluate(call.First);
-            object? second = Evaluate(call.Second);
             try
             {
                 return Years.Compute(first, second);
@@ -476,9 +519,8 @@ public static class Evaluator
         /// <c>EPIWEEK(d [, n])</c>. A missing date is a runtime error: legacy reused the previous call's date or
         /// threw, which a stateless evaluator cannot reproduce.
         /// </summary>
-        private object? EvaluateEpiWeek(EpiWeekCall call)
+        private static object? EvaluateEpiWeek(object? date, double? secondArgument)
         {
-            object? date = Evaluate(call.Date);
             if (date is null)
             {
                 throw new CheckCodeRuntimeException(EpiWeekNeedsDateMessage, EpiWeekFunction);
@@ -486,7 +528,7 @@ public static class Evaluator
 
             try
             {
-                return EpiWeek.Compute(date, call.SecondArgument);
+                return EpiWeek.Compute(date, secondArgument);
             }
             catch (Exception exception)
             {

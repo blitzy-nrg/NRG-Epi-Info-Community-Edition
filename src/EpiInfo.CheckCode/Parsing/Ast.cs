@@ -2,12 +2,20 @@ using EpiInfo.Domain.Contracts;
 
 namespace EpiInfo.CheckCode.Parsing;
 
-// The syntax tree of the check-code subset. Every node is a positional record whose list members are handed in
-// as arrays or read-only wrappers and never changed afterwards, so one parsed tree can be cached by program text
-// and shared by concurrent runs: evaluation state always lives outside the tree.
+// The syntax tree of the check-code subset. Nodes take read-only snapshots of their input lists and expose them
+// through get-only properties, so a tree can be shared by concurrent runs. Evaluation state lives outside the tree.
 //
 // Record equality compares IReadOnlyList<T> members by reference, not element by element, so two nodes parsed
 // from the same text are not equal as wholes. Compare their members instead.
+
+internal static class SyntaxCollection
+{
+    internal static IReadOnlyList<T> Snapshot<T>(IReadOnlyList<T> source, string parameterName)
+    {
+        ArgumentNullException.ThrowIfNull(source, parameterName);
+        return source.Count == 0 ? Array.Empty<T>() : Array.AsReadOnly(source.ToArray());
+    }
+}
 
 /// <summary>
 /// A parse finding that does not yet name its form, so a parsed (and cached) tree never depends on the form it is
@@ -96,7 +104,11 @@ public sealed record Comparison(Expr Left, Expr Right, bool Negated, int Line);
 /// The comparisons in source order; at least one. The condition holds when all of them hold.
 /// </param>
 /// <param name="Line">The line of the condition's first token.</param>
-public sealed record Condition(IReadOnlyList<Comparison> Terms, int Line);
+public sealed record Condition(IReadOnlyList<Comparison> Terms, int Line)
+{
+    /// <summary>The comparisons in source order.</summary>
+    public IReadOnlyList<Comparison> Terms { get; } = SyntaxCollection.Snapshot(Terms, nameof(Terms));
+}
 
 /// <summary>A statement of the subset, executed in source order within its section.</summary>
 /// <param name="Line">The 1-based line of the statement's keyword.</param>
@@ -114,26 +126,45 @@ public sealed record IfStatement(
     Condition Condition,
     IReadOnlyList<Statement> Then,
     IReadOnlyList<Statement> Else,
-    int Line) : Statement(Line);
+    int Line) : Statement(Line)
+{
+    /// <summary>The statements run when the condition holds.</summary>
+    public IReadOnlyList<Statement> Then { get; } = SyntaxCollection.Snapshot(Then, nameof(Then));
+
+    /// <summary>The statements run otherwise; empty when there is no <c>ELSE</c>.</summary>
+    public IReadOnlyList<Statement> Else { get; } = SyntaxCollection.Snapshot(Else, nameof(Else));
+}
 
 /// <summary><c>ENABLE idList</c>: grammar <c>&lt;Enable_Statement&gt;</c> (L423) without the <c>*</c> forms.</summary>
 /// <param name="Fields">The field names as written, without brackets, in source order; at least one.</param>
 /// <param name="Line">The line of <c>ENABLE</c>.</param>
-public sealed record EnableStatement(IReadOnlyList<string> Fields, int Line) : Statement(Line);
+public sealed record EnableStatement(IReadOnlyList<string> Fields, int Line) : Statement(Line)
+{
+    /// <summary>The field names as written, without brackets, in source order.</summary>
+    public IReadOnlyList<string> Fields { get; } = SyntaxCollection.Snapshot(Fields, nameof(Fields));
+}
 
 /// <summary>
 /// <c>DISABLE idList</c>: grammar <c>&lt;Disable_Statement&gt;</c> (L425) without the <c>*</c> forms.
 /// </summary>
 /// <param name="Fields">The field names as written, without brackets, in source order; at least one.</param>
 /// <param name="Line">The line of <c>DISABLE</c>.</param>
-public sealed record DisableStatement(IReadOnlyList<string> Fields, int Line) : Statement(Line);
+public sealed record DisableStatement(IReadOnlyList<string> Fields, int Line) : Statement(Line)
+{
+    /// <summary>The field names as written, without brackets, in source order.</summary>
+    public IReadOnlyList<string> Fields { get; } = SyntaxCollection.Snapshot(Fields, nameof(Fields));
+}
 
 /// <summary>
 /// <c>CLEAR idList</c>: grammar <c>&lt;Clear_Statement&gt;</c> (L301) over <c>&lt;IdentifierList&gt;</c> (L168).
 /// </summary>
 /// <param name="Fields">The field names as written, without brackets, in source order; at least one.</param>
 /// <param name="Line">The line of <c>CLEAR</c>.</param>
-public sealed record ClearStatement(IReadOnlyList<string> Fields, int Line) : Statement(Line);
+public sealed record ClearStatement(IReadOnlyList<string> Fields, int Line) : Statement(Line)
+{
+    /// <summary>The field names as written, without brackets, in source order.</summary>
+    public IReadOnlyList<string> Fields { get; } = SyntaxCollection.Snapshot(Fields, nameof(Fields));
+}
 
 /// <summary>
 /// <c>ASSIGN id = value</c>: grammar <c>&lt;Assign_Statement&gt;</c> (L281) with the expression restricted to one
@@ -163,6 +194,16 @@ public sealed record DialogStatement(string Message, string? Title, int Line) : 
 /// <param name="Line">The line of <c>GEOCODE</c>.</param>
 public sealed record GeocodeStatement(string Address, string Latitude, string Longitude, int Line) : Statement(Line);
 
+/// <summary>The diagnostic shared by program analysis and execution when a GEOCODE statement is not run.</summary>
+internal static class GeocodeSkipDiagnostic
+{
+    public const string Keyword = "GEOCODE";
+    public const DiagnosticSeverity Severity = DiagnosticSeverity.Info;
+    private const string Message = Keyword + " is not run; the statement was skipped.";
+
+    public static SourceDiagnostic Create(int line) => new(Severity, line, Keyword, Message);
+}
+
 /// <summary>
 /// One event section of a field block: grammar <c>&lt;Begin_Before_statement&gt;</c>,
 /// <c>&lt;Begin_After_statement&gt;</c> or <c>&lt;Begin_Click_statement&gt;</c> (L620-622).
@@ -182,7 +223,14 @@ public sealed record EventSection(
     int Line,
     IReadOnlyList<Statement> Statements,
     IReadOnlyList<SourceDiagnostic> Warnings,
-    bool IsEmpty);
+    bool IsEmpty)
+{
+    /// <summary>The statements that parsed, in source order.</summary>
+    public IReadOnlyList<Statement> Statements { get; } = SyntaxCollection.Snapshot(Statements, nameof(Statements));
+
+    /// <summary>The section's parse warnings, ordered by line with ties in raise order.</summary>
+    public IReadOnlyList<SourceDiagnostic> Warnings { get; } = SyntaxCollection.Snapshot(Warnings, nameof(Warnings));
+}
 
 /// <summary>
 /// <c>FIELD id [BEFORE ... END-BEFORE] [AFTER ... END-AFTER] [CLICK ... END-CLICK] END-FIELD</c>: grammar
