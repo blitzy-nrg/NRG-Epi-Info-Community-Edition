@@ -35,38 +35,100 @@ const PAIRS: readonly (readonly [ColorToken, ColorToken])[] = [
 // WCAG 2.x level AA for normal text.
 const MIN_RATIO = 4.5;
 
-const COMMENT = /\/\*[\s\S]*?\*\//g;
-const DARK_QUERY = /@media\s*\(\s*prefers-color-scheme\s*:\s*dark\s*\)/;
-const ROOT_BLOCK = /:root\s*\{([^}]*)\}/;
+const DARK_QUERY = /^@media\s*\(\s*prefers-color-scheme\s*:\s*dark\s*\)/;
+// Keep comments, strings and escapes intact so their punctuation is not a rule boundary.
+const RULE_TOKENS = /\/\*.*?(?:\*\/|$)|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\\.|[{}();[\]]/gs;
+const BLOCK_END: ReadonlyMap<string, string> = new Map([['{', '}'], ['(', ')'], ['[', ']']]);
 const DECLARATION = /--([a-z0-9-]+)\s*:\s*([^;]+);/gi;
 // Neither "#(" nor "#[" is followed by a hex digit, so the hex scan passes this line.
 const HEX_COLOR = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i;
 
-function readRootBlock(source: string, palette: PaletteName): Palette {
-  const block = ROOT_BLOCK.exec(source);
-  if (block === null) {
-    throw new Error(`tokens.css has no :root block for the ${palette} palette`);
+type TopLevelRule = {
+  prelude: string;
+  preludeStart: number;
+  openBrace?: number;
+  closeBrace?: number;
+};
+
+// Keep blockless and unfinished preludes so the palette reader can report them.
+function* topLevelRules(source: string): Generator<TopLevelRule, void, undefined> {
+  const blockEnds: string[] = [];
+  let preludeStart = 0;
+  let openBrace: number | undefined;
+  for (const { 0: token, index } of source.matchAll(RULE_TOKENS)) {
+    const blockEnd = BLOCK_END.get(token);
+    if (blockEnd !== undefined) {
+      if (blockEnds.length === 0 && token === '{') {
+        openBrace = index;
+      }
+      blockEnds.push(blockEnd);
+    } else if (token === blockEnds.at(-1)) {
+      blockEnds.pop();
+      if (blockEnds.length === 0 && openBrace !== undefined) {
+        yield {
+          prelude: source.slice(preludeStart, openBrace).trim(),
+          preludeStart,
+          openBrace,
+          closeBrace: index,
+        };
+        preludeStart = index + 1;
+        openBrace = undefined;
+      }
+    } else if (token === ';' && blockEnds.length === 0) {
+      yield { prelude: source.slice(preludeStart, index).trim(), preludeStart };
+      preludeStart = index + 1;
+    }
   }
-  const tokens = new Map<string, string>();
-  // A later declaration of the same property wins, as in the cascade.
-  for (const declaration of block[1].matchAll(DECLARATION)) {
-    tokens.set(declaration[1], declaration[2].trim());
+
+  const prelude = source.slice(preludeStart, openBrace).trim();
+  if (prelude !== '') {
+    yield { prelude, preludeStart, openBrace };
   }
-  return tokens;
 }
 
-// The light palette is the first :root block before the dark media query; the
-// dark palette is the first :root block inside it.
-function readPalettes(css: string): Readonly<Record<PaletteName, Palette>> {
-  const source = css.replace(COMMENT, '');
-  const darkStart = source.search(DARK_QUERY);
-  if (darkStart < 0) {
-    throw new Error('tokens.css has no prefers-color-scheme: dark block');
+// Read declarations from the first complete top-level :root block in this scope.
+function readRootBlock(source: string, palette: PaletteName): Palette {
+  for (const { prelude, openBrace, closeBrace } of topLevelRules(source)) {
+    if (prelude !== ':root' || openBrace === undefined || closeBrace === undefined) {
+      continue;
+    }
+    const block = source.slice(openBrace + 1, closeBrace);
+    const tokens = new Map<string, string>();
+    // A later declaration of the same property wins, as in the cascade.
+    for (const declaration of block.matchAll(DECLARATION)) {
+      tokens.set(declaration[1], declaration[2].trim());
+    }
+    return tokens;
   }
-  return {
-    light: readRootBlock(source.slice(0, darkStart), 'light'),
-    dark: readRootBlock(source.slice(darkStart), 'dark'),
-  };
+  throw new Error(`tokens.css has no :root block for the ${palette} palette`);
+}
+
+// Find the first top-level block with the exact dark media prelude.
+// Find the light :root before that rule and the dark :root only inside its braces.
+function readPalettes(css: string): Readonly<Record<PaletteName, Palette>> {
+  const source = css.replace(RULE_TOKENS, (token: string) => token.startsWith('/*') ? ' ' : token);
+  let sawDarkQuery = false;
+  for (const { prelude, preludeStart, openBrace, closeBrace } of topLevelRules(source)) {
+    const query = DARK_QUERY.exec(prelude)?.[0];
+    if (query === undefined) {
+      continue;
+    }
+    sawDarkQuery = true;
+    if (query !== prelude || openBrace === undefined) {
+      continue;
+    }
+    if (closeBrace === undefined) {
+      throw new Error('tokens.css has an unterminated prefers-color-scheme: dark block');
+    }
+    return {
+      light: readRootBlock(source.slice(0, preludeStart), 'light'),
+      dark: readRootBlock(source.slice(openBrace + 1, closeBrace), 'dark'),
+    };
+  }
+  if (sawDarkQuery) {
+    throw new Error('tokens.css has no opening brace for the prefers-color-scheme: dark block');
+  }
+  throw new Error('tokens.css has no prefers-color-scheme: dark block');
 }
 
 // Any notation other than three- or six-digit hex is reported, never passed.
@@ -114,6 +176,100 @@ function contrast(a: Rgb, b: Rgb): number {
   const lb = relativeLuminance(b);
   return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
 }
+
+describe('tokens.css palette parsing', () => {
+  const quotedDarkRule =
+    '.example::before { content: "@media (prefers-color-scheme: dark) ' +
+    '{ :root { --color-bg: fake; } }"; }';
+
+  it.each([
+    [
+      'an empty dark media block followed by an unconditional :root',
+      '{} :root { --color-bg: outside; }',
+      'tokens.css has no :root block for the dark palette',
+    ],
+    [
+      'a dark media block containing only a non-root rule before an unconditional :root',
+      '{ .example { --color-bg: other; } } :root { --color-bg: outside; }',
+      'tokens.css has no :root block for the dark palette',
+    ],
+    [
+      'a dark media block containing only a quoted :root',
+      '{ .example::before { content: ":root { --color-bg: dark; }"; } }',
+      'tokens.css has no :root block for the dark palette',
+    ],
+    [
+      'a dark media block containing only a nested :root',
+      '{ @supports (display: grid) { :root { --color-bg: dark; } } }',
+      'tokens.css has no :root block for the dark palette',
+    ],
+    [
+      'a dark media query without an opening brace',
+      ':root { --color-bg: outside; }',
+      'tokens.css has no opening brace for the prefers-color-scheme: dark block',
+    ],
+    [
+      'a dark media query at the end of the stylesheet without a block',
+      '',
+      'tokens.css has no opening brace for the prefers-color-scheme: dark block',
+    ],
+    [
+      'an unterminated dark media block',
+      '{ :root { --color-bg: dark; }',
+      'tokens.css has an unterminated prefers-color-scheme: dark block',
+    ],
+  ])('rejects %s', (_case, afterQuery, message) => {
+    const css = `
+      :root { --color-bg: light; }
+      @media (prefers-color-scheme: dark) ${afterQuery}
+    `;
+    expect(() => readPalettes(css)).toThrow(message);
+  });
+
+  it.each([
+    ['a quoted dark media block', quotedDarkRule],
+    [
+      'a dark media block nested inside another rule',
+      '@supports (display: grid) { @media (prefers-color-scheme: dark) { :root {} } }',
+    ],
+    [
+      'a dark media block inside another at-rule prelude',
+      '@example (x; @media (prefers-color-scheme: dark) { :root {} });',
+    ],
+  ])('rejects %s without a top-level dark media block', (_case, rule) => {
+    const css = `:root { --color-bg: light; } ${rule}`;
+    expect(() => readPalettes(css)).toThrow('tokens.css has no prefers-color-scheme: dark block');
+  });
+
+  it('rejects a light palette with only a quoted :root', () => {
+    const css = `
+      .example::before { content: ':root { --color-bg: light; }'; }
+      @media (prefers-color-scheme: dark) { :root { --color-bg: dark; } }
+    `;
+    expect(() => readPalettes(css)).toThrow('tokens.css has no :root block for the light palette');
+  });
+
+  it('reads the first top-level :root rule in each palette scope', () => {
+    const css = `
+      /* @media (prefers-color-scheme: dark) { :root { --color-bg: ignored; } } */
+      @layer tokens;
+      :root { --color-bg: light; }
+      :root { --color-bg: ignored; }
+      ${quotedDarkRule}
+      .example::after { content: '/*'; }
+      @media (prefers-color-scheme: dark) {
+        .example::before { content: "} \\" :root { --color-bg: ignored; }"; }
+        :root { --color-bg: dark; }
+        :root { --color-bg: ignored; }
+      }
+      .example::after { content: '*/'; }
+      :root { --color-bg: outside; }
+    `;
+    const { light, dark } = readPalettes(css);
+    expect(light.get('color-bg')).toBe('light');
+    expect(dark.get('color-bg')).toBe('dark');
+  });
+});
 
 describe('tokens.css palette contrast', () => {
   it('is loaded as raw text', () => {

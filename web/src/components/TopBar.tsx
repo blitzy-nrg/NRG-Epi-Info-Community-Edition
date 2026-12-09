@@ -15,7 +15,10 @@ export type TopBarProps = {
   onPrevious: () => void;
   onNext: () => void;
   onLast: () => void;
-  /** Receives the integer as entered; the workspace clamps it to 1..count. */
+  /**
+   * Receives the entered integer, or signed MAX_SAFE_INTEGER for larger
+   * magnitudes; the workspace clamps it to 1..count.
+   */
   onGoTo: (position: number) => void;
   /** Disables the go-to controls, for example while a record is loading. */
   goToDisabled?: boolean;
@@ -23,17 +26,15 @@ export type TopBarProps = {
   children?: ReactNode;
 };
 
-// An optionally signed run of digits. A type="number" input reports '' for text
-// the browser cannot parse, so non-numeric entries also fail here.
+// After trimming, only optionally signed decimal digits form a position.
 const INTEGER = /^[+-]?\d+$/;
 
 /**
  * The sticky workspace bar: form name, record position and the first,
  * previous, next, last and go-to moves.
  *
- * Every control is a direct child of the header: app.css orders the position
- * display and everything after it onto a second row from 640 px, and lets the
- * items wrap freely below that.
+ * The go-to label, input, button and feedback wrap as one item. From 640 px,
+ * the position display starts a new row without changing the control order.
  */
 export function TopBar({
   formName,
@@ -65,7 +66,8 @@ export function TopBar({
       return;
     }
     setInvalid(false);
-    onGoTo(Number(entry));
+    const position = Number(entry);
+    onGoTo(Number.isSafeInteger(position) ? position : Math.sign(position) * Number.MAX_SAFE_INTEGER);
   }
 
   function handleChange(event: ChangeEvent<HTMLInputElement>): void {
@@ -100,29 +102,28 @@ export function TopBar({
       <button type="button" className="button" disabled={!canMove.last} onClick={onLast}>
         Last record
       </button>
-      <label htmlFor={inputId}>Go to record</label>
-      <input
-        id={inputId}
-        type="number"
-        inputMode="numeric"
-        min={1}
-        max={count}
-        step={1}
-        value={draft}
-        disabled={goToUnavailable}
-        aria-invalid={showMessage ? 'true' : undefined}
-        aria-describedby={showMessage ? messageId : undefined}
-        onChange={handleChange}
-        onKeyDown={handleKeyDown}
-      />
-      <button type="button" className="button" disabled={goToUnavailable} onClick={submitGoTo}>
-        Go
-      </button>
-      {showMessage ? (
-        <p id={messageId} role="alert" className="field-error">
-          {`Enter a position from 1 to ${count}.`}
-        </p>
-      ) : null}
+      <div className="top-bar-go-to">
+        <label htmlFor={inputId}>Go to record</label>
+        <input
+          id={inputId}
+          type="text"
+          inputMode="numeric"
+          value={draft}
+          disabled={goToUnavailable}
+          aria-invalid={showMessage ? 'true' : undefined}
+          aria-describedby={showMessage ? messageId : undefined}
+          onChange={handleChange}
+          onKeyDown={handleKeyDown}
+        />
+        <button type="button" className="button" disabled={goToUnavailable} onClick={submitGoTo}>
+          Go
+        </button>
+        {showMessage ? (
+          <p id={messageId} role="alert" className="field-error">
+            {`Enter a position from 1 to ${count}.`}
+          </p>
+        ) : null}
+      </div>
     </header>
   );
 }

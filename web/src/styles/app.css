@@ -1,19 +1,18 @@
 /*
  * Layout, states and motion of the Data Entry client.
  *
- * Every colour, spacing step, radius, font size, shadow, focus-ring width and
- * transition duration is a custom property of tokens.css, read here without a
- * fallback and never written here: noHexLiterals.test.ts scans this file, and
- * contrast.test.ts checks the palettes in tokens.css. The only literals are
- * 0, 1px borders, percentages, fr, viewport units, unitless line-height and
- * opacity, rem limits for the go-to input, dialogs and lists, z-index
- * integers and the two breakpoints (custom properties cannot appear in a
- * media query).
+ * Define colours, spacing steps, radii, font sizes, the font family, shadows,
+ * focus-ring width and transition duration in tokens.css, not here. Read
+ * them with var(--token) and no fallback. Write structural values in place,
+ * such as border widths, layout sizes, font weights and z-index values.
+ * Media-query breakpoints are literals because they cannot use custom
+ * properties. noHexLiterals.test.ts scans this file for hex colour literals;
+ * contrast.test.ts checks contrast in the palettes in tokens.css.
  *
- * Styling is class and attribute based only; no element id is used as a
- * selector. Nothing here sets overflow on html, body, .app or .workspace,
- * because an overflow value on an ancestor would stop the sticky bars from
- * sticking and would hide, not fix, a horizontal scroll at 360 px.
+ * Class and attribute hooks work alongside element selectors; no IDs are
+ * used as selectors. Do not set overflow on html, body, .app or .workspace:
+ * keep the sticky bars tied to the viewport and fix any horizontal overflow
+ * at 360 px rather than hide it.
  */
 
 /* ---------------------------------------------------------------- Base */
@@ -107,6 +106,13 @@ textarea {
   border-radius: var(--radius);
   box-shadow: var(--shadow-sm);
   min-width: 0;
+}
+
+/* Wrapping the row moves whole items; its labels must also be able to break. */
+.forms-list li > * {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 .forms-list li > span {
@@ -224,9 +230,21 @@ textarea {
   overflow-wrap: anywhere;
 }
 
-.top-bar input {
-  width: 5rem;
-  max-width: 100%;
+.top-bar-go-to {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 5rem) max-content;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.top-bar-go-to > input {
+  width: 100%;
+}
+
+.top-bar-go-to > .field-error {
+  grid-column: 1 / -1;
+  /* Let the alert wrap without changing the control widths. */
+  contain: inline-size;
 }
 
 .top-bar output {
@@ -234,28 +252,19 @@ textarea {
   font-variant-numeric: tabular-nums;
 }
 
-/* From 640 px the bar has two groups: the form name with the workspace
-   buttons, then the position display with the moves and the go-to controls,
-   which keeps "Go to record" beside its input at desktop widths. The
-   zero-height ::after item is the row break; ordering everything from the
-   output onwards after it keeps DOM, focus and visual order identical. Below
-   640 px the controls flow freely, which saves a row of the sticky bar. */
+/* The go-to group wraps as one item at any width. From 640 px a zero-height
+   ::after item starts a new row for the position display and moves, including
+   that group, while preserving DOM and focus order. */
 @media (min-width: 640px) {
   .top-bar::after {
     content: "";
-    flex-basis: 100%;
+    flex: 0 0 100%;
     order: 1;
   }
 
-  .top-bar > output,
-  .top-bar > output ~ * {
+  .top-bar > :is(output, output ~ *) {
     order: 2;
   }
-}
-
-.top-bar > p {
-  flex: 1 1 100%;
-  overflow-wrap: anywhere;
 }
 
 /* ----------------------------------------------------------- Page tabs */
@@ -299,7 +308,11 @@ button,
   color: var(--color-on-accent);
 }
 
+/* Allow the button's anonymous flex text item to wrap within the tab row. */
 .page-tab {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
   border-radius: var(--radius-pill);
   padding-block: var(--space-1);
   padding-inline: var(--space-4);
@@ -409,10 +422,9 @@ button,
 
 /* Appearance of every text-like control, at zero specificity, so the field,
    state and placeholder rules below override it by order alone.
-   BLITZY [A11Y]: the design's border token (light 1.23:1 on the surface, dark
-   1.41:1) is below the WCAG 1.4.11 3:1 non-text contrast for the boundary of
-   these controls and of neutral buttons. Implemented per the design palette;
-   flagged for designer review. */
+   The design palette fixes the border token, even though its contrast
+   against the surface (1.23:1 in light mode, 1.41:1 in dark mode) is below
+   WCAG 1.4.11's 3:1 non-text minimum for control and neutral-button boundaries. */
 :where(input:not([type="checkbox"], [type="radio"]), select, textarea) {
   min-width: 0;
   max-width: 100%;
@@ -512,10 +524,9 @@ input:is([type="checkbox"], [type="radio"]) {
 
 /* Fieldsets are left out so a disabled radio group dims its radios once,
    not twice.
-   BLITZY [A11Y]: the design's reduced-contrast disabled state takes text
-   below 4.5:1 (the values of a deleted record included). WCAG exempts
-   inactive controls; implemented per the design and flagged for designer
-   review. */
+   The disabled opacity can lower text contrast below 4.5:1, including
+   for values shown in deleted records. WCAG exempts inactive controls
+   from this contrast requirement. */
 :is(button, input, select, textarea):disabled,
 [aria-disabled="true"] {
   opacity: 0.6;
@@ -525,6 +536,18 @@ input:is([type="checkbox"], [type="radio"]) {
 .field--invalid :where(input:not([type="checkbox"], [type="radio"]), select, textarea),
 :where(input, select, textarea)[aria-invalid="true"] {
   border-color: var(--color-danger);
+}
+
+/* Native checkboxes and radios ignore border styles; use the field wrapper
+   and fieldset to show the invalid boundary. */
+.field--invalid:has(> input[type="checkbox"]),
+.field:has(> input[type="checkbox"][aria-invalid="true"]),
+.field--invalid fieldset:has(input[type="radio"]),
+fieldset:has(input[type="radio"][aria-invalid="true"]) {
+  border: 1px solid var(--color-danger);
+  border-radius: var(--radius);
+  padding-block: var(--space-1);
+  padding-inline: var(--space-2);
 }
 
 /* A deleted record is read-only: the editor disables its controls, and the
@@ -552,6 +575,20 @@ input:is([type="checkbox"], [type="radio"]) {
   .record-grid tbody tr:hover {
     background: var(--color-bg);
   }
+}
+
+/* Touch has no hover; use an inset ring for the active state. */
+:is(button, .button, .page-tab):not(:disabled, [aria-disabled="true"]):active {
+  box-shadow: var(--shadow-press);
+}
+
+:is(
+  .button--primary,
+  .button--danger,
+  .page-tab[aria-selected="true"],
+  :is(button, .button)[aria-pressed="true"]
+):not(:disabled, [aria-disabled="true"]):active {
+  box-shadow: var(--shadow-press-on-accent);
 }
 
 /* ----------------------------------------------------- Action bar, badge */
@@ -666,6 +703,18 @@ input:is([type="checkbox"], [type="radio"]) {
   padding-inline: var(--space-3);
   text-align: start;
   border-block-end: 1px solid var(--color-border);
+}
+
+/* Bound the width contributed by stored values so long text wraps instead of
+   widening the table, while keeping columns readable in the scroll wrapper. */
+.record-grid td {
+  min-width: 8rem;
+  max-width: 18rem;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.record-grid :is(th, button, .badge) {
   white-space: nowrap;
 }
 
@@ -754,8 +803,10 @@ input:is([type="checkbox"], [type="radio"]) {
   }
 }
 
-/* The one use of !important: under reduced motion no rule, however specific
-   or wherever it is added later, may run a transition or animation. */
+/* Reduced motion disables transitions, animations and smooth scrolling on
+   all elements and their ::before and ::after pseudo-elements. The reset
+   uses the file's only !important declarations to override normal ones
+   regardless of selector specificity. */
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

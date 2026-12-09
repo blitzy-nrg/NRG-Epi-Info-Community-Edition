@@ -1,18 +1,22 @@
 /*
  * Design tokens for the Data Entry client.
  *
- * This file is the only place a colour, font size, spacing step, radius or
- * shadow value is written. app.css and every other file read these values as
- * var(--token), and the SC-12 tests hold that rule: noHexLiterals.test.ts
- * skips only this file, and contrast.test.ts checks text on background, text
- * on surface, muted text on surface and text on accent at 4.5:1 or more in
- * both palettes.
+ * Define every colour, font size, spacing step, radius and shadow value as
+ * a custom property in this file only. app.css reads these values as var(--token).
+ *
+ * noHexLiterals.test.ts rejects a hash followed by 3 to 8 hex digits and a
+ * word boundary in .ts, .tsx and .css files under web/src, except this file.
+ * contrast.test.ts checks for a contrast ratio of at least 4.5:1 in the light
+ * and dark palettes for text on background, text on surface, muted text on
+ * surface and text on accent.
  *
  * Layout: one light palette with the scales on the root element, then the
  * dark palette in the colour-scheme media query below. Each colour token is
- * declared once per palette, one declaration per line, as six-digit hex; the
- * translucent backdrop and shadow colours use rgb() numbers. color-scheme is
- * set by app.css, not here. No web font is loaded.
+ * declared once per palette, one declaration per line. The translucent
+ * backdrop and elevation shadows use rgb() numbers; other palette colours
+ * use six-digit hex. Press shadows read the palette's accent colour tokens,
+ * so the dark palette does not redeclare them. color-scheme is set by app.css,
+ * not here. No web font is loaded.
  */
 
 :root {
@@ -49,6 +53,10 @@
   /* Elevation: bars and cards, then dialogs */
   --shadow-sm: 0 1px 2px rgb(15 23 42 / 0.06);
   --shadow-md: 0 8px 24px rgb(15 23 42 / 0.16);
+
+  /* Press shadows use palette colours overridden on the same root in dark mode. */
+  --shadow-press: inset 0 0 0 var(--focus-ring-width) var(--color-accent);
+  --shadow-press-on-accent: inset 0 0 0 var(--focus-ring-width) var(--color-on-accent);
 
   /* Focus and motion: transitions stay at 150 ms or less */
   --focus-ring-width: 2px;
