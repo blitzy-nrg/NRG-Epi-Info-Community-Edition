@@ -1,5 +1,7 @@
-using System.Globalization;
+using System.Collections;
+using System.Collections.Immutable;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using EpiInfo.CheckCode.Evaluation;
 using EpiInfo.CheckCode.Functions;
 using EpiInfo.CheckCode.Parsing;
@@ -9,79 +11,54 @@ using Xunit;
 namespace EpiInfo.CheckCode.Tests;
 
 /// <summary>
-/// Tests that <see cref="CheckCodeInterpreter"/> is stateless: a call's result depends only on its own arguments, never
-/// on an earlier call, on the order of calls, or on calls running at the same time on the same instance. Legacy kept
-/// the interpreter alive across events (<c>RunTimeView</c>) and <c>Rule_EPIWEEK</c> kept the last date and first day
-/// of the week in instance fields, so a missing date reused the previous call's date and a first day, once given,
-/// stuck (C-22). Every case here compares a call on a shared instance with the same call on a fresh instance, and the
-/// programs are the seeded ones of <c>testdata/sql/03_forms.sql</c>. Every case is database-free.
+/// Tests <see cref="CheckCodeInterpreter"/> statelessness with synthetic fixtures and no database. Behavioral tests
+/// compare shared and fresh instances in both call orders and under concurrency, and check fixed outputs. Other tests
+/// verify that syntax collections own read-only snapshots and use reflection to guard against shared mutable state in
+/// the interpreter and its helpers.
 /// </summary>
 public sealed class StatelessnessTests
 {
-    private const string CaseReport = "CaseReport";
-    private const string FoodHistory = "FoodHistory";
+    private const string OptionsForm = "EntryOptions";
+    private const string ScheduleForm = "ScheduleDetails";
     private const string Synthetic = "Synthetic";
     private const string FieldAfter = "FieldAfter";
 
-    // The CaseReport program of testdata/sql/03_forms.sql (metaViews.CheckCode, L26-53), line for line, with the
-    // newline that closes the SQL literal.
-    private static readonly string CaseReportProgram = string.Join(
+    private static readonly string OptionsProgram = string.Join(
         "\n",
-        "/*",
-        "\t1. use the \"find code block\" to navigate and create code blocks.",
-        "\t2. all check code needs to appear inside of checkcode blocks.",
-        "\t",
-        "*/",
-        "Field Sex",
-        "\tAfter",
-        "\t\t//add code here",
-        "\t\tIF Sex = \"1\" THEN",
-        "\t\t\tENABLE Pregnant",
+        "FIELD LayoutOption",
+        "\tAFTER",
+        "\t\t// Compact entries do not retain detail text.",
+        "\t\tIF LayoutOption = \"expanded\" THEN",
+        "\t\t\tENABLE DetailText",
         "\t\tELSE",
-        "\t\t\tDISABLE Pregnant",
-        "\t\t\tCLEAR Pregnant",
+        "\t\t\tDISABLE DetailText",
+        "\t\t\tCLEAR DetailText",
         "\t\tEND-IF",
-        "\tEnd-After",
-        "End-Field",
-        string.Empty,
-        "Field LastName",
-        "\tBefore",
-        "\t\t//add code here",
-        "\t\tIF Sex = \"1\" THEN",
-        "\t\t\tENABLE Pregnant",
-        "\t\tELSE",
-        "\t\t\tDISABLE Pregnant",
-        "\t\t\tCLEAR Pregnant",
-        "\t\tEND-IF",
-        "\tEnd-Before",
-        "End-Field",
+        "\tEND-AFTER",
+        "END-FIELD",
         string.Empty);
 
-    // The first three blocks of the FoodHistory program of testdata/sql/03_forms.sql (metaViews.CheckCode, L55-74),
-    // line for line: DOB After (YEARS) on line 6, GetCoordinates Click (GEOCODE) on line 12 and OnsetDate After
-    // (EPIWEEK) on line 18.
-    private static readonly string FoodHistoryProgram = string.Join(
+    private static readonly string ScheduleProgram = string.Join(
         "\n",
-        "Field DOB",
-        "\tAfter",
-        "\t\t// Assigns the difference in years between the value entered into DOB and the value",
-        "\t\t// entered into DateOfInterview to the AGE field. This acts as an automatic age",
-        "\t\t// calculator during data entry.",
-        "\t\tASSIGN AGE = YEARS(DOB, DateofInterview)",
-        "\tEnd-After",
-        "End-Field",
+        "FIELD TermStart",
+        "\tAFTER",
+        "\t\t// Recalculate the term length when its start changes.",
+        "\t\tASSIGN FULLYEARS = YEARS(TermStart, TermEnd)",
+        "\tEND-AFTER",
+        "END-FIELD",
         string.Empty,
-        "Field GetCoordinates",
-        "\tClick",
-        "\t\tGEOCODE PatientAddress, Latitude, Longitude",
-        "\tEnd-Click",
-        "End-Field",
+        "FIELD LocateSite",
+        "\tCLICK",
+        "\t\tGEOCODE SiteLabel, Northing, Easting",
+        "\tEND-CLICK",
+        "END-FIELD",
         string.Empty,
-        "Field OnsetDate",
-        "\tAfter",
-        "\t\tASSIGN OnsetWeek = EPIWEEK(OnsetDate)",
-        "\tEnd-After",
-        "End-Field",
+        "FIELD MarkDate",
+        "\tAFTER",
+        "\t\t// Group scheduled dates by week.",
+        "\t\tASSIGN MarkWeek = EPIWEEK(MarkDate)",
+        "\tEND-AFTER",
+        "END-FIELD",
         string.Empty);
 
     // A program whose only finding is the warning for the unsupported HIDE on line 3.
@@ -102,62 +79,73 @@ public sealed class StatelessnessTests
     /// <summary>Pairs of field events whose results differ; each pair is run in both orders.</summary>
     public static TheoryData<string, string> CasePairs => new()
     {
-        { nameof(SexOne), nameof(SexTwo) },
-        { nameof(AgeKnown), nameof(AgeMissingInterview) },
-        { nameof(OnsetMay), nameof(OnsetNewYear) },
-        { nameof(OnsetMay), nameof(OnsetMissing) },
+        { nameof(ExpandedLayout), nameof(CompactLayout) },
+        { nameof(CompleteTerm), nameof(OpenTerm) },
+        { nameof(MidyearMark), nameof(NewYearMark) },
+        { nameof(MidyearMark), nameof(MissingMark) },
         { nameof(FirstDayTwo), nameof(DefaultFirstDay) },
     };
 
     /// <summary>
-    /// The interpreter and every static class it delegates to. A mutable field on any of them would let one call see
-    /// another's state.
+    /// The interpreter, its syntax and effect containers, and all static helpers (including <see cref="Years"/>
+    /// and <see cref="EpiWeek"/>). Shared state on any of these could leak between calls.
     /// </summary>
-    public static TheoryData<Type> InterpreterTypes => new()
+    public static TheoryData<Type> InterpreterTypes
     {
-        typeof(CheckCodeInterpreter),
-        typeof(Parser),
-        typeof(Lexer),
-        typeof(Evaluator),
-        typeof(EpiWeek),
-        typeof(Years),
-    };
+        get
+        {
+            var types = new TheoryData<Type>
+            {
+                typeof(CheckCodeInterpreter),
+                typeof(ParsedProgram),
+                typeof(EffectSet),
+            };
+
+            // Coverage instrumentation injects its own tracker type into the assembly.
+            foreach (Type type in typeof(CheckCodeInterpreter).Assembly.GetTypes())
+            {
+                if (type is { IsNested: false, IsAbstract: true, IsSealed: true }
+                    && (type.Namespace == "EpiInfo.CheckCode"
+                        || type.Namespace?.StartsWith("EpiInfo.CheckCode.", StringComparison.Ordinal) == true))
+                {
+                    types.Add(type);
+                }
+            }
+
+            return types;
+        }
+    }
 
     // Each access builds a new case with its own values dictionary, so no test can observe another test's values.
-    private static AfterEvent SexOne => new(CaseReport, CaseReportProgram, "Sex", CaseReportValues("1", null));
+    private static AfterEvent ExpandedLayout =>
+        new(OptionsForm, OptionsProgram, "LayoutOption", OptionsValues("expanded", null));
 
-    private static AfterEvent SexTwo => new(CaseReport, CaseReportProgram, "Sex", CaseReportValues("2", "1"));
+    private static AfterEvent CompactLayout =>
+        new(OptionsForm, OptionsProgram, "LayoutOption", OptionsValues("compact", "previous detail"));
 
-    // Scenario EC-AGE-01: Age 25.
-    private static AfterEvent AgeKnown =>
-        new(
-            FoodHistory,
-            FoodHistoryProgram,
-            "DOB",
-            FoodHistoryValues(new DateTime(1986, 1, 1), new DateTime(2011, 5, 11), null));
+    // The legacy YEARS formula puts the 1,665 elapsed days in year 5, then subtracts one.
+    private static AfterEvent CompleteTerm =>
+        new(ScheduleForm, ScheduleProgram, "TermStart",
+            ScheduleValues(new DateTime(2017, 9, 23), new DateTime(2022, 4, 15), null));
 
-    // Scenario EC-AGE-05: no interview date, so Age is assigned null.
-    private static AfterEvent AgeMissingInterview =>
-        new(FoodHistory, FoodHistoryProgram, "DOB", FoodHistoryValues(new DateTime(2011, 1, 20), null, null));
+    private static AfterEvent OpenTerm =>
+        new(ScheduleForm, ScheduleProgram, "TermStart", ScheduleValues(new DateTime(2021, 6, 13), null, null));
 
-    // Scenario EC-WEEK-03: week 18.
-    private static AfterEvent OnsetMay =>
-        new(FoodHistory, FoodHistoryProgram, "OnsetDate", FoodHistoryValues(null, null, new DateTime(2011, 5, 4)));
+    private static AfterEvent MidyearMark =>
+        new(ScheduleForm, ScheduleProgram, "MarkDate", ScheduleValues(null, null, new DateTime(2024, 8, 21)));
 
-    // Scenario EC-WEEK-01: week 52 of the previous MMWR year.
-    private static AfterEvent OnsetNewYear =>
-        new(FoodHistory, FoodHistoryProgram, "OnsetDate", FoodHistoryValues(null, null, new DateTime(2011, 1, 1)));
+    private static AfterEvent NewYearMark =>
+        new(ScheduleForm, ScheduleProgram, "MarkDate", ScheduleValues(null, null, new DateTime(2022, 1, 1)));
 
-    private static AfterEvent OnsetMissing =>
-        new(FoodHistory, FoodHistoryProgram, "OnsetDate", FoodHistoryValues(null, null, null));
+    private static AfterEvent MissingMark =>
+        new(ScheduleForm, ScheduleProgram, "MarkDate", ScheduleValues(null, null, null));
 
-    // First day Monday: 2016-01-01 counts from the MMWR start 2014-12-29, so it is week 53.
+    // The Monday and default Sunday starts place the same date in different weeks.
     private static AfterEvent FirstDayTwo =>
-        new(Synthetic, FirstDayTwoProgram, "D", WeekValues(new DateTime(2016, 1, 1)));
+        new(Synthetic, FirstDayTwoProgram, "D", WeekValues(new DateTime(2027, 1, 1)));
 
-    // First day Sunday (the default): 2016-01-01 counts from 2015-01-04, so it is week 52.
     private static AfterEvent DefaultFirstDay =>
-        new(Synthetic, DefaultFirstDayProgram, "D", WeekValues(new DateTime(2016, 1, 1)));
+        new(Synthetic, DefaultFirstDayProgram, "D", WeekValues(new DateTime(2027, 1, 1)));
 
     [Theory]
     [MemberData(nameof(CasePairs))]
@@ -185,38 +173,38 @@ public sealed class StatelessnessTests
     }
 
     [Fact]
-    public void SexAfterFollowsOnlyTheSexValueOfItsOwnCall()
+    public void LayoutAfterFollowsOnlyTheLayoutValueOfItsOwnCall()
     {
         var shared = new CheckCodeInterpreter();
 
-        FieldEventResponse sexTwo = SexTwo.RunOn(shared);
-        FieldEventResponse sexOne = SexOne.RunOn(shared);
+        FieldEventResponse compact = CompactLayout.RunOn(shared);
+        FieldEventResponse expanded = ExpandedLayout.RunOn(shared);
 
-        Assert.Equal(["Pregnant"], sexOne.Enabled);
-        Assert.Empty(sexOne.Disabled);
-        Assert.Empty(sexOne.Cleared);
-        Assert.Empty(sexOne.Assigned);
-        Assert.Empty(sexOne.Diagnostics);
+        Assert.Equal(["DetailText"], expanded.Enabled);
+        Assert.Empty(expanded.Disabled);
+        Assert.Empty(expanded.Cleared);
+        Assert.Empty(expanded.Assigned);
+        Assert.Empty(expanded.Diagnostics);
 
-        Assert.Empty(sexTwo.Enabled);
-        Assert.Equal(["Pregnant"], sexTwo.Disabled);
-        Assert.Equal(["Pregnant"], sexTwo.Cleared);
-        Assert.Empty(sexTwo.Assigned);
-        Assert.Empty(sexTwo.Diagnostics);
+        Assert.Empty(compact.Enabled);
+        Assert.Equal(["DetailText"], compact.Disabled);
+        Assert.Equal(["DetailText"], compact.Cleared);
+        Assert.Empty(compact.Assigned);
+        Assert.Empty(compact.Diagnostics);
     }
 
     [Theory]
-    [InlineData(nameof(AgeKnown), "Age", 25d)]
-    [InlineData(nameof(AgeMissingInterview), "Age", null)]
-    [InlineData(nameof(OnsetMay), "OnsetWeek", 18d)]
-    [InlineData(nameof(OnsetNewYear), "OnsetWeek", 52d)]
-    [InlineData(nameof(FirstDayTwo), "W", 53d)]
-    [InlineData(nameof(DefaultFirstDay), "W", 52d)]
-    public void AssignedValueComesFromTheArgumentsOfItsOwnCall(string caseName, string field, double? expected)
+    [InlineData(nameof(CompleteTerm), "FullYears", 4)]
+    [InlineData(nameof(OpenTerm), "FullYears", null)]
+    [InlineData(nameof(MidyearMark), "MarkWeek", 34)]
+    [InlineData(nameof(NewYearMark), "MarkWeek", 52)]
+    [InlineData(nameof(FirstDayTwo), "W", 53)]
+    [InlineData(nameof(DefaultFirstDay), "W", 52)]
+    public void AssignedValueComesFromTheArgumentsOfItsOwnCall(string caseName, string field, int? expected)
     {
         FieldEventResponse response = Fresh(Case(caseName).RunOn);
 
-        // The key is the stored casing of the values key, whatever casing the program uses (ASSIGN AGE assigns Age).
+        // The response uses the stored casing, so ASSIGN FULLYEARS assigns FullYears.
         Assert.Equal([field], response.Assigned.Keys);
         object? assigned = response.Assigned[field];
         if (expected is null)
@@ -225,8 +213,7 @@ public sealed class StatelessnessTests
         }
         else
         {
-            Assert.NotNull(assigned);
-            Assert.Equal(expected.Value, Number(assigned));
+            Assert.Equal(expected.Value, Assert.IsType<int>(assigned));
         }
 
         Assert.Empty(response.Enabled);
@@ -241,48 +228,42 @@ public sealed class StatelessnessTests
     {
         var shared = new CheckCodeInterpreter();
 
-        FieldEventResponse withDate = OnsetMay.RunOn(shared);
-        FieldEventResponse withoutDate = OnsetMissing.RunOn(shared);
+        FieldEventResponse withDate = MidyearMark.RunOn(shared);
+        FieldEventResponse withoutDate = MissingMark.RunOn(shared);
 
-        Assert.Equal(18d, Number(withDate.Assigned["OnsetWeek"]));
+        Assert.Equal(34, Assert.IsType<int>(withDate.Assigned["MarkWeek"]));
+        Assert.Empty(withDate.Diagnostics);
 
-        // Legacy reused the previous call's date here and assigned 18 again (C-22).
-        Assert.False(withoutDate.Assigned.ContainsKey("OnsetWeek"));
+        // Legacy reused the previous call's date here and assigned the same week again.
+        Assert.Empty(withoutDate.Assigned);
         Diagnostic error = Assert.Single(withoutDate.Diagnostics);
         Assert.Equal(DiagnosticSeverity.Error, error.Severity);
-        Assert.Equal(FoodHistory, error.Form);
-        Assert.Equal(18, error.Line);
+        Assert.Equal(ScheduleForm, error.Form);
+        Assert.Equal(17, error.Line);
         Assert.Equal("EPIWEEK", error.Command);
-        AssertSameResponse(Fresh(OnsetMissing.RunOn), withoutDate);
+        AssertSameResponse(Fresh(MissingMark.RunOn), withoutDate);
     }
 
     [Fact]
     public void RunNeverChangesTheValuesItIsGiven()
     {
         // Mutable dictionaries handed over as read-only views: a cast back to Dictionary would make a change visible.
-        var caseReportValues = new Dictionary<string, object?> { ["Sex"] = "2", ["Pregnant"] = "1" };
-        var foodHistoryValues = new Dictionary<string, object?>
-        {
-            ["DOB"] = new DateTime(1986, 1, 1),
-            ["DateofInterview"] = new DateTime(2011, 5, 11),
-            ["Age"] = 99d,
-            ["OnsetDate"] = null,
-            ["OnsetWeek"] = null,
-        };
-        (string, object?)[] caseReportBefore = Snapshot(caseReportValues);
-        (string, object?)[] foodHistoryBefore = Snapshot(foodHistoryValues);
+        AfterEvent compact = CompactLayout;
+        AfterEvent term = CompleteTerm;
+        (string, object?)[] optionsBefore = Snapshot(compact.Values);
+        (string, object?)[] scheduleBefore = Snapshot(term.Values);
         var interpreter = new CheckCodeInterpreter();
 
-        FieldEventResponse cleared =
-            interpreter.Run(CaseReport, CaseReportProgram, FieldAfter, "Sex", caseReportValues);
-        FieldEventResponse assigned =
-            interpreter.Run(FoodHistory, FoodHistoryProgram, FieldAfter, "DOB", foodHistoryValues);
+        FieldEventResponse cleared = compact.RunOn(interpreter);
+        FieldEventResponse assigned = term.RunOn(interpreter);
 
         // Both programs did change their working values, so an unchanged input is not the result of a no-op run.
-        Assert.Equal(["Pregnant"], cleared.Cleared);
-        Assert.Equal(25d, Number(assigned.Assigned["Age"]));
-        Assert.Equal(caseReportBefore, Snapshot(caseReportValues));
-        Assert.Equal(foodHistoryBefore, Snapshot(foodHistoryValues));
+        Assert.Equal(["DetailText"], cleared.Cleared);
+        Assert.Equal(4, Assert.IsType<int>(assigned.Assigned["FullYears"]));
+        Assert.Empty(cleared.Diagnostics);
+        Assert.Empty(assigned.Diagnostics);
+        Assert.Equal(optionsBefore, Snapshot(compact.Values));
+        Assert.Equal(scheduleBefore, Snapshot(term.Values));
     }
 
     [Fact]
@@ -291,7 +272,7 @@ public sealed class StatelessnessTests
         var shared = new CheckCodeInterpreter();
 
         IReadOnlyList<Diagnostic> firstHide = shared.Analyze(Synthetic, HideProgram);
-        IReadOnlyList<Diagnostic> geocode = shared.Analyze(FoodHistory, FoodHistoryProgram);
+        IReadOnlyList<Diagnostic> geocode = shared.Analyze(ScheduleForm, ScheduleProgram);
         IReadOnlyList<Diagnostic> secondHide = shared.Analyze(Synthetic, HideProgram);
 
         Diagnostic hide = Assert.Single(firstHide);
@@ -299,7 +280,9 @@ public sealed class StatelessnessTests
         Assert.Equal("HIDE", hide.Command, ignoreCase: true);
         Diagnostic info = Assert.Single(geocode);
         Assert.Equal(DiagnosticSeverity.Info, info.Severity);
-        Assert.Equal("GEOCODE", info.Command, ignoreCase: true);
+        Assert.Equal(ScheduleForm, info.Form);
+        Assert.Equal(10, info.Line);
+        Assert.Equal("GEOCODE", info.Command);
 
         IReadOnlyList<Diagnostic> fresh = new CheckCodeInterpreter().Analyze(Synthetic, HideProgram);
         AssertSameDiagnostics(fresh, firstHide);
@@ -311,11 +294,14 @@ public sealed class StatelessnessTests
     {
         var shared = new CheckCodeInterpreter();
 
-        IReadOnlyList<CheckCodeBlock> foodHistoryBlocks = shared.ListBlocks(FoodHistoryProgram);
+        IReadOnlyList<CheckCodeBlock> scheduleBlocks = shared.ListBlocks(ScheduleProgram);
         IReadOnlyList<CheckCodeBlock> hideBlocks = shared.ListBlocks(HideProgram);
 
-        Assert.Equal(3, foodHistoryBlocks.Count);
         // CheckCodeBlock holds only scalars, so record equality compares every member.
+        Assert.Equal(
+            [new CheckCodeBlock("TermStart", "After", 2), new CheckCodeBlock("LocateSite", "Click", 9),
+                new CheckCodeBlock("MarkDate", "After", 15)],
+            scheduleBlocks);
         Assert.Equal([new CheckCodeBlock("A", "After", 2)], hideBlocks);
         Assert.Equal(new CheckCodeInterpreter().ListBlocks(HideProgram), hideBlocks);
     }
@@ -325,68 +311,219 @@ public sealed class StatelessnessTests
     {
         var shared = new CheckCodeInterpreter();
 
-        _ = shared.Analyze(FoodHistory, FoodHistoryProgram);
-        _ = shared.ListBlocks(FoodHistoryProgram);
-        FieldEventResponse sex = SexTwo.RunOn(shared);
+        IReadOnlyList<Diagnostic> scheduleDiagnostics = shared.Analyze(ScheduleForm, ScheduleProgram);
+        _ = shared.ListBlocks(ScheduleProgram);
+        FieldEventResponse layout = CompactLayout.RunOn(shared);
 
-        _ = shared.Analyze(CaseReport, CaseReportProgram);
+        _ = shared.Analyze(OptionsForm, OptionsProgram);
         _ = shared.Analyze(Synthetic, FirstDayTwoProgram);
-        FieldEventResponse onset = OnsetMay.RunOn(shared);
+        FieldEventResponse mark = MidyearMark.RunOn(shared);
+        FieldEventResponse locate = shared.Run(ScheduleForm, ScheduleProgram, "FieldClick", "LocateSite",
+            ScheduleValues(null, null, null));
 
-        AssertSameResponse(Fresh(SexTwo.RunOn), sex);
-        AssertSameResponse(Fresh(OnsetMay.RunOn), onset);
+        AssertSameResponse(Fresh(CompactLayout.RunOn), layout);
+        AssertSameResponse(Fresh(MidyearMark.RunOn), mark);
+        AssertSameResponse(FieldEventResponse.Empty with { Diagnostics = scheduleDiagnostics }, locate);
     }
 
     [Fact]
-    public void ConcurrentRunsOnOneInstanceEqualFreshResults()
+    public async Task ConcurrentRunsOnOneInstanceEqualFreshResults()
     {
-        AfterEvent[] cases = [SexOne, SexTwo, OnsetMay, OnsetNewYear];
-        FieldEventResponse[] expected = cases.Select(item => Fresh(item.RunOn)).ToArray();
+        // Distinct values and dates distinguish the calls; the extra sections also exercise dialogs and diagnostics.
+        AfterEvent[] cases =
+        [
+            ExpandedLayout with { Program = OptionsProgram + AfterBlock("LayoutOption", "DIALOG \"Expanded layout\"") },
+            CompactLayout,
+            MidyearMark,
+            NewYearMark with { Program = ScheduleProgram + AfterBlock("MarkDate", "HIDE MarkWeek") },
+        ];
+        ImmutableArray<ResponseSnapshot> expected =
+            cases.Select(item => Snapshot(Fresh(item.RunOn))).ToImmutableArray();
         var shared = new CheckCodeInterpreter();
-        var results = new FieldEventResponse?[200];
+        var rendezvous = new RunRendezvous(cases.Length);
 
-        // A few workers are enough to interleave the calls; the host runs many test processes at once.
-        Parallel.For(
-            0,
-            results.Length,
-            new ParallelOptions { MaxDegreeOfParallelism = 4 },
-            index => results[index] = cases[index % cases.Length].RunOn(shared));
+        var runs = cases.Select(item => Task.Factory.StartNew(
+            () =>
+            {
+                AfterEvent gated = item with { Values = new FirstReadValues(item.Values, rendezvous.ArriveAndWait) };
+                FieldEventResponse response = gated.RunOn(shared);
+                return (Response: response, AtReturn: Snapshot(response));
+            },
+            CancellationToken.None,
+            TaskCreationOptions.LongRunning,
+            TaskScheduler.Default)).ToArray();
 
+        var results = await Task.WhenAll(runs).WaitAsync(TimeSpan.FromSeconds(30));
+        Assert.True(rendezvous.AllArrived, "Every concurrent Run must reach its first values read.");
         for (int index = 0; index < results.Length; index++)
         {
-            FieldEventResponse? result = results[index];
-            Assert.NotNull(result);
-            AssertSameResponse(expected[index % cases.Length], result);
+            AssertSameResponse(expected[index], results[index].AtReturn);
         }
+
+        // A later call must not change a response already returned to another caller.
+        foreach (var (response, atReturn) in results)
+        {
+            AssertSameResponse(atReturn, Snapshot(response));
+        }
+    }
+
+    [Fact]
+    public void InterpreterTypesIncludeKeyHelpersAndOnlyProductTypes()
+    {
+        Type[] types = InterpreterTypes.Cast<object[]>().Select(row => (Type)row[0]).ToArray();
+        Type[] requiredHelpers =
+            [typeof(Keywords), typeof(Parser), typeof(Lexer), typeof(Evaluator), typeof(EpiWeek), typeof(Years)];
+
+        foreach (Type helper in requiredHelpers)
+        {
+            Assert.Contains(helper, types);
+        }
+
+        Assert.All(types, type =>
+        {
+            if (type.Namespace != "EpiInfo.CheckCode")
+            {
+                Assert.StartsWith("EpiInfo.CheckCode.", type.Namespace, StringComparison.Ordinal);
+            }
+        });
     }
 
     [Theory]
     [MemberData(nameof(InterpreterTypes))]
     public void TypeDeclaresNoMutableField(Type type)
     {
-        // A readonly field (an immutable cache keyed by program text, for example) is allowed; evaluation state is not.
         const BindingFlags declared = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
-        var mutable = new List<string>();
-        for (Type? current = type; current is not null && current != typeof(object); current = current.BaseType)
-        {
-            foreach (FieldInfo field in current.GetFields(declared | BindingFlags.Instance))
-            {
-                if (!field.IsInitOnly)
-                {
-                    mutable.Add($"{current.Name}.{field.Name} (instance)");
-                }
-            }
+        var violations = new List<string>();
 
+        // Nested helpers may keep per-call instance state. Their static fields, including generated fields, are shared.
+        foreach (Type current in TypeAndNestedTypes(type))
+        {
+            bool compilerGenerated = current.IsDefined(typeof(CompilerGeneratedAttribute), inherit: false);
             foreach (FieldInfo field in current.GetFields(declared | BindingFlags.Static))
             {
-                if (!field.IsInitOnly && !field.IsLiteral)
+                string name = $"{current.FullName}.{field.Name}";
+                if (current.ContainsGenericParameters && !field.IsLiteral)
                 {
-                    mutable.Add($"{current.Name}.{field.Name} (static)");
+                    violations.Add($"{name} (cannot verify the static value of an open generic type)");
+                }
+                else if (compilerGenerated)
+                {
+                    if (!IsStatelessLambdaCache(current, field))
+                    {
+                        violations.Add($"{name} (not a stateless compiler-generated lambda cache)");
+                    }
+                }
+                else if (!field.IsInitOnly && !field.IsLiteral)
+                {
+                    violations.Add($"{name} (static field is writable)");
+                }
+                else
+                {
+                    object? value = field.IsLiteral ? field.GetRawConstantValue() : field.GetValue(null);
+                    if (!IsAllowedSharedValue(field, value))
+                    {
+                        violations.Add($"{name} (static value type {value?.GetType()} is not allowed)");
+                    }
                 }
             }
         }
 
-        Assert.True(mutable.Count == 0, $"{type.Name} declares mutable fields: {string.Join(", ", mutable)}");
+        if (type == typeof(CheckCodeInterpreter))
+        {
+            // The facade declares no instance fields. A facade cache needs an explicit allowance and must map
+            // program text to immutable syntax trees, never to evaluation state.
+            for (Type? current = type; current is not null && current != typeof(object); current = current.BaseType)
+            {
+                foreach (FieldInfo field in current.GetFields(declared | BindingFlags.Instance))
+                {
+                    violations.Add($"{current.FullName}.{field.Name} (instance field on the shared facade)");
+                }
+            }
+        }
+
+        Assert.True(violations.Count == 0, $"{type.Name} declares disallowed fields:\n{string.Join("\n", violations)}");
+    }
+
+    private static IEnumerable<Type> TypeAndNestedTypes(Type type)
+    {
+        yield return type;
+        foreach (Type nested in type.GetNestedTypes(BindingFlags.Public | BindingFlags.NonPublic))
+        {
+            foreach (Type descendant in TypeAndNestedTypes(nested))
+            {
+                yield return descendant;
+            }
+        }
+    }
+
+    private static bool IsStatelessLambdaCache(Type type, FieldInfo field)
+    {
+        const BindingFlags declared = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+        // The generated singleton can be shared only if it has no state for the cached delegates to capture.
+        if (!type.IsNested || type.Name != "<>c" || type.GetFields(declared | BindingFlags.Instance).Length != 0)
+        {
+            return false;
+        }
+
+        if (field.Name == "<>9")
+        {
+            return field.IsInitOnly && field.FieldType == type && field.GetValue(null)?.GetType() == type;
+        }
+
+        if (!field.Name.StartsWith("<>9__", StringComparison.Ordinal)
+            || !typeof(Delegate).IsAssignableFrom(field.FieldType)
+            || type.GetField("<>9", declared | BindingFlags.Static) is not { IsInitOnly: true } singleton
+            || singleton.FieldType != type)
+        {
+            return false;
+        }
+
+        object? target = singleton.GetValue(null);
+        object? value = field.GetValue(null);
+        return target?.GetType() == type
+            && (value is null || (value is Delegate cached
+                && cached.GetInvocationList().All(invocation => ReferenceEquals(invocation.Target, target))));
+    }
+
+    private static bool IsAllowedSharedValue(FieldInfo field, object? value)
+    {
+        if (value is null or string or decimal or DateTime or TimeSpan
+            || value.GetType() is { IsPrimitive: true } or { IsEnum: true })
+        {
+            return true;
+        }
+
+        // These exact wrappers own freshly built sets of strings. SyncRoot must not expose the backing set.
+        if (field.DeclaringType == typeof(Keywords)
+            && value.GetType() == typeof(System.Collections.ObjectModel.ReadOnlySet<string>)
+            && ReferenceEquals(((System.Collections.ICollection)value).SyncRoot, value))
+        {
+            return ReferenceEquals(value, Keywords.StatementStarters)
+                || ReferenceEquals(value, Keywords.Closers)
+                || ReferenceEquals(value, Keywords.SectionTerminators)
+                || ReferenceEquals(value, Keywords.SectionKeywords)
+                || ReferenceEquals(value, Keywords.BlockStarters)
+                || ReferenceEquals(value, Keywords.BlockEnds)
+                || ReferenceEquals(value, Keywords.FunctionKeywords)
+                || ReferenceEquals(value, Keywords.Reserved);
+        }
+
+        if (field.DeclaringType == typeof(Keywords)
+            && value is ImmutableArray<string> { IsDefault: false }
+            && ReferenceEquals(value, Keywords.Hyphenated))
+        {
+            return true;
+        }
+
+        // The shared empty syntax tree has only zero-length snapshots; there are no elements to change.
+        return field.DeclaringType == typeof(ParsedProgram)
+            && ReferenceEquals(value, ParsedProgram.Empty)
+            && value is ParsedProgram
+            {
+                FieldBlocks: FieldBlock[] { Length: 0 },
+                Blocks: BlockLocation[] { Length: 0 },
+                Diagnostics: SourceDiagnostic[] { Length: 0 },
+            };
     }
 
     [Theory]
@@ -485,20 +622,20 @@ public sealed class StatelessnessTests
         "End-Field",
         string.Empty);
 
-    private static IReadOnlyDictionary<string, object?> CaseReportValues(string? sex, string? pregnant) =>
-        new Dictionary<string, object?> { ["Sex"] = sex, ["Pregnant"] = pregnant };
+    private static IReadOnlyDictionary<string, object?> OptionsValues(string layout, string? detail) =>
+        new Dictionary<string, object?> { ["LayoutOption"] = layout, ["DetailText"] = detail };
 
-    private static IReadOnlyDictionary<string, object?> FoodHistoryValues(
-        DateTime? dateOfBirth,
-        DateTime? dateOfInterview,
-        DateTime? onsetDate) =>
+    private static IReadOnlyDictionary<string, object?> ScheduleValues(
+        DateTime? termStart,
+        DateTime? termEnd,
+        DateTime? markDate) =>
         new Dictionary<string, object?>
         {
-            ["DOB"] = dateOfBirth,
-            ["DateofInterview"] = dateOfInterview,
-            ["Age"] = null,
-            ["OnsetDate"] = onsetDate,
-            ["OnsetWeek"] = null,
+            ["TermStart"] = termStart,
+            ["TermEnd"] = termEnd,
+            ["FullYears"] = null,
+            ["MarkDate"] = markDate,
+            ["MarkWeek"] = null,
         };
 
     private static IReadOnlyDictionary<string, object?> WeekValues(DateTime date) =>
@@ -506,13 +643,13 @@ public sealed class StatelessnessTests
 
     private static AfterEvent Case(string name) => name switch
     {
-        nameof(SexOne) => SexOne,
-        nameof(SexTwo) => SexTwo,
-        nameof(AgeKnown) => AgeKnown,
-        nameof(AgeMissingInterview) => AgeMissingInterview,
-        nameof(OnsetMay) => OnsetMay,
-        nameof(OnsetNewYear) => OnsetNewYear,
-        nameof(OnsetMissing) => OnsetMissing,
+        nameof(ExpandedLayout) => ExpandedLayout,
+        nameof(CompactLayout) => CompactLayout,
+        nameof(CompleteTerm) => CompleteTerm,
+        nameof(OpenTerm) => OpenTerm,
+        nameof(MidyearMark) => MidyearMark,
+        nameof(NewYearMark) => NewYearMark,
+        nameof(MissingMark) => MissingMark,
         nameof(FirstDayTwo) => FirstDayTwo,
         nameof(DefaultFirstDay) => DefaultFirstDay,
         _ => throw new ArgumentOutOfRangeException(nameof(name), name, "No field-event case has this name."),
@@ -521,43 +658,92 @@ public sealed class StatelessnessTests
     private static FieldEventResponse Fresh(Func<CheckCodeInterpreter, FieldEventResponse> call) =>
         call(new CheckCodeInterpreter());
 
-    // Assigned numbers are compared as doubles, whatever numeric type the function returns.
-    private static double Number(object? value) => Convert.ToDouble(value, CultureInfo.InvariantCulture);
-
     private static (string, object?)[] Snapshot(IReadOnlyDictionary<string, object?> values) =>
         values.Select(entry => (entry.Key, entry.Value)).ToArray();
 
-    /// <summary>
-    /// Compares two responses member by member. Record equality would compare the lists by reference, so it is not
-    /// used.
-    /// </summary>
-    private static void AssertSameResponse(FieldEventResponse expected, FieldEventResponse actual)
+    // Detach every collection; fixture assignments contain only immutable scalar values.
+    private static ResponseSnapshot Snapshot(FieldEventResponse response) => new(
+        response.Enabled.ToImmutableArray(),
+        response.Disabled.ToImmutableArray(),
+        response.Cleared.ToImmutableArray(),
+        response.Assigned.OrderBy(entry => entry.Key, StringComparer.Ordinal)
+            .Select(entry => (entry.Key, entry.Value)).ToImmutableArray(),
+        response.Dialogs.Select(dialog => (dialog.Message, dialog.Title)).ToImmutableArray(),
+        DiagnosticValues(response.Diagnostics).ToImmutableArray());
+
+    private static void AssertSameResponse(FieldEventResponse expected, FieldEventResponse actual) =>
+        AssertSameResponse(Snapshot(expected), Snapshot(actual));
+
+    // Compare contents, not the collection identities in the snapshot record.
+    private static void AssertSameResponse(ResponseSnapshot expected, ResponseSnapshot actual)
     {
-        Assert.Equal(expected.Enabled, actual.Enabled);
-        Assert.Equal(expected.Disabled, actual.Disabled);
-        Assert.Equal(expected.Cleared, actual.Cleared);
-
-        Assert.Equal(
-            expected.Assigned.Keys.Order(StringComparer.Ordinal),
-            actual.Assigned.Keys.Order(StringComparer.Ordinal));
-        foreach (KeyValuePair<string, object?> entry in expected.Assigned)
-        {
-            object? actualValue = actual.Assigned[entry.Key];
-            Assert.True(
-                Equals(entry.Value, actualValue),
-                $"Assigned {entry.Key}: expected {entry.Value ?? "null"}, got {actualValue ?? "null"}.");
-        }
-
-        Assert.Equal(
-            expected.Dialogs.Select(dialog => (dialog.Message, dialog.Title)),
-            actual.Dialogs.Select(dialog => (dialog.Message, dialog.Title)));
-        AssertSameDiagnostics(expected.Diagnostics, actual.Diagnostics);
+        Assert.Equal(expected.Enabled.AsEnumerable(), actual.Enabled.AsEnumerable());
+        Assert.Equal(expected.Disabled.AsEnumerable(), actual.Disabled.AsEnumerable());
+        Assert.Equal(expected.Cleared.AsEnumerable(), actual.Cleared.AsEnumerable());
+        Assert.Equal(expected.Assigned.AsEnumerable(), actual.Assigned.AsEnumerable());
+        Assert.Equal(expected.Dialogs.AsEnumerable(), actual.Dialogs.AsEnumerable());
+        Assert.Equal(expected.Diagnostics.AsEnumerable(), actual.Diagnostics.AsEnumerable());
     }
 
     private static void AssertSameDiagnostics(IReadOnlyList<Diagnostic> expected, IReadOnlyList<Diagnostic> actual) =>
-        Assert.Equal(
-            expected.Select(item => (item.Severity, item.Form, item.Line, item.Command, item.Message)),
-            actual.Select(item => (item.Severity, item.Form, item.Line, item.Command, item.Message)));
+        Assert.Equal(DiagnosticValues(expected), DiagnosticValues(actual));
+
+    private static IEnumerable<(DiagnosticSeverity, string, int?, string, string)> DiagnosticValues(
+        IReadOnlyList<Diagnostic> diagnostics) =>
+        diagnostics.Select(item => (item.Severity, item.Form, item.Line, item.Command, item.Message));
+
+    private sealed record ResponseSnapshot(
+        ImmutableArray<string> Enabled,
+        ImmutableArray<string> Disabled,
+        ImmutableArray<string> Cleared,
+        ImmutableArray<(string Key, object? Value)> Assigned,
+        ImmutableArray<(string Message, string? Title)> Dialogs,
+        ImmutableArray<(DiagnosticSeverity, string, int?, string, string)> Diagnostics);
+
+    private sealed class RunRendezvous(int participants)
+    {
+        private readonly TaskCompletionSource ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly int participantCount = participants;
+        private int remaining = participants;
+
+        public bool AllArrived => ready.Task.IsCompletedSuccessfully;
+
+        public void ArriveAndWait()
+        {
+            if (Interlocked.Decrement(ref remaining) == 0)
+            {
+                ready.SetResult();
+            }
+
+            if (!ready.Task.Wait(TimeSpan.FromSeconds(10)))
+            {
+                throw new TimeoutException(
+                    $"Not all {participantCount} concurrent Run calls reached their first values read.");
+            }
+        }
+    }
+
+    private sealed class FirstReadValues(IReadOnlyDictionary<string, object?> values, Action onFirstRead)
+        : IReadOnlyDictionary<string, object?>
+    {
+        private Action? firstRead = onFirstRead;
+
+        public object? this[string key] => Read()[key];
+        public int Count => Read().Count;
+        public IEnumerable<string> Keys => Read().Keys;
+        public IEnumerable<object?> Values => Read().Values;
+
+        public bool ContainsKey(string key) => Read().ContainsKey(key);
+        public bool TryGetValue(string key, out object? value) => Read().TryGetValue(key, out value);
+        public IEnumerator<KeyValuePair<string, object?>> GetEnumerator() => Read().GetEnumerator();
+        IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+
+        private IReadOnlyDictionary<string, object?> Read()
+        {
+            Interlocked.Exchange(ref firstRead, null)?.Invoke();
+            return values;
+        }
+    }
 
     /// <summary>One <c>FieldAfter</c> event: the form, its program, the field and the whole current record.</summary>
     private sealed record AfterEvent(

@@ -8,8 +8,8 @@ namespace EpiInfo.CheckCode.Tests;
 /// <summary>
 /// Tests of the check-code function <c>EPIWEEK(d [, n])</c>: <see cref="EpiWeek"/> against the legacy rules of
 /// <c>Epi.Core.EnterInterpreter/Rules/Functions/Rule_EPIWEEK.cs</c> (fields L16-17, <c>Execute</c> L40-72,
-/// <c>GetMMWRStart</c> L104-142), and the interpreter's handling of a missing date, which legacy cannot answer
-/// statelessly (C-22). Every case is database-free.
+/// <c>GetMMWRStart</c> L104-142), and the interpreter's recovery from missing dates and evaluation exceptions.
+/// Every case is database-free.
 /// </summary>
 /// <remarks>
 /// Whole-date arithmetic expectations use the legacy rule as ported by <c>testdata/tools/epi_functions.py</c>
@@ -19,10 +19,10 @@ namespace EpiInfo.CheckCode.Tests;
 /// </remarks>
 public sealed class EpiWeekTests
 {
-    private const string FormName = "FoodHistory";
+    private const string FormName = "SyntheticWeekForm";
     private const string EpiWeekCommand = "EPIWEEK";
-    private const string OnsetDate = "OnsetDate";
-    private const string OnsetWeek = "OnsetWeek";
+    private const string DateField = "SampleDate";
+    private const string WeekField = "WeekNumber";
     private const string EarlierField = "A";
     private const string LaterField = "B";
 
@@ -36,13 +36,12 @@ public sealed class EpiWeekTests
     private const int FirstDayProbeMondayWeek = 53;
 
     [Theory]
-    // EC-WEEK-01..05 of testdata/scenarios/check_code_scenarios.json (FoodHistory OnsetDate.After).
+    // Legacy-rule vectors from epi_functions.py epiweek(d), including 53-week years (2008, 2014, 2020).
     [InlineData("2011-01-01", 52)]
     [InlineData("2011-01-02", 1)]
     [InlineData("2011-05-04", 18)]
     [InlineData("2012-12-29", 52)]
     [InlineData("2012-12-30", 1)]
-    // Further year boundaries, including 53-week years (2008, 2014, 2020), from epi_functions.py epiweek(d).
     [InlineData("2015-01-03", 53)]
     [InlineData("2015-12-31", 52)]
     [InlineData("2016-01-02", 52)]
@@ -295,10 +294,15 @@ public sealed class EpiWeekTests
     {
         InCulture(cultureName, () =>
         {
-            // Use the UTC year so the fraction matches the year the parser would fill in.
-            string text = timePrefix + DateTime.UtcNow.Year.ToString(CultureInfo.InvariantCulture);
-            Assert.True(DateTime.TryParse(text, CultureInfo.CurrentCulture, DateTimeStyles.None, out _));
-            Assert.Null(EpiWeek.Compute(text, null));
+            // Cover a fixed span of possible default Gregorian years without reading the clock.
+            for (int year = 1900; year <= 2199; year++)
+            {
+                string text = timePrefix + year.ToString(CultureInfo.InvariantCulture);
+                Assert.True(DateTime.TryParse(text, CultureInfo.CurrentCulture,
+                    DateTimeStyles.NoCurrentDateDefault, out var parsed), text);
+                Assert.Equal(DateTime.MinValue, parsed.Date);
+                Assert.Null(EpiWeek.Compute(text, null));
+            }
         });
     }
 
@@ -310,11 +314,20 @@ public sealed class EpiWeekTests
         CultureInfo culture = WithCalendar(cultureName, calendarName);
         InCulture(culture, () =>
         {
-            // Match the year that the parser would supply to this time-only text.
-            int year = culture.DateTimeFormat.Calendar.GetYear(DateTime.UtcNow);
-            string text = "10:30:01 -" + year.ToString("D4", CultureInfo.InvariantCulture);
-            Assert.True(DateTime.TryParse(text, CultureInfo.CurrentCulture, DateTimeStyles.None, out _));
-            Assert.Null(EpiWeek.Compute(text, null));
+            // Try every positive era year that can also be written as a legal offset, up to -1400.
+            for (int year = 1; year <= 1400; year++)
+            {
+                int minutes = year % 100;
+                if (minutes >= 60)
+                {
+                    continue;
+                }
+
+                string text = "09:30:01 -" + year.ToString("D4", CultureInfo.InvariantCulture);
+                Assert.True(DateTimeOffset.TryParse(text, culture, DateTimeStyles.None, out var parsed), text);
+                Assert.Equal(-new TimeSpan(year / 100, minutes, 0), parsed.Offset);
+                Assert.Null(EpiWeek.Compute(text, null));
+            }
         });
     }
 
@@ -363,7 +376,7 @@ public sealed class EpiWeekTests
     {
         // C-22: legacy reused the previous call's date, or threw on the first call; a stateless interpreter
         // reports an error on the ASSIGN line (4) and runs the statements around it.
-        FieldEventResponse response = RunOnsetDateAfter(OnsetDate, onsetDate: null);
+        FieldEventResponse response = RunSampleDateAfter(sampleDate: null);
 
         Diagnostic diagnostic = Assert.Single(response.Diagnostics);
         Assert.Equal(DiagnosticSeverity.Error, diagnostic.Severity);
@@ -372,47 +385,78 @@ public sealed class EpiWeekTests
         Assert.Equal(EpiWeekCommand, diagnostic.Command);
         Assert.Contains(EpiWeekCommand, diagnostic.Message, StringComparison.Ordinal);
 
-        Assert.False(response.Assigned.ContainsKey(OnsetWeek));
-        Assert.DoesNotContain(OnsetWeek, response.Cleared);
+        Assert.False(response.Assigned.ContainsKey(WeekField));
+        Assert.DoesNotContain(WeekField, response.Cleared);
         Assert.Equal(SurroundingFields, response.Enabled);
         Assert.Empty(response.Disabled);
         Assert.Empty(response.Dialogs);
     }
 
+    [Theory]
+    [InlineData("0001-06-01", false, null)]
+    [InlineData("9999-06-01", false, null)]
+    [InlineData("9999-06-01", true, null)]
+    [InlineData(FirstDayProbeDate, false, 10_000_000)]
+    public void EvaluationExceptionIsARedactedErrorThatSkipsOnlyItsStatement(
+        string date, bool useDateText, int? secondArgument)
+    {
+        object dateArgument = useDateText ? date : ParseDate(date);
+        string? secondArgumentText = secondArgument?.ToString(CultureInfo.InvariantCulture);
+
+        InCulture("", () =>
+        {
+            Assert.Throws<ArgumentOutOfRangeException>(() => EpiWeek.Compute(dateArgument, secondArgument));
+
+            FieldEventResponse response = RunSampleDateAfter(dateArgument, secondArgumentText);
+
+            Diagnostic diagnostic = Assert.Single(response.Diagnostics);
+            Assert.Equal(
+                new Diagnostic(DiagnosticSeverity.Error, FormName, 4, EpiWeekCommand,
+                    "EPIWEEK could not be evaluated; the statement was skipped."),
+                diagnostic);
+            Assert.DoesNotContain(diagnostic.Message, char.IsAsciiDigit);
+            Assert.Empty(response.Assigned);
+            Assert.Empty(response.Cleared);
+            Assert.Equal(SurroundingFields, response.Enabled);
+            Assert.Empty(response.Disabled);
+            Assert.Empty(response.Dialogs);
+        });
+    }
+
     // These literals overflow double, so the first day stays Sunday.
     public static TheoryData<string, string, int> OverflowingSecondArguments => new()
     {
-        { "OnsetDate, 1e309", FirstDayProbeDate, FirstDayProbeSundayWeek },
-        { "OnsetDate, 1E999", FirstDayProbeDate, FirstDayProbeSundayWeek },
-        { "OnsetDate, #" + string.Concat(Enumerable.Repeat("1A", 129)), FirstDayProbeDate, FirstDayProbeSundayWeek },
+        { "1e309", FirstDayProbeDate, FirstDayProbeSundayWeek },
+        { "1E999", FirstDayProbeDate, FirstDayProbeSundayWeek },
+        { "#" + string.Concat(Enumerable.Repeat("1A", 129)), FirstDayProbeDate, FirstDayProbeSundayWeek },
     };
 
     [Theory]
-    // EC-WEEK-03 through the interpreter, and the second argument parsed from the program text.
-    [InlineData("OnsetDate", "2011-05-04", 18)]
-    [InlineData("OnsetDate, 2", FirstDayProbeDate, FirstDayProbeMondayWeek)]
-    [InlineData("OnsetDate, 2L", FirstDayProbeDate, FirstDayProbeMondayWeek)]
-    [InlineData("OnsetDate, 2u", FirstDayProbeDate, FirstDayProbeMondayWeek)]
-    [InlineData("OnsetDate, 2UL", FirstDayProbeDate, FirstDayProbeMondayWeek)]
-    [InlineData("OnsetDate, 2lu", FirstDayProbeDate, FirstDayProbeMondayWeek)]
-    [InlineData("OnsetDate, .2E1", FirstDayProbeDate, FirstDayProbeMondayWeek)]
-    [InlineData("OnsetDate, 20e-1", FirstDayProbeDate, FirstDayProbeMondayWeek)]
-    [InlineData("OnsetDate, 2.5", FirstDayProbeDate, FirstDayProbeSundayWeek)]
+    // The synthetic date is 227 days after the MMWR start (2023-12-31), week 33 per epi_functions.py epiweek(d).
+    [InlineData(null, "2024-08-14", 33)]
+    [InlineData("2", FirstDayProbeDate, FirstDayProbeMondayWeek)]
+    [InlineData("2L", FirstDayProbeDate, FirstDayProbeMondayWeek)]
+    [InlineData("2u", FirstDayProbeDate, FirstDayProbeMondayWeek)]
+    [InlineData("2UL", FirstDayProbeDate, FirstDayProbeMondayWeek)]
+    [InlineData("2lu", FirstDayProbeDate, FirstDayProbeMondayWeek)]
+    [InlineData(".2E1", FirstDayProbeDate, FirstDayProbeMondayWeek)]
+    [InlineData("20e-1", FirstDayProbeDate, FirstDayProbeMondayWeek)]
+    [InlineData("2.5", FirstDayProbeDate, FirstDayProbeSundayWeek)]
     // epi_functions.py gives week 50 for first day 25 and week 31 for first day 153.
-    [InlineData("OnsetDate, 26", FirstDayProbeDate, 50)]
-    [InlineData("OnsetDate, #1a", FirstDayProbeDate, 50)]
-    [InlineData("OnsetDate, #1A", FirstDayProbeDate, 50)]
-    [InlineData("OnsetDate, #9A", FirstDayProbeDate, 31)]
+    [InlineData("26", FirstDayProbeDate, 50)]
+    [InlineData("#1a", FirstDayProbeDate, 50)]
+    [InlineData("#1A", FirstDayProbeDate, 50)]
+    [InlineData("#9A", FirstDayProbeDate, 31)]
     // The hex value fits in a double, not a UInt64 or the evaluator's Int32 first-day argument.
-    [InlineData("OnsetDate, #1A2B3C4D5E6F7A8B9C", FirstDayProbeDate, FirstDayProbeSundayWeek)]
+    [InlineData("#1A2B3C4D5E6F7A8B9C", FirstDayProbeDate, FirstDayProbeSundayWeek)]
     [MemberData(nameof(OverflowingSecondArguments))]
-    public void PresentDateAssignsTheWeek(string arguments, string onsetDate, int expectedWeek)
+    public void PresentDateAssignsTheWeek(string? secondArgument, string date, int expectedWeek)
     {
-        FieldEventResponse response = RunOnsetDateAfter(arguments, ParseDate(onsetDate));
+        FieldEventResponse response = RunSampleDateAfter(ParseDate(date), secondArgument);
 
         Assert.Empty(response.Diagnostics);
-        Assert.True(response.Assigned.TryGetValue(OnsetWeek, out object? week));
-        Assert.Equal(expectedWeek, Convert.ToDouble(week, CultureInfo.InvariantCulture));
+        Assert.True(response.Assigned.TryGetValue(WeekField, out object? week));
+        Assert.Equal(expectedWeek, Assert.IsType<int>(week));
         Assert.Empty(response.Cleared);
         Assert.Equal(SurroundingFields, response.Enabled);
     }
@@ -427,7 +471,7 @@ public sealed class EpiWeekTests
     [MemberData(nameof(UnsupportedSecondArguments))]
     public void UnsupportedSecondArgumentWarnsWithoutEchoingItsValue(string argument, string command)
     {
-        FieldEventResponse response = RunOnsetDateAfter($"OnsetDate, {argument}", ParseDate(FirstDayProbeDate));
+        FieldEventResponse response = RunSampleDateAfter(ParseDate(FirstDayProbeDate), argument);
 
         Assert.Equal(
             new Diagnostic(DiagnosticSeverity.Warning, FormName, 4, command,
@@ -442,21 +486,21 @@ public sealed class EpiWeekTests
     {
         InCulture("en-GB", () =>
         {
-            FieldEventResponse response = RunOnsetDateAfter(OnsetDate, "05/04/2011");
+            FieldEventResponse response = RunSampleDateAfter("05/04/2011");
 
             Assert.Empty(response.Diagnostics);
-            Assert.Equal(14, Assert.IsType<int>(response.Assigned[OnsetWeek]));
+            Assert.Equal(14, Assert.IsType<int>(response.Assigned[WeekField]));
         });
     }
 
     [Fact]
     public void UnparseableDateTextAssignsNullWithoutError()
     {
-        // A null result of a present argument is a value, unlike a missing date: OnsetWeek is assigned null.
-        FieldEventResponse response = RunOnsetDateAfter(OnsetDate, onsetDate: "not a date");
+        // A null result of a present argument is a value, unlike a missing date: WeekNumber is assigned null.
+        FieldEventResponse response = RunSampleDateAfter("not a date");
 
         Assert.Empty(response.Diagnostics);
-        Assert.True(response.Assigned.TryGetValue(OnsetWeek, out object? week));
+        Assert.True(response.Assigned.TryGetValue(WeekField, out object? week));
         Assert.Null(week);
         Assert.Empty(response.Cleared);
         Assert.Equal(SurroundingFields, response.Enabled);
@@ -503,30 +547,30 @@ public sealed class EpiWeekTests
         }
     }
 
-    // The FoodHistory OnsetDate After block of testdata/sql/03_forms.sql, with an ENABLE before and after the ASSIGN so
-    // that a skipped statement is told apart from an abandoned section. Lines: 1 Field, 2 After, 3 ENABLE A,
-    // 4 ASSIGN, 5 ENABLE B.
-    private static FieldEventResponse RunOnsetDateAfter(string arguments, object? onsetDate)
+    // Synthetic After block: the two ENABLE statements distinguish a skipped assignment from an abandoned section.
+    // Lines: 1 Field, 2 After, 3 ENABLE A, 4 ASSIGN, 5 ENABLE B.
+    private static FieldEventResponse RunSampleDateAfter(object? sampleDate, string? secondArgument = null)
     {
+        string arguments = secondArgument is null ? DateField : $"{DateField}, {secondArgument}";
         string program = string.Join(
             "\n",
-            "Field OnsetDate",
+            $"Field {DateField}",
             "After",
             $"ENABLE {EarlierField}",
-            $"ASSIGN {OnsetWeek} = EPIWEEK({arguments})",
+            $"ASSIGN {WeekField} = EPIWEEK({arguments})",
             $"ENABLE {LaterField}",
             "End-After",
             "End-Field");
 
         var values = new Dictionary<string, object?>
         {
-            [OnsetDate] = onsetDate,
-            [OnsetWeek] = null,
+            [DateField] = sampleDate,
+            [WeekField] = null,
             [EarlierField] = null,
             [LaterField] = null,
         };
 
-        return new CheckCodeInterpreter().Run(FormName, program, "FieldAfter", OnsetDate, values);
+        return new CheckCodeInterpreter().Run(FormName, program, "FieldAfter", DateField, values);
     }
 
     private static DateTime ParseDate(string date) =>

@@ -27,68 +27,41 @@ public sealed class EvaluatorTests
     // Run wraps its body in "Field T" and "After" lines, so body line n is program line n + 2.
     private const int BodyLineOffset = 2;
 
-    private const string FeverWarning =
-        "Warning: A fever temperature has been entered, but 'fever' was not selected as a symptom.";
-
     private const string SampleGuid = "0f8fad5b-d9cb-469f-a165-70867728950e";
 
     // The invariant text of 2011-01-15, which de-DE writes as "15.01.2011 00:00:00".
     private const string InvariantDateText = "01/15/2011 00:00:00";
 
-    // The CaseReport Sex block of testdata/sql/03_forms.sql (metaViews.CheckCode, L31-41), line for line.
-    private static readonly string SexProgram = string.Join(
-        "\n",
-        "Field Sex",
-        "\tAfter",
-        "\t\t//add code here",
-        "\t\tIF Sex = \"1\" THEN",
-        "\t\t\tENABLE Pregnant",
-        "\t\tELSE",
-        "\t\t\tDISABLE Pregnant",
-        "\t\t\tCLEAR Pregnant",
-        "\t\tEND-IF",
-        "\tEnd-After",
-        "End-Field");
+    // Synthetic programs exercise evaluator behavior independently of stored form programs.
+    private static readonly string DeliveryModeProgram = Lines(
+        "Field DeliveryMode After",
+        "    // Only courier deliveries need a drop point.",
+        "    IF DeliveryMode = \"courier\" THEN ENABLE DropPoint",
+        "    ELSE DISABLE DropPoint CLEAR DropPoint END-IF",
+        "End-After End-Field");
 
-    // The FoodHistory DOB block of testdata/sql/03_forms.sql (metaViews.CheckCode, L55-62), line for line.
-    private static readonly string DobProgram = string.Join(
-        "\n",
-        "Field DOB",
-        "\tAfter",
-        "\t\t// Assigns the difference in years between the value entered into DOB and the value",
-        "\t\t// entered into DateOfInterview to the AGE field. This acts as an automatic age",
-        "\t\t// calculator during data entry.",
-        "\t\tASSIGN AGE = YEARS(DOB, DateofInterview)",
-        "\tEnd-After",
-        "End-Field");
+    private static readonly string ElapsedYearsProgram = Lines(
+        "Field InstalledOn After",
+        "    // Store the elapsed years at the inspection date.",
+        "    ASSIGN ELAPSEDYEARS = YEARS(InstalledOn, InspectedOn)",
+        "End-After End-Field");
 
-    // The FoodHistory Asian block of testdata/sql/03_forms.sql (metaViews.CheckCode, L76-85), line for line.
-    private static readonly string AsianProgram = string.Join(
-        "\n",
-        "Field Asian",
-        "\tClick",
-        "\t\tASSIGN Black = (-)",
-        "\t\tASSIGN AmericanIndianAlaskanNative = (-)",
-        "\t\tASSIGN NativeHawaiianOtherPacificIslander = (-)",
-        "\t\tASSIGN White = (-)",
-        "\t\tASSIGN Multiracial = (-)",
-        "\t\tASSIGN UnknownOther = (-)",
-        "\tEnd-Click",
-        "End-Field");
+    private static readonly string PreferredSlotProgram = Lines(
+        "Field PreferredSlot Click",
+        "    ASSIGN EveningSlot = (-)",
+        "    ASSIGN MorningSlot = (-)",
+        "    ASSIGN MiddaySlot = (-)",
+        "    ASSIGN WeekendSlot = (-)",
+        "    ASSIGN WeekdaySlot = (-)",
+        "    ASSIGN FlexibleSlot = (-)",
+        "End-Click End-Field");
 
-    // The FoodHistory FeverTemp block of testdata/sql/03_forms.sql (metaViews.CheckCode, L150-159), line for line,
-    // with the SQL '' written as '.
-    private static readonly string FeverTempProgram = string.Join(
-        "\n",
-        "Field FeverTemp",
-        "\tAfter",
-        "\t\t// if the fever temperature field has been filled in and the fever checkbox is unchecked,",
-        "\t\t// prompt the user that there might be a problem.",
-        "\t\tIF NOT FeverTemp = (.) AND Fever = (-) THEN",
-        "\t\t\tDIALOG \"" + FeverWarning + "\"",
-        "\t\tEND-IF",
-        "\tEnd-After",
-        "End-Field");
+    private static readonly string RateConfirmationProgram = Lines(
+        "Field MeasuredRate After",
+        "    // Ask for confirmation only when a reading exists.",
+        "    IF NOT MeasuredRate = (.) AND RateConfirmed = (-) THEN",
+        "        DIALOG \"Confirm the reading before continuing.\" END-IF",
+        "End-After End-Field");
 
     // One Field T block with all three sections, each enabling a different field.
     private static readonly string ThreeSectionProgram = string.Join(
@@ -268,7 +241,7 @@ public sealed class EvaluatorTests
 
     /// <summary>
     /// Branch 8 (L220-230): two strings compare trimmed and ignoring case; other values compare with
-    /// <see cref="IComparable"/>, so <c>Fever = (-)</c> holds for an unchecked box; two values that are not
+    /// <see cref="IComparable"/>, so <c>ToggleOption = (-)</c> holds for an unchecked box; two values that are not
     /// comparable are equal, because legacy left its comparison result at 0.
     /// </summary>
     [Theory]
@@ -394,9 +367,9 @@ public sealed class EvaluatorTests
     [InlineData(false, true)]
     [InlineData(true, false)]
     [InlineData(null, false)]
-    public void FalseLiteralMatchesOnlyAnUncheckedBox(object? fever, bool enabled)
+    public void FalseLiteralMatchesOnlyAnUncheckedBox(object? toggleOption, bool enabled)
     {
-        FieldEventResponse response = Run("IF Fever = (-) THEN ENABLE X END-IF", ("Fever", fever), ("X", null));
+        FieldEventResponse response = Run("IF ToggleOption = (-) THEN ENABLE X END-IF", ("ToggleOption", toggleOption), ("X", null));
 
         Assert.Equal(enabled ? new[] { "X" } : Array.Empty<string>(), response.Enabled);
         Assert.Empty(response.Diagnostics);
@@ -468,8 +441,8 @@ public sealed class EvaluatorTests
     public void UnconvertibleBooleanTextSkipsTheIfAndTheSectionContinues()
     {
         FieldEventResponse response = Run(
-            Lines("ENABLE W", "IF Fever = \"maybe\" THEN", "ENABLE X", "END-IF", "ENABLE V"),
-            ("Fever", true),
+            Lines("ENABLE W", "IF ToggleOption = \"maybe\" THEN", "ENABLE X", "END-IF", "ENABLE V"),
+            ("ToggleOption", true),
             ("W", null),
             ("X", null),
             ("V", null));
@@ -486,8 +459,8 @@ public sealed class EvaluatorTests
     public void UnconvertibleBooleanTextOnOneLineKeepsTheNeighbouringStatements()
     {
         FieldEventResponse response = Run(
-            "ENABLE W IF Fever = \"maybe\" THEN ENABLE X END-IF ENABLE V",
-            ("Fever", true),
+            "ENABLE W IF ToggleOption = \"maybe\" THEN ENABLE X END-IF ENABLE V",
+            ("ToggleOption", true),
             ("W", null),
             ("X", null),
             ("V", null));
@@ -520,7 +493,7 @@ public sealed class EvaluatorTests
             + new string(')', depth) + " END-IF ENABLE Parent "
             + NestingTestStack.Repeat("END-IF ", depth - 1) + "ENABLE Last";
 
-        NestingTestStack.Run(smallStack, () =>
+        NestingTestStack.Run(depth, smallStack, () =>
         {
             FieldEventResponse response = Run(body,
                 ("A", "1"), ("Start", new DateTime(2000, 1, 1)), ("Finish", new DateTime(2020, 1, 1)),
@@ -549,7 +522,7 @@ public sealed class EvaluatorTests
             "ASSIGN Result = " + NestingTestStack.Repeat("EPIWEEK(", depth) + "(.)" + new string(')', depth),
             "ENABLE Last");
 
-        NestingTestStack.Run(smallStack, () =>
+        NestingTestStack.Run(depth, smallStack, () =>
         {
             FieldEventResponse response = Run(body, ("Result", 123), ("First", null), ("Last", null));
 
@@ -628,9 +601,9 @@ public sealed class EvaluatorTests
     public void AndEvaluatesEveryComparison()
     {
         FieldEventResponse response = Run(
-            Lines("IF A = \"0\" AND Fever = \"maybe\" THEN", "ENABLE X", "END-IF", "ENABLE V"),
+            Lines("IF A = \"0\" AND ToggleOption = \"maybe\" THEN", "ENABLE X", "END-IF", "ENABLE V"),
             ("A", "1"),
-            ("Fever", true),
+            ("ToggleOption", true),
             ("X", null),
             ("V", null));
 
@@ -638,29 +611,25 @@ public sealed class EvaluatorTests
         AssertDiagnostic(Assert.Single(response.Diagnostics), DiagnosticSeverity.Error, BodyLine(1), "IF");
     }
 
-    /// <summary>
-    /// The seeded FoodHistory <c>FeverTemp</c> block (EC-FEVER-01 to EC-FEVER-03): the dialog shows only when a
-    /// temperature is entered and the fever box is unchecked, with no title, and the event's own field is neither
-    /// assigned nor cleared.
-    /// </summary>
+    /// <summary>A present but unconfirmed reading shows a titleless dialog and changes no fields.</summary>
     [Theory]
-    [InlineData(101.2, false, true)]
-    [InlineData(101.2, true, false)]
+    [InlineData(37.625, false, true)]
+    [InlineData(37.625, true, false)]
     [InlineData(null, false, false)]
     [InlineData(null, true, false)]
-    public void SeededFeverTemperatureBlockWarnsOnlyWithoutFever(object? feverTemp, bool fever, bool warns)
+    public void DialogPromptsOnlyForAnUnconfirmedReading(double? measuredRate, bool rateConfirmed, bool prompts)
     {
         FieldEventResponse response = RunProgram(
-            FeverTempProgram,
+            RateConfirmationProgram,
             "FieldAfter",
-            "FeverTemp",
-            ("FeverTemp", feverTemp),
-            ("Fever", fever));
+            "MeasuredRate",
+            ("MeasuredRate", measuredRate),
+            ("RateConfirmed", rateConfirmed));
 
-        if (warns)
+        if (prompts)
         {
             DialogMessage dialog = Assert.Single(response.Dialogs);
-            Assert.Equal(FeverWarning, dialog.Message);
+            Assert.Equal("Confirm the reading before continuing.", dialog.Message);
             Assert.Null(dialog.Title);
         }
         else
@@ -668,8 +637,6 @@ public sealed class EvaluatorTests
             Assert.Empty(response.Dialogs);
         }
 
-        Assert.DoesNotContain("FeverTemp", response.Assigned);
-        Assert.DoesNotContain("FeverTemp", response.Cleared);
         Assert.Empty(response.Assigned);
         Assert.Empty(response.Cleared);
         Assert.Empty(response.Enabled);
@@ -678,32 +645,33 @@ public sealed class EvaluatorTests
     }
 
     /// <summary>
-    /// The seeded CaseReport <c>Sex</c> block (LY-01, LY-02): a true condition runs the THEN statements, any other
-    /// value, a missing one included, the ELSE statements.
+    /// THEN enables the drop point for courier delivery; ELSE disables and clears it for all other values,
+    /// including a missing delivery mode.
     /// </summary>
     [Theory]
-    [InlineData("1", true)]
-    [InlineData("2", false)]
+    [InlineData("courier", true)]
+    [InlineData("pickup", false)]
     [InlineData(null, false)]
-    public void SeededSexBlockRunsThenOrElse(string? sex, bool pregnantEnabled)
+    public void IfElseEnablesOrDisablesAndClearsTheDropPoint(string? deliveryMode, bool dropPointEnabled)
     {
-        FieldEventResponse response =
-            RunProgram(SexProgram, "FieldAfter", "Sex", ("Sex", sex), ("Pregnant", "1"));
+        FieldEventResponse response = RunProgram(
+            DeliveryModeProgram, "FieldAfter", "DeliveryMode", ("DeliveryMode", deliveryMode), ("DropPoint", "bay C"));
 
-        if (pregnantEnabled)
+        if (dropPointEnabled)
         {
-            Assert.Equal(new[] { "Pregnant" }, response.Enabled);
+            Assert.Equal(new[] { "DropPoint" }, response.Enabled);
             Assert.Empty(response.Disabled);
             Assert.Empty(response.Cleared);
         }
         else
         {
             Assert.Empty(response.Enabled);
-            Assert.Equal(new[] { "Pregnant" }, response.Disabled);
-            Assert.Equal(new[] { "Pregnant" }, response.Cleared);
+            Assert.Equal(new[] { "DropPoint" }, response.Disabled);
+            Assert.Equal(new[] { "DropPoint" }, response.Cleared);
         }
 
         Assert.Empty(response.Assigned);
+        Assert.Empty(response.Dialogs);
         Assert.Empty(response.Diagnostics);
     }
 
@@ -808,57 +776,51 @@ public sealed class EvaluatorTests
     [Fact]
     public void AssignRecordsTheEvaluatedValue()
     {
-        var interview = new DateTime(2011, 5, 11);
+        var scheduled = new DateTime(2022, 8, 24);
         FieldEventResponse response = Run(
-            "ASSIGN X = (.) ASSIGN Black = (-) ASSIGN S = \"a b\" ASSIGN N = Temp ASSIGN D = Interview",
+            "ASSIGN X = (.) ASSIGN Pending = (-) ASSIGN S = \"a b\" ASSIGN N = Length ASSIGN D = ScheduledOn",
             ("X", "5"),
-            ("Black", true),
+            ("Pending", true),
             ("S", null),
             ("N", null),
             ("D", null),
-            ("Temp", 101.2),
-            ("Interview", interview));
+            ("Length", 64.375),
+            ("ScheduledOn", scheduled));
 
-        Assert.Equal(new[] { "X", "Black", "S", "N", "D" }, response.Assigned.Keys);
+        Assert.Equal(new[] { "X", "Pending", "S", "N", "D" }, response.Assigned.Keys);
         Assert.Null(response.Assigned["X"]);
-        Assert.False(Assert.IsType<bool>(response.Assigned["Black"]));
+        Assert.False(Assert.IsType<bool>(response.Assigned["Pending"]));
         Assert.Equal("a b", Assert.IsType<string>(response.Assigned["S"]));
-        Assert.Equal(101.2, Assert.IsType<double>(response.Assigned["N"]));
-        Assert.Equal(interview, Assert.IsType<DateTime>(response.Assigned["D"]));
+        Assert.Equal(64.375, Assert.IsType<double>(response.Assigned["N"]));
+        Assert.Equal(scheduled, Assert.IsType<DateTime>(response.Assigned["D"]));
         Assert.Empty(response.Cleared);
         Assert.Empty(response.Diagnostics);
     }
 
-    /// <summary>
-    /// The seeded FoodHistory <c>Asian</c> Click block (EC-RACE-01, the box already toggled on): every other race
-    /// box is assigned <c>false</c> in program order, and the clicked box is neither assigned nor cleared.
-    /// </summary>
+    /// <summary>Click assigns false to every other slot in program order and leaves the clicked slot unchanged.</summary>
     [Fact]
-    public void SeededAsianClickBlockUnchecksTheOtherRaces()
+    public void ClickUnchecksTheOtherSlotsInProgramOrder()
     {
         FieldEventResponse response = RunProgram(
-            AsianProgram,
+            PreferredSlotProgram,
             "FieldClick",
-            "Asian",
-            ("White", true),
-            ("Asian", true),
-            ("Black", null),
-            ("AmericanIndianAlaskanNative", null),
-            ("NativeHawaiianOtherPacificIslander", null),
-            ("Multiracial", null),
-            ("UnknownOther", null));
+            "preferredslot",
+            ("FlexibleSlot", true),
+            ("PreferredSlot", true),
+            ("MiddaySlot", false),
+            ("MorningSlot", null),
+            ("EveningSlot", true),
+            ("WeekdaySlot", false),
+            ("WeekendSlot", null));
 
         Assert.Equal(
-            new[]
-            {
-                "Black", "AmericanIndianAlaskanNative", "NativeHawaiianOtherPacificIslander", "White", "Multiracial",
-                "UnknownOther",
-            },
+            new[] { "EveningSlot", "MorningSlot", "MiddaySlot", "WeekendSlot", "WeekdaySlot", "FlexibleSlot" },
             response.Assigned.Keys);
         Assert.All(response.Assigned.Values, value => Assert.False(Assert.IsType<bool>(value)));
-        Assert.DoesNotContain("Asian", response.Assigned);
-        Assert.DoesNotContain("Asian", response.Cleared);
         Assert.Empty(response.Cleared);
+        Assert.Empty(response.Enabled);
+        Assert.Empty(response.Disabled);
+        Assert.Empty(response.Dialogs);
         Assert.Empty(response.Diagnostics);
     }
 
@@ -898,56 +860,62 @@ public sealed class EvaluatorTests
 
     /// <summary>
     /// Program identifiers resolve to the record's keys ignoring case, and every effect carries the key's stored
-    /// casing: <c>ASSIGN AGE</c> assigns <c>Age</c>.
+    /// casing: <c>ASSIGN BATCHCODE</c> assigns <c>BatchCode</c>.
     /// </summary>
     [Fact]
     public void IdentifiersResolveIgnoringCaseAndEffectsUseStoredCasing()
     {
-        FieldEventResponse assigned = Run("ASSIGN AGE = \"5\"", ("Age", 1.0));
+        FieldEventResponse assigned = Run("ASSIGN BATCHCODE = \"box-7\"", ("BatchCode", "box-3"));
         FieldEventResponse states = Run(
-            "ENABLE pregnant DISABLE lastname CLEAR LASTNAME IF sex = \"1\" THEN ENABLE x END-IF",
-            ("Pregnant", null),
-            ("LastName", "Doe"),
-            ("Sex", "1"),
+            "ENABLE shelf DISABLE binlabel CLEAR BINLABEL IF zone = \"north\" THEN ENABLE x END-IF",
+            ("Shelf", null),
+            ("BinLabel", "old label"),
+            ("Zone", "north"),
             ("X", null));
 
-        Assert.Equal("Age", Assert.Single(assigned.Assigned.Keys), StringComparer.Ordinal);
-        Assert.Equal("5", assigned.Assigned["Age"]);
-        Assert.Equal(new[] { "Pregnant", "X" }, states.Enabled, StringComparer.Ordinal);
-        Assert.Equal(new[] { "LastName" }, states.Disabled, StringComparer.Ordinal);
-        Assert.Equal(new[] { "LastName" }, states.Cleared, StringComparer.Ordinal);
+        Assert.Equal("BatchCode", Assert.Single(assigned.Assigned.Keys), StringComparer.Ordinal);
+        Assert.Equal("box-7", assigned.Assigned["BatchCode"]);
+        Assert.Equal(new[] { "Shelf", "X" }, states.Enabled, StringComparer.Ordinal);
+        Assert.Equal(new[] { "BinLabel" }, states.Disabled, StringComparer.Ordinal);
+        Assert.Equal(new[] { "BinLabel" }, states.Cleared, StringComparer.Ordinal);
         Assert.Empty(states.Diagnostics);
     }
 
-    /// <summary>
-    /// The seeded FoodHistory <c>DOB</c> block (EC-AGE-01, EC-AGE-05): <c>YEARS</c> of two dates assigns the year
-    /// count to <c>Age</c> in its stored casing, and a missing interview date assigns null without an error.
-    /// </summary>
-    [Fact]
-    public void SeededDateOfBirthBlockAssignsTheAge()
+    /// <summary>Synthetic date pairs and the signed year counts from the legacy span formula.</summary>
+    public static TheoryData<DateTime, DateTime?, int?> ElapsedYearCases => new()
     {
-        FieldEventResponse computed = RunProgram(
-            DobProgram,
-            "FieldAfter",
-            "DOB",
-            ("DOB", new DateTime(1986, 1, 1)),
-            ("DateofInterview", new DateTime(2011, 5, 11)),
-            ("Age", null));
-        FieldEventResponse missing = RunProgram(
-            DobProgram,
-            "FieldAfter",
-            "DOB",
-            ("DOB", new DateTime(2011, 1, 20)),
-            ("DateofInterview", null),
-            ("Age", 30.0));
+        // The 3053-day span from 0001-01-01 lands on 0009-05-12, giving 9 - 1 years.
+        { new DateTime(1993, 10, 9), new DateTime(2002, 2, 17), 8 },
+        { new DateTime(2002, 2, 17), new DateTime(1993, 10, 9), -8 },
+        { new DateTime(1993, 10, 9), null, null },
+    };
 
-        Assert.Equal("Age", Assert.Single(computed.Assigned.Keys), StringComparer.Ordinal);
-        Assert.Equal(25.0, Convert.ToDouble(computed.Assigned["Age"], CultureInfo.InvariantCulture));
-        Assert.Empty(computed.Diagnostics);
+    /// <summary><c>YEARS</c> assigns a signed integer or, if the second date is missing, null without error.</summary>
+    [Theory]
+    [MemberData(nameof(ElapsedYearCases))]
+    public void YearsAssignsATypedCountOrNull(DateTime installedOn, DateTime? inspectedOn, int? expected)
+    {
+        FieldEventResponse response = RunProgram(
+            ElapsedYearsProgram,
+            "FieldAfter",
+            "InstalledOn",
+            ("InstalledOn", installedOn),
+            ("InspectedOn", inspectedOn),
+            ("ElapsedYears", 17.0));
 
-        Assert.Null(Assert.Contains("Age", missing.Assigned));
-        Assert.Empty(missing.Cleared);
-        Assert.Empty(missing.Diagnostics);
+        KeyValuePair<string, object?> assignment = Assert.Single(response.Assigned);
+        Assert.Equal("ElapsedYears", assignment.Key, StringComparer.Ordinal);
+        if (expected is int years)
+        {
+            Assert.Equal(years, Assert.IsType<int>(assignment.Value));
+        }
+        else
+        {
+            Assert.Null(assignment.Value);
+        }
+
+        Assert.Empty(response.Cleared);
+        Assert.Empty(response.Diagnostics);
     }
 
     /// <summary>
@@ -1041,7 +1009,8 @@ public sealed class EvaluatorTests
     }
 
     /// <summary>
-    /// Every block of the field runs, in program order, and a block of another field does not.
+    /// Matching blocks share working values in program order, so later effects can read and override earlier
+    /// ones. The intervening block for another field changes neither values nor effects.
     /// </summary>
     [Fact]
     public void EveryMatchingBlockRunsInProgramOrder()
@@ -1049,24 +1018,52 @@ public sealed class EvaluatorTests
         string program = Lines(
             "Field T",
             "After",
-            "ENABLE A",
+            "ENABLE FirstHint OptionsPanel",
+            "ASSIGN FlowStage = \"ready\"",
+            "CLEAR OldNote",
+            "ASSIGN DraftNote = \"temporary\"",
             "End-After",
             "End-Field",
             "Field U",
             "After",
-            "ENABLE C",
+            "ASSIGN FlowStage = \"blocked\"",
+            "ASSIGN OldNote = \"restored\"",
+            "ENABLE UnusedHint",
             "End-After",
             "End-Field",
             "Field t",
             "After",
-            "ENABLE B",
+            "IF FLOWSTAGE = \"ready\" AND OLDNOTE = (.) THEN",
+            "    ENABLE NextHint",
+            "    DISABLE OPTIONSPANEL",
+            "    ASSIGN StageCopy = flowstage",
+            "    CLEAR DraftNote",
+            "END-IF",
             "End-After",
             "End-Field");
 
-        FieldEventResponse response =
-            RunProgram(program, "FieldAfter", "T", ("A", null), ("B", null), ("C", null), ("T", null));
+        FieldEventResponse response = RunProgram(
+            program,
+            "FieldAfter",
+            "T",
+            ("T", null),
+            ("U", null),
+            ("FirstHint", null),
+            ("NextHint", null),
+            ("OptionsPanel", null),
+            ("UnusedHint", null),
+            ("FlowStage", "idle"),
+            ("OldNote", "original"),
+            ("DraftNote", null),
+            ("StageCopy", "previous"));
 
-        Assert.Equal(new[] { "A", "B" }, response.Enabled);
+        Assert.Equal(new[] { "FirstHint", "NextHint" }, response.Enabled);
+        Assert.Equal(new[] { "OptionsPanel" }, response.Disabled);
+        Assert.Equal(new[] { "OldNote", "DraftNote" }, response.Cleared);
+        Assert.Equal(new[] { "FlowStage", "StageCopy" }, response.Assigned.Keys);
+        Assert.Equal("ready", Assert.IsType<string>(response.Assigned["FlowStage"]));
+        Assert.Equal("ready", Assert.IsType<string>(response.Assigned["StageCopy"]));
+        Assert.Empty(response.Dialogs);
         Assert.Empty(response.Diagnostics);
     }
 
@@ -1103,6 +1100,69 @@ public sealed class EvaluatorTests
 
         Assert.StartsWith(
             "The event keyword must be Before, After or Click.", exception.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>Every invalid wire event paired with absent, blank and runnable programs.</summary>
+    public static TheoryData<string, string?> InvalidWireEventCalls
+    {
+        get
+        {
+            string[] events = ["FieldChange", "fieldafter", "FIELDCLICK", " FieldAfter", "FieldBefore ", "", " \t"];
+            var cases = new TheoryData<string, string?>();
+            foreach (string eventName in events)
+            {
+                cases.Add(eventName, null);
+                cases.Add(eventName, string.Empty);
+                cases.Add(eventName, " \n\t ");
+                cases.Add(eventName, ThreeSectionProgram);
+            }
+
+            return cases;
+        }
+    }
+
+    /// <summary>The facade rejects invalid wire events before returning for an absent or blank program.</summary>
+    [Theory]
+    [MemberData(nameof(InvalidWireEventCalls))]
+    public void FacadeRunRejectsInvalidWireEvents(string eventName, string? program)
+    {
+        ICheckCodeInterpreter interpreter = new CheckCodeInterpreter();
+        Dictionary<string, object?> record = ToRecord([("A", null), ("B", null), ("C", null), (EventField, null)]);
+
+        ArgumentException exception = Assert.Throws<ArgumentException>(
+            "eventName", () => interpreter.Run(FormName, program, eventName, EventField, record));
+
+        Assert.StartsWith(
+            "The event name must be exactly FieldBefore, FieldAfter or FieldClick.",
+            exception.Message,
+            StringComparison.Ordinal);
+    }
+
+    /// <summary>The facade validates every required argument even when there is no program to run.</summary>
+    [Theory]
+    [InlineData("formName")]
+    [InlineData("eventName")]
+    [InlineData("fieldName")]
+    [InlineData("values")]
+    public void FacadeRunRejectsNullRequiredArguments(string parameterName)
+    {
+        ICheckCodeInterpreter interpreter = new CheckCodeInterpreter();
+
+        Assert.Throws<ArgumentNullException>(parameterName, () => interpreter.Run(
+            parameterName == "formName" ? null! : FormName,
+            null,
+            parameterName == "eventName" ? null! : "FieldAfter",
+            parameterName == "fieldName" ? null! : EventField,
+            parameterName == "values" ? null! : ToRecord([(EventField, null)])));
+    }
+
+    /// <summary>Analysis requires a form name even when the program is absent.</summary>
+    [Fact]
+    public void FacadeAnalyzeRejectsANullFormName()
+    {
+        ICheckCodeInterpreter interpreter = new CheckCodeInterpreter();
+
+        Assert.Throws<ArgumentNullException>("formName", () => interpreter.Analyze(null!, null));
     }
 
     // ---------------------------------------------------------------------------------------------------------

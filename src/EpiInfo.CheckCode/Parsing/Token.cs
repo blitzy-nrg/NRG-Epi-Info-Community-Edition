@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.Collections.ObjectModel;
 
 namespace EpiInfo.CheckCode.Parsing;
@@ -146,15 +147,14 @@ public static class Keywords
     public static IReadOnlySet<string> Reserved { get; } = CreateReserved();
 
     /// <summary>
-    /// Every reserved word that contains <c>-</c>, longest first, so that the lexer tries <c>SET-NOT-REQUIRED</c>
-    /// before <c>SET-REQUIRED</c>. Words of equal length are ordered ordinally.
+    /// The immutable list of reserved words that contain <c>-</c>, longest first, so that the lexer tries
+    /// <c>SET-NOT-REQUIRED</c> before <c>SET-REQUIRED</c>. Words of equal length are ordered ordinally.
     /// </summary>
-    public static IReadOnlyList<string> Hyphenated { get; } = Array.AsReadOnly(
-        Reserved
-            .Where(word => word.Contains('-', StringComparison.Ordinal))
-            .OrderByDescending(word => word.Length)
-            .ThenBy(word => word, StringComparer.Ordinal)
-            .ToArray());
+    public static IReadOnlyList<string> Hyphenated { get; } = Reserved
+        .Where(word => word.Contains('-', StringComparison.Ordinal))
+        .OrderByDescending(word => word.Length)
+        .ThenBy(word => word, StringComparer.Ordinal)
+        .ToImmutableArray();
 
     private static IReadOnlySet<string> CreateReserved()
     {

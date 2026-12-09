@@ -6,6 +6,13 @@
     <WarningsAsErrors>nullable</WarningsAsErrors>
     <ImplicitUsings>enable</ImplicitUsings>
     <IsPackable>false</IsPackable>
+
+    <!-- Let the 120-second nesting-test wait report depth and stack mode first. VSTest
+         tracks test starts to name the active test on a hang or an uncatchable stack overflow,
+         and aborts a hung host without collecting memory dumps. -->
+    <VSTestBlameHang>true</VSTestBlameHang>
+    <VSTestBlameHangTimeout>5min</VSTestBlameHangTimeout>
+    <VSTestBlameHangDumpType>none</VSTestBlameHangDumpType>
   </PropertyGroup>
 
   <!-- Versions come from the root Directory.Packages.props (central package management

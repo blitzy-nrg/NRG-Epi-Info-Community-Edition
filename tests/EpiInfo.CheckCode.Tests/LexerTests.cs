@@ -11,62 +11,117 @@ namespace EpiInfo.CheckCode.Tests;
 /// </summary>
 public sealed class LexerTests
 {
-    // The CaseReport program of testdata/sql/03_forms.sql (metaViews.CheckCode, L26-54), line for line.
-    private static readonly string CaseReportProgram = string.Join(
+    // Synthetic programs exercise trivia and token boundaries without relying on a form definition.
+    private const string DialogMessage = "Check the 'Include' setting; it isn't selected.";
+
+    private static readonly string HeaderCommentProgram = string.Join(
         "\n",
         "/*",
-        "\t1. use the \"find code block\" to navigate and create code blocks.",
-        "\t2. all check code needs to appear inside of checkcode blocks.",
+        "\tDraft mode uses the \"review pane\".",
+        "\tTabs are intentional.",
         "\t",
         "*/",
-        "Field Sex",
-        "\tAfter",
-        "\t\t//add code here",
-        "\t\tIF Sex = \"1\" THEN",
-        "\t\t\tENABLE Pregnant",
-        "\t\tELSE",
-        "\t\t\tDISABLE Pregnant",
-        "\t\t\tCLEAR Pregnant",
-        "\t\tEND-IF",
-        "\tEnd-After",
-        "End-Field",
         string.Empty,
-        "Field LastName",
+        "Field Mode",
         "\tBefore",
-        "\t\t//add code here",
-        "\t\tIF Sex = \"1\" THEN",
-        "\t\t\tENABLE Pregnant",
+        "\t\t// ENABLE Ghost is comment text.",
+        "\t\tIF Mode = \"draft\" THEN",
+        "\t\t\tENABLE ReviewPane",
         "\t\tELSE",
-        "\t\t\tDISABLE Pregnant",
-        "\t\t\tCLEAR Pregnant",
+        "\t\t\tDISABLE ReviewPane",
+        "\t\t\tCLEAR ReviewPane",
         "\t\tEND-IF",
         "\tEnd-Before",
         "End-Field",
+        string.Empty,
+        "Field Preview",
+        "\tAfter",
+        "\t\tCLEAR PreviewNote // Discard the earlier note.",
+        "\tEnd-After",
+        "End-Field",
         string.Empty);
 
-    // The FoodHistory FeverTemp block of testdata/sql/03_forms.sql (L153-161), with the SQL '' written as '.
-    private static readonly string FeverTempBlock = string.Join(
+    private static readonly string DialogConditionBlock = string.Join(
         "\n",
-        "Field FeverTemp",
+        "Field EntryCode",
         "\tAfter",
-        "\t\t// if the fever temperature field has been filled in and the fever checkbox is unchecked,",
-        "\t\t// prompt the user that there might be a problem.",
-        "\t\tIF NOT FeverTemp = (.) AND Fever = (-) THEN",
-        "\t\t\tDIALOG \"Warning: A fever temperature has been entered, but 'fever' was not selected as a symptom.\"",
+        "\t\t// DISABLE Shadow is comment text.",
+        string.Empty,
+        "\t\tIF NOT EntryCode = (.) AND Include = (-) THEN",
+        $"\t\t\tDIALOG \"{DialogMessage}\"",
         "\t\tEND-IF",
         "\tEnd-After",
-        "End-Field");
+        "End-Field",
+        string.Empty);
 
-    private const string FeverWarning =
-        "Warning: A fever temperature has been entered, but 'fever' was not selected as a symptom.";
+    // Statement productions referenced by <Statement> (grammar L76-142). Simple assignment starts with an identifier.
+    private static readonly string[] ExpectedStatementStarters =
+    [
+        "ALWAYS", "ASSIGN", "AUTOSEARCH", "BEEP", "CALL", "CLEAR", "COMMANDLINE", "DIALOG", "DISABLE", "ENABLE",
+        "EXECUTE", "EXIT", "FILEDIALOG", "GEOCODE", "GETPATH", "GOTO", "GOTOFORM", "GOTOPAGE", "HELP", "HIDE",
+        "HIGHLIGHT", "IF", "IOCODE", "LET", "NEWRECORD", "QUIT", "SAVE-RECORD", "SET-NOT-REQUIRED", "SET-REQUIRED",
+        "UNDEFINE", "UNHIDE", "UNHIGHLIGHT", "WAITFOR", "WAITFOREXIT", "WAITFORFILEEXISTS",
+    ];
+
+    // IF and ALWAYS continuers and closers (grammar L275, L434-444).
+    private static readonly string[] ExpectedConstructClosers = ["ELSE", "ELSE-IF", "END", "END-IF"];
+
+    // Field sections and their terminators, including the enclosing field's end (grammar L620-627).
+    private static readonly string[] ExpectedSectionKeywords = ["BEFORE", "AFTER", "CLICK"];
+    private static readonly string[] ExpectedSectionTerminators = ["END-BEFORE", "END-AFTER", "END-CLICK", "END-FIELD"];
+
+    // Check-code blocks (grammar L624-640); END-FIELD is already a field section terminator.
+    private static readonly string[] ExpectedBlockStarters =
+        ["DEFINEVARIABLES", "FIELD", "VIEW", "FORM", "RECORD", "PAGE", "SUB"];
+    private static readonly string[] ExpectedBlockEnds =
+        ["END-DEFINEVARIABLES", "END-VIEW", "END-FORM", "END-RECORD", "END-PAGE", "END-SUB"];
+
+    // The keyword-named alternatives of <FunctionCall> (grammar L254, L259-261).
+    private static readonly string[] ExpectedFunctionKeywords =
+    [
+        "SYSBARCODE", "SYSLATITUDE", "SYSLONGITUDE", "SYSALTITUDE", "SYSTEMTIME", "SYSTEMDATE", "RECORDCOUNT", "FORMAT",
+    ];
+
+    private static readonly string[] ExpectedClauseAndOptionKeywords =
+    [
+        "NUMERIC", "TEXTINPUT", "YN", "DATEFORMAT", "DATETIMEFORMAT", "TIMEFORMAT", // Types, grammar L199-202
+        "DISPLAYLIST", "PGMNAME", "VIEWNAME", // AUTOSEARCH and COMMANDLINE, L292-293, L323-326
+        "DEFINE", "DLLOBJECT", "NETOBJECT", "GROUPVAR", "STANDARD", "GLOBAL", "PERMANENT", // Declarations, L338-352
+        "DBVALUES", "DBVIEWS", "DATABASES", "DBVARIABLES", "READ", "WRITE", "TITLETEXT", // DIALOG, L364-385
+        "NOWAITFOREXIT", "EXCEPT", "THEN", // EXECUTE, field lists and IF, L398-400, L418-426, L434-444, L477
+        "OR", "XOR", "AND", "NOT", "LIKE", "MOD", // Expressions, L486-514
+    ];
+
+    private static readonly string[] ExpectedReservedWords =
+    [
+        .. ExpectedStatementStarters,
+        .. ExpectedConstructClosers,
+        .. ExpectedSectionKeywords,
+        .. ExpectedSectionTerminators,
+        .. ExpectedBlockStarters,
+        .. ExpectedBlockEnds,
+        .. ExpectedFunctionKeywords,
+        .. ExpectedClauseAndOptionKeywords,
+    ];
+
+    // Hyphenated grammar terminals in lexer match order: longest first, then ordinal for ties.
+    private static readonly string[] ExpectedHyphenatedWords =
+    [
+        "END-DEFINEVARIABLES", "SET-NOT-REQUIRED", "SET-REQUIRED", "SAVE-RECORD", "END-BEFORE", "END-RECORD",
+        "END-AFTER", "END-CLICK", "END-FIELD", "END-FORM", "END-PAGE", "END-VIEW", "ELSE-IF", "END-SUB", "END-IF",
+    ];
+
+    public static TheoryData<string> ReservedWords => new(ExpectedReservedWords);
+
+    public static TheoryData<string> HyphenatedWords => new(ExpectedHyphenatedWords);
 
     public static TheoryData<string?> CompletePrograms => new()
     {
         null,
         string.Empty,
         "   \n\t",
-        CaseReportProgram,
-        FeverTempBlock,
+        HeaderCommentProgram,
+        DialogConditionBlock,
         "ENABLE ~ \"open",
     };
 
@@ -110,20 +165,41 @@ public sealed class LexerTests
         Assert.All(tokens, token => Assert.Equal("ENABLE", token.Value));
     }
 
-    [Fact]
-    public void EveryReservedWordIsAKeywordInAnyCase()
+    [Theory]
+    [MemberData(nameof(ReservedWords))]
+    public void EveryReservedWordIsAKeywordInAnyCase(string word)
     {
-        foreach (string word in Keywords.Reserved)
+        foreach (string spelling in new[] { word, word.ToLowerInvariant(), MixedCase(word) })
         {
-            foreach (string spelling in new[] { word, word.ToLowerInvariant(), MixedCase(word) })
-            {
-                Token token = Assert.Single(Body(spelling));
-                Assert.True(
-                    token.Kind == TokenKind.Keyword && token.Value == word,
-                    $"'{spelling}' lexed as {token.Kind} '{token.Value}', not as the keyword {word}.");
-            }
+            Token token = Assert.Single(Body(spelling));
+
+            Assert.Equal(TokenKind.Keyword, token.Kind);
+            Assert.Equal(word, token.Value);
         }
     }
+
+    [Fact]
+    public void ReservedKeywordsMatchTheGrammar() => AssertKeywordSet(ExpectedReservedWords, Keywords.Reserved);
+
+    [Fact]
+    public void ConstructClosersMatchTheGrammar() =>
+        AssertKeywordSet(ExpectedConstructClosers.Concat(ExpectedSectionTerminators), Keywords.Closers);
+
+    [Fact]
+    public void SectionTerminatorsMatchTheGrammar() =>
+        AssertKeywordSet(ExpectedSectionTerminators, Keywords.SectionTerminators);
+
+    [Fact]
+    public void SectionKeywordsMatchTheGrammar() => AssertKeywordSet(ExpectedSectionKeywords, Keywords.SectionKeywords);
+
+    [Fact]
+    public void BlockStartersMatchTheGrammar() => AssertKeywordSet(ExpectedBlockStarters, Keywords.BlockStarters);
+
+    [Fact]
+    public void BlockEndsMatchTheGrammar() => AssertKeywordSet(ExpectedBlockEnds, Keywords.BlockEnds);
+
+    [Fact]
+    public void FunctionKeywordsMatchTheGrammar() => AssertKeywordSet(ExpectedFunctionKeywords, Keywords.FunctionKeywords);
 
     [Theory]
     [InlineData("Enabled")]
@@ -139,36 +215,18 @@ public sealed class LexerTests
     }
 
     [Theory]
-    [InlineData("END-IF", "END-IF")]
-    [InlineData("Else-If", "ELSE-IF")]
-    [InlineData("END-BEFORE", "END-BEFORE")]
-    [InlineData("End-After", "END-AFTER")]
-    [InlineData("END-CLICK", "END-CLICK")]
-    [InlineData("End-Field", "END-FIELD")]
-    public void HyphenatedKeywordsAreSingleTokens(string program, string canonical)
+    [MemberData(nameof(HyphenatedWords))]
+    public void EveryHyphenatedKeywordIsOneTokenInAnyCase(string word)
     {
-        Token token = Assert.Single(Body(program));
-
-        Assert.Equal(TokenKind.Keyword, token.Kind);
-        Assert.Equal(program, token.Text);
-        Assert.Equal(canonical, token.Value);
+        foreach (string spelling in new[] { word, word.ToLowerInvariant(), MixedCase(word) })
+        {
+            Assert.Equal(new Token(TokenKind.Keyword, spelling, word, 1), Assert.Single(Body(spelling)));
+        }
     }
 
     [Fact]
-    public void EveryHyphenatedKeywordIsOneTokenInAnyCase()
-    {
-        Assert.NotEmpty(Keywords.Hyphenated);
-        foreach (string word in Keywords.Hyphenated)
-        {
-            foreach (string spelling in new[] { word, word.ToLowerInvariant(), MixedCase(word) })
-            {
-                Token token = Assert.Single(Body(spelling));
-                Assert.True(
-                    token.Kind == TokenKind.Keyword && token.Value == word && token.Text == spelling,
-                    $"'{spelling}' lexed as {token.Kind} '{token.Text}', not as the single keyword {word}.");
-            }
-        }
-    }
+    public void HyphenatedKeywordsAreOrderedByLengthThenOrdinal() =>
+        Assert.Equal(ExpectedHyphenatedWords, Keywords.Hyphenated);
 
     [Theory]
     [InlineData("\n")]
@@ -296,7 +354,7 @@ public sealed class LexerTests
     }
 
     [Theory]
-    [InlineData(FeverWarning)]
+    [InlineData(DialogMessage)]
     [InlineData(" !#~\u009F\u00A0ÀŸЖ")]
     public void StringLiteralIsOneTokenWithoutItsQuotesAsValue(string content)
     {
@@ -375,12 +433,12 @@ public sealed class LexerTests
     }
 
     [Theory]
-    [InlineData("Pregnant")]
-    [InlineData("DateofInterview")]
+    [InlineData("Preview")]
+    [InlineData("ScheduledStart")]
     [InlineData("_x1")]
     [InlineData("a@b#c$")]
     [InlineData("@flag")]
-    [InlineData("NativeHawaiianOtherPacificIslander")]
+    [InlineData("AutomaticallySelectedPresentationMode")]
     public void PlainIdentifiersAreSingleTokens(string name)
     {
         Token token = Assert.Single(Body(name));
@@ -440,8 +498,8 @@ public sealed class LexerTests
     }
 
     [Theory]
-    [InlineData("[Date of Interview]", "Date of Interview")]
-    [InlineData("[Sex]", "Sex")]
+    [InlineData("[Scheduled Start]", "Scheduled Start")]
+    [InlineData("[Mode]", "Mode")]
     [InlineData("[#Code]", "#Code")]
     [InlineData("[First\tName ]", "First\tName")]
     public void BracketedIdentifierIsOneTokenNamedWithoutBrackets(string program, string name)
@@ -488,10 +546,10 @@ public sealed class LexerTests
         Assert.Equal(
             new[]
             {
-                (TokenKind.Keyword, "ASSIGN"), (TokenKind.Identifier, "[Date of Interview]"),
+                (TokenKind.Keyword, "ASSIGN"), (TokenKind.Identifier, "[Scheduled Start]"),
                 (TokenKind.Symbol, "="), (TokenKind.BooleanLiteral, "(.)"),
             },
-            Pairs("ASSIGN [Date of Interview] = (.)"));
+            Pairs("ASSIGN [Scheduled Start] = (.)"));
     }
 
     [Theory]
@@ -514,8 +572,8 @@ public sealed class LexerTests
     public void BooleanLiteralDirectlyAfterEqualsIsOneToken(string literal)
     {
         Assert.Equal(
-            new[] { (TokenKind.Identifier, "Fever"), (TokenKind.Symbol, "="), (TokenKind.BooleanLiteral, literal) },
-            Pairs($"Fever={literal}"));
+            new[] { (TokenKind.Identifier, "Include"), (TokenKind.Symbol, "="), (TokenKind.BooleanLiteral, literal) },
+            Pairs($"Include={literal}"));
     }
 
     [Fact]
@@ -529,7 +587,7 @@ public sealed class LexerTests
     [Fact]
     public void LineCommentRunsToTheEndOfItsLine()
     {
-        IReadOnlyList<Token> tokens = Body("ENABLE A // add code here DISABLE Z\nDISABLE B");
+        IReadOnlyList<Token> tokens = Body("ENABLE A // Do not scan DISABLE Z\nDISABLE B");
 
         Assert.Equal(
             new[]
@@ -541,10 +599,10 @@ public sealed class LexerTests
     }
 
     [Theory]
-    [InlineData("//add code here")]
-    [InlineData("// add code here\n")]
+    [InlineData("// leave this alone")]
+    [InlineData("// skip this line\n")]
     [InlineData("/* one line */")]
-    [InlineData("/*\n\t1. use the \"find code block\" to navigate.\n*/")]
+    [InlineData("/*\n\tThe \"preview\" text is not a token.\n*/")]
     public void CommentsAloneProduceNoTokens(string program)
     {
         Assert.Empty(Body(program));
@@ -553,13 +611,13 @@ public sealed class LexerTests
     [Fact]
     public void BlockCommentSpanningLinesIsSkippedAndLaterTokensKeepTheirLines()
     {
-        // The CaseReport header comment occupies lines 1-5, so the first block starts on line 6.
-        IReadOnlyList<Token> tokens = Body(CaseReportProgram);
+        // The five-line header and one blank line put the first block on line 7.
+        IReadOnlyList<Token> tokens = Body(HeaderCommentProgram);
 
         Assert.Equal(
             new[]
             {
-                (TokenKind.Keyword, "Field", 6), (TokenKind.Identifier, "Sex", 6), (TokenKind.Keyword, "After", 7),
+                (TokenKind.Keyword, "Field", 7), (TokenKind.Identifier, "Mode", 7), (TokenKind.Keyword, "Before", 8),
             },
             tokens.Take(3).Select(token => (token.Kind, token.Text, token.Line)));
     }
@@ -592,9 +650,9 @@ public sealed class LexerTests
     [InlineData(".5", TokenKind.Number)]
     [InlineData("1E3", TokenKind.Number)]
     [InlineData("2.5e-3", TokenKind.Number)]
-    [InlineData("01/15/2011", TokenKind.Date)]
+    [InlineData("04/16/2035", TokenKind.Date)]
     [InlineData("1-1-11", TokenKind.Date)]
-    [InlineData("12-31-2012", TokenKind.Date)]
+    [InlineData("10-27-2036", TokenKind.Date)]
     [InlineData("12:30", TokenKind.Time)]
     [InlineData("12:30:45", TokenKind.Time)]
     public void NumericDateAndTimeLiteralsAreOneToken(string literal, TokenKind kind)
@@ -666,12 +724,12 @@ public sealed class LexerTests
             new[]
             {
                 (TokenKind.Keyword, "IF"), (TokenKind.Identifier, "D"), (TokenKind.Symbol, "="),
-                (TokenKind.Date, "12-31-2012"), (TokenKind.Keyword, "THEN"), (TokenKind.Keyword, "ASSIGN"),
+                (TokenKind.Date, "10-27-2036"), (TokenKind.Keyword, "THEN"), (TokenKind.Keyword, "ASSIGN"),
                 (TokenKind.Identifier, "T"), (TokenKind.Symbol, "="), (TokenKind.Time, "08:15"),
                 (TokenKind.Keyword, "ASSIGN"), (TokenKind.Identifier, "N"), (TokenKind.Symbol, "="),
-                (TokenKind.Number, "98.6"), (TokenKind.Keyword, "END-IF"),
+                (TokenKind.Number, "23.5"), (TokenKind.Keyword, "END-IF"),
             },
-            Pairs("IF D = 12-31-2012 THEN ASSIGN T = 08:15 ASSIGN N = 98.6 END-IF"));
+            Pairs("IF D = 10-27-2036 THEN ASSIGN T = 08:15 ASSIGN N = 23.5 END-IF"));
     }
 
     [Theory]
@@ -862,84 +920,97 @@ public sealed class LexerTests
     }
 
     [Fact]
-    public void SeededCaseReportProgramTokenizesWithoutInvalidTokens()
+    public void HeaderCommentProgramTokenizesWithoutInvalidTokens()
     {
-        IReadOnlyList<Token> tokens = Body(CaseReportProgram);
+        IReadOnlyList<Token> tokens = Lexer.Tokenize(HeaderCommentProgram);
 
         Assert.DoesNotContain(tokens, token => token.Kind == TokenKind.Invalid);
         Assert.Equal(
             new[]
             {
-                ("FIELD", 6), ("AFTER", 7), ("IF", 9), ("THEN", 9), ("ENABLE", 10), ("ELSE", 11), ("DISABLE", 12),
-                ("CLEAR", 13), ("END-IF", 14), ("END-AFTER", 15), ("END-FIELD", 16), ("FIELD", 18), ("BEFORE", 19),
-                ("IF", 21), ("THEN", 21), ("ENABLE", 22), ("ELSE", 23), ("DISABLE", 24), ("CLEAR", 25),
-                ("END-IF", 26), ("END-BEFORE", 27), ("END-FIELD", 28),
+                ("FIELD", 7), ("BEFORE", 8), ("IF", 10), ("THEN", 10), ("ENABLE", 11), ("ELSE", 12),
+                ("DISABLE", 13), ("CLEAR", 14), ("END-IF", 15), ("END-BEFORE", 16), ("END-FIELD", 17),
+                ("FIELD", 19), ("AFTER", 20), ("CLEAR", 21), ("END-AFTER", 22), ("END-FIELD", 23),
             },
             tokens.Where(token => token.Kind == TokenKind.Keyword).Select(token => (token.Value, token.Line)));
         Assert.Equal(
             new[]
             {
-                (TokenKind.Keyword, "IF"), (TokenKind.Identifier, "Sex"), (TokenKind.Symbol, "="),
-                (TokenKind.String, "\"1\""), (TokenKind.Keyword, "THEN"),
+                new Token(TokenKind.Keyword, "IF", "IF", 10),
+                new Token(TokenKind.Identifier, "Mode", "Mode", 10),
+                new Token(TokenKind.Symbol, "=", "=", 10),
+                new Token(TokenKind.String, "\"draft\"", "draft", 10),
+                new Token(TokenKind.Keyword, "THEN", "THEN", 10),
             },
-            tokens.Where(token => token.Line == 9).Select(token => (token.Kind, token.Text)));
-        Assert.Equal(29, Lexer.Tokenize(CaseReportProgram)[^1].Line);
+            tokens.Where(token => token.Line == 10));
+        Assert.Equal(new Token(TokenKind.EndOfInput, string.Empty, string.Empty, 24), tokens[^1]);
     }
 
     [Fact]
-    public void SeededFeverTempBlockTokenizesWithoutInvalidTokens()
+    public void DialogConditionBlockTokenizesWithoutInvalidTokens()
     {
-        IReadOnlyList<Token> tokens = Body(FeverTempBlock);
+        IReadOnlyList<Token> tokens = Lexer.Tokenize(DialogConditionBlock);
 
-        Assert.DoesNotContain(tokens, token => token.Kind == TokenKind.Invalid);
         Assert.Equal(
             new[]
             {
-                (TokenKind.Keyword, "Field", 1), (TokenKind.Identifier, "FeverTemp", 1),
+                (TokenKind.Keyword, "Field", 1), (TokenKind.Identifier, "EntryCode", 1),
                 (TokenKind.Keyword, "After", 2),
-                (TokenKind.Keyword, "IF", 5), (TokenKind.Keyword, "NOT", 5), (TokenKind.Identifier, "FeverTemp", 5),
+                (TokenKind.Keyword, "IF", 5), (TokenKind.Keyword, "NOT", 5), (TokenKind.Identifier, "EntryCode", 5),
                 (TokenKind.Symbol, "=", 5), (TokenKind.BooleanLiteral, "(.)", 5), (TokenKind.Keyword, "AND", 5),
-                (TokenKind.Identifier, "Fever", 5), (TokenKind.Symbol, "=", 5), (TokenKind.BooleanLiteral, "(-)", 5),
+                (TokenKind.Identifier, "Include", 5), (TokenKind.Symbol, "=", 5), (TokenKind.BooleanLiteral, "(-)", 5),
                 (TokenKind.Keyword, "THEN", 5),
-                (TokenKind.Keyword, "DIALOG", 6), (TokenKind.String, "\"" + FeverWarning + "\"", 6),
+                (TokenKind.Keyword, "DIALOG", 6),
+                (TokenKind.String, "\"Check the 'Include' setting; it isn't selected.\"", 6),
                 (TokenKind.Keyword, "END-IF", 7),
                 (TokenKind.Keyword, "End-After", 8),
                 (TokenKind.Keyword, "End-Field", 9),
+                (TokenKind.EndOfInput, string.Empty, 10),
             },
             tokens.Select(token => (token.Kind, token.Text, token.Line)));
-        Assert.Equal(FeverWarning, tokens.Single(token => token.Kind == TokenKind.String).Value);
+        Assert.Equal(
+            "Check the 'Include' setting; it isn't selected.",
+            tokens.Single(token => token.Kind == TokenKind.String).Value);
     }
 
-    // Statements of the seeded FoodHistory program (testdata/sql/03_forms.sql L60, L66, L72, L80). Function names
-    // are identifiers, because the grammar's function call is <Qualified ID> '(' ... ')' (L259).
+    // Function names in these synthetic statements are identifiers: the grammar's function call uses
+    // <Qualified ID> '(' ... ')' (L259).
     [Theory]
     [InlineData(
-        "ASSIGN AGE = YEARS(DOB, DateofInterview)",
+        "ASSIGN Span = YEARS(StartStamp, EndStamp)",
         new[]
         {
             TokenKind.Keyword, TokenKind.Identifier, TokenKind.Symbol, TokenKind.Identifier, TokenKind.Symbol,
             TokenKind.Identifier, TokenKind.Symbol, TokenKind.Identifier, TokenKind.Symbol,
-        })]
+        },
+        "ASSIGN", "Span", "=", "YEARS", "(", "StartStamp", ",", "EndStamp", ")")]
     [InlineData(
-        "GEOCODE PatientAddress, Latitude, Longitude",
+        "GEOCODE SiteLabel, Northing, Easting",
         new[]
         {
             TokenKind.Keyword, TokenKind.Identifier, TokenKind.Symbol, TokenKind.Identifier, TokenKind.Symbol,
             TokenKind.Identifier,
-        })]
+        },
+        "GEOCODE", "SiteLabel", ",", "Northing", ",", "Easting")]
     [InlineData(
-        "ASSIGN OnsetWeek = EPIWEEK(OnsetDate)",
+        "ASSIGN WeekSlot = EPIWEEK(ReferenceDay)",
         new[]
         {
             TokenKind.Keyword, TokenKind.Identifier, TokenKind.Symbol, TokenKind.Identifier, TokenKind.Symbol,
             TokenKind.Identifier, TokenKind.Symbol,
-        })]
+        },
+        "ASSIGN", "WeekSlot", "=", "EPIWEEK", "(", "ReferenceDay", ")")]
     [InlineData(
-        "ASSIGN NativeHawaiianOtherPacificIslander = (-)",
-        new[] { TokenKind.Keyword, TokenKind.Identifier, TokenKind.Symbol, TokenKind.BooleanLiteral })]
-    public void SeededFoodHistoryStatementsTokenize(string statement, TokenKind[] kinds)
+        "ASSIGN PreviewFlag = (-)",
+        new[] { TokenKind.Keyword, TokenKind.Identifier, TokenKind.Symbol, TokenKind.BooleanLiteral },
+        "ASSIGN", "PreviewFlag", "=", "(-)")]
+    public void SyntheticStatementsTokenize(string statement, TokenKind[] kinds, params string[] values)
     {
-        Assert.Equal(kinds, Kinds(statement));
+        IReadOnlyList<Token> tokens = Body(statement);
+
+        Assert.Equal(kinds, tokens.Select(token => token.Kind));
+        Assert.Equal(values, tokens.Select(token => token.Value));
+        Assert.All(tokens, token => Assert.Equal(1, token.Line));
     }
 
     private static IReadOnlyList<Token> Body(string? program)
@@ -948,8 +1019,6 @@ public sealed class LexerTests
         AssertSingleTrailingEndOfInput(tokens);
         return tokens.Take(tokens.Count - 1).ToArray();
     }
-
-    private static TokenKind[] Kinds(string program) => Body(program).Select(token => token.Kind).ToArray();
 
     private static (TokenKind Kind, string Text)[] Pairs(string program) =>
         Body(program).Select(token => (token.Kind, token.Text)).ToArray();
@@ -983,6 +1052,11 @@ public sealed class LexerTests
 
         Assert.Equal(breaks + 1, tokens[^1].Line);
     }
+
+    private static void AssertKeywordSet(IEnumerable<string> expected, IEnumerable<string> actual) =>
+        Assert.Equal(
+            expected.OrderBy(word => word, StringComparer.Ordinal),
+            actual.OrderBy(word => word, StringComparer.Ordinal));
 
     // Alternates the case of the letters, for example END-IF -> eNd-iF.
     private static string MixedCase(string word) =>

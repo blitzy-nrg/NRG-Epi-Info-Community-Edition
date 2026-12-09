@@ -17,157 +17,66 @@ namespace EpiInfo.CheckCode.Tests;
 public sealed class DiagnosticsTests
 {
     private const string Synthetic = "Synthetic";
-    private const string CaseReport = "CaseReport";
-    private const string FoodHistory = "FoodHistory";
     private const string GeocodeInfo = "GEOCODE is not run; the statement was skipped.";
 
     // A field value that must never reach a diagnostic message or command.
     private const string ValueSentinel = "fv-3d1c9b";
 
-    // The CaseReport program of testdata/sql/03_forms.sql (metaViews.CheckCode, L26-53), line for line, with the
-    // newline that closes the SQL literal.
-    private static readonly string CaseReportProgram = Lines(
-        "/*",
-        "\t1. use the \"find code block\" to navigate and create code blocks.",
-        "\t2. all check code needs to appear inside of checkcode blocks.",
-        "\t",
-        "*/",
-        "Field Sex",
-        "\tAfter",
-        "\t\t//add code here",
-        "\t\tIF Sex = \"1\" THEN",
-        "\t\t\tENABLE Pregnant",
-        "\t\tELSE",
-        "\t\t\tDISABLE Pregnant",
-        "\t\t\tCLEAR Pregnant",
-        "\t\tEND-IF",
-        "\tEnd-After",
-        "End-Field",
+    // A synthetic program that uses only supported statements in an After and a Before section.
+    private static readonly string SubsetProgram = Lines(
+        "/* An edit mode permits adjustments.",
+        "   Opening the preview resets its status. */",
         string.Empty,
-        "Field LastName",
-        "\tBefore",
-        "\t\t//add code here",
-        "\t\tIF Sex = \"1\" THEN",
-        "\t\t\tENABLE Pregnant",
-        "\t\tELSE",
-        "\t\t\tDISABLE Pregnant",
-        "\t\t\tCLEAR Pregnant",
-        "\t\tEND-IF",
-        "\tEnd-Before",
-        "End-Field",
-        string.Empty);
+        "Field EntryMode",
+        "\tAFTER",
+        "\t\tIF EntryMode = \"edit\" THEN",
+        "\t\t\tENABLE Adjustment",
+        "\t\tElse",
+        "\t\t\tCLEAR Adjustment",
+        "\t\t\tDISABLE Adjustment",
+        "\t\tEnd-If",
+        "\tEND-AFTER",
+        "END-FIELD",
+        string.Empty,
+        "Field Preview",
+        "\tBEFORE",
+        "\t\tCLEAR PreviewStatus",
+        "\tEND-BEFORE",
+        "END-FIELD");
 
-    // The FoodHistory program of testdata/sql/03_forms.sql (metaViews.CheckCode, L55-161), line for line, with the
-    // SQL '' written as ' and the newline that closes the SQL literal. GEOCODE is on line 12.
-    private static readonly string FoodHistoryProgram = Lines(
-        "Field DOB",
-        "\tAfter",
-        "\t\t// Assigns the difference in years between the value entered into DOB and the value",
-        "\t\t// entered into DateOfInterview to the AGE field. This acts as an automatic age",
-        "\t\t// calculator during data entry.",
-        "\t\tASSIGN AGE = YEARS(DOB, DateofInterview)",
-        "\tEnd-After",
-        "End-Field",
+    // A synthetic program with one GEOCODE-only Click section and otherwise supported sections.
+    private static readonly string MultiBlockProgram = Lines(
+        "Field DisplayMode",
+        "\tAFTER",
+        "\t\t// Acknowledge a change to the display settings.",
+        "\t\tDIALOG \"Display settings noted.\"",
+        "\tEND-AFTER",
+        "END-FIELD",
         string.Empty,
-        "Field GetCoordinates",
-        "\tClick",
-        "\t\tGEOCODE PatientAddress, Latitude, Longitude",
-        "\tEnd-Click",
-        "End-Field",
+        "Field LocateMarker",
+        "\tCLICK",
+        "\t\tGEOCODE MarkerLabel, Easting, Northing",
+        "\tEND-CLICK",
+        "END-FIELD",
         string.Empty,
-        "Field OnsetDate",
-        "\tAfter",
-        "\t\tASSIGN OnsetWeek = EPIWEEK(OnsetDate)",
-        "\tEnd-After",
-        "End-Field",
+        "/* Marker controls have independent Click actions. */",
+        "Field ShowMarker",
+        "\tCLICK",
+        "\t\tENABLE MarkerLabel",
+        "\tEND-CLICK",
+        "END-FIELD",
         string.Empty,
-        "Field Asian",
-        "\tClick",
-        "\t\tASSIGN Black = (-)",
-        "\t\tASSIGN AmericanIndianAlaskanNative = (-)",
-        "\t\tASSIGN NativeHawaiianOtherPacificIslander = (-)",
-        "\t\tASSIGN White = (-)",
-        "\t\tASSIGN Multiracial = (-)",
-        "\t\tASSIGN UnknownOther = (-)",
-        "\tEnd-Click",
-        "End-Field",
+        "Field ResetMarker",
+        "\tCLICK",
+        "\t\tCLEAR MarkerLabel",
+        "\tEND-CLICK",
+        "END-FIELD",
         string.Empty,
-        "Field Black",
-        "\tClick",
-        "\t\tASSIGN Asian = (-)",
-        "\t\tASSIGN AmericanIndianAlaskanNative = (-)",
-        "\t\tASSIGN NativeHawaiianOtherPacificIslander = (-)",
-        "\t\tASSIGN White = (-)",
-        "\t\tASSIGN Multiracial = (-)",
-        "\t\tASSIGN UnknownOther = (-)",
-        "\tEnd-Click",
-        "End-Field",
-        string.Empty,
-        "Field Multiracial",
-        "\tClick",
-        "\t\tASSIGN Asian = (-)",
-        "\t\tASSIGN AmericanIndianAlaskanNative = (-)",
-        "\t\tASSIGN NativeHawaiianOtherPacificIslander = (-)",
-        "\t\tASSIGN White = (-)",
-        "\t\tASSIGN Black = (-)",
-        "\t\tASSIGN UnknownOther = (-)",
-        "\tEnd-Click",
-        "End-Field",
-        string.Empty,
-        "Field NativeHawaiianOtherPacificIslander",
-        "\tClick",
-        "\t\tASSIGN Asian = (-)",
-        "\t\tASSIGN AmericanIndianAlaskanNative = (-)",
-        "\t\tASSIGN Multiracial = (-)",
-        "\t\tASSIGN White = (-)",
-        "\t\tASSIGN Black = (-)",
-        "\t\tASSIGN UnknownOther = (-)",
-        "\tEnd-Click",
-        "End-Field",
-        string.Empty,
-        "Field UnknownOther",
-        "\tClick",
-        "\t\tASSIGN Asian = (-)",
-        "\t\tASSIGN AmericanIndianAlaskanNative = (-)",
-        "\t\tASSIGN Multiracial = (-)",
-        "\t\tASSIGN White = (-)",
-        "\t\tASSIGN Black = (-)",
-        "\t\tASSIGN NativeHawaiianOtherPacificIslander = (-)",
-        "\tEnd-Click",
-        "End-Field",
-        string.Empty,
-        "Field AmericanIndianAlaskanNative",
-        "\tClick",
-        "\t\tASSIGN Asian = (-)",
-        "\t\tASSIGN UnknownOther = (-)",
-        "\t\tASSIGN Multiracial = (-)",
-        "\t\tASSIGN White = (-)",
-        "\t\tASSIGN Black = (-)",
-        "\t\tASSIGN NativeHawaiianOtherPacificIslander = (-)",
-        "\tEnd-Click",
-        "End-Field",
-        string.Empty,
-        "Field White",
-        "\tClick",
-        "\t\tASSIGN Asian = (-)",
-        "\t\tASSIGN UnknownOther = (-)",
-        "\t\tASSIGN Multiracial = (-)",
-        "\t\tASSIGN AmericanIndianAlaskanNative = (-)",
-        "\t\tASSIGN Black = (-)",
-        "\t\tASSIGN NativeHawaiianOtherPacificIslander = (-)",
-        "\tEnd-Click",
-        "End-Field",
-        string.Empty,
-        "Field FeverTemp",
-        "\tAfter",
-        "\t\t// if the fever temperature field has been filled in and the fever checkbox is unchecked,",
-        "\t\t// prompt the user that there might be a problem.",
-        "\t\tIF NOT FeverTemp = (.) AND Fever = (-) THEN",
-        "\t\t\tDIALOG \"Warning: A fever temperature has been entered, but 'fever' was not selected as a symptom.\"",
-        "\t\tEND-IF",
-        "\tEnd-After",
-        "End-Field",
-        string.Empty);
+        "Field HideMarker",
+        "\tCLICK",
+        "\t\tDISABLE MarkerLabel",
+        "\tEND-CLICK",
+        "END-FIELD");
 
     // One finding of each parse kind in three blocks: a warning on line 3, a GEOCODE info on line 8 and an
     // unsupported Page block opening on line 11.
@@ -177,9 +86,9 @@ public sealed class DiagnosticsTests
         "\t\tHIDE B",
         "\tEnd-After",
         "End-Field",
-        "Field GetCoordinates",
+        "Field LocateMarker",
         "\tClick",
-        "\t\tGEOCODE PatientAddress, Latitude, Longitude",
+        "\t\tGEOCODE MarkerLabel, Easting, Northing",
         "\tEnd-Click",
         "End-Field",
         "Page [Page 1]",
@@ -199,10 +108,10 @@ public sealed class DiagnosticsTests
     {
         // An unsupported command, an unsupported operator, an unsupported function and misplaced syntax inside a
         // supported statement; the operator case also carries a value that must not reach the diagnostic.
-        { "HIDE Pregnant", "HIDE", "Command HIDE is not supported and was skipped." },
+        { "HIDE ReviewPanel", "HIDE", "Command HIDE is not supported and was skipped." },
         { $"ASSIGN Other = \"{ValueSentinel}\" & \"b\"", "&", "& is not supported; the statement was skipped." },
-        { "ASSIGN Other = ROUND(Sex)", "ROUND", "ROUND is not supported; the statement was skipped." },
-        { "ASSIGN = Sex", "=", "Unsupported syntax near '='." },
+        { "ASSIGN Other = ROUND(ReviewMode)", "ROUND", "ROUND is not supported; the statement was skipped." },
+        { "ASSIGN = ReviewMode", "=", "Unsupported syntax near '='." },
         { "ASSIGN Other = 6.125e1", "number literal", "number literal is not supported; the statement was skipped." },
         { "ASSIGN Other = 2/3/1978", "date literal", "date literal is not supported; the statement was skipped." },
         { "ASSIGN Other = 8:45:12", "time literal", "time literal is not supported; the statement was skipped." },
@@ -211,17 +120,17 @@ public sealed class DiagnosticsTests
         { $"ASSIGN Other = \"{ValueSentinel}", "string literal", "Unsupported syntax near 'string literal'." },
     };
 
-    public static TheoryData<string, string, int> GeocodePrograms => new()
+    public static TheoryData<string, int> GeocodePrograms => new()
     {
-        { Synthetic, MixedProgram, 8 },
-        { FoodHistory, FoodHistoryProgram, 12 },
+        { MixedProgram, 8 },
+        { MultiBlockProgram, 10 },
     };
 
     public static TheoryData<string, string> SectionsThatDoNotRun => new()
     {
         { "FieldBefore", "A" },
         { "FieldClick", "A" },
-        { "FieldAfter", "GetCoordinates" },
+        { "FieldAfter", "LocateMarker" },
         { "FieldAfter", "Nobody" },
         { "FieldBefore", "Page 1" },
     };
@@ -236,9 +145,9 @@ public sealed class DiagnosticsTests
         string message)
     {
         string program = Lines(
-            "Field Sex",
+            "Field ReviewMode",
             "\tAfter",
-            "\t\tENABLE Pregnant",
+            "\t\tENABLE ReviewPanel",
             "\t\t" + construct,
             "\t\tDISABLE Other",
             "\tEnd-After",
@@ -250,12 +159,12 @@ public sealed class DiagnosticsTests
             Synthetic,
             program,
             "FieldAfter",
-            "Sex",
-            Values(("Sex", "1"), ("Pregnant", null), ("Other", ValueSentinel)));
+            "ReviewMode",
+            Values(("ReviewMode", "1"), ("ReviewPanel", null), ("Other", ValueSentinel)));
 
         Assert.Equal(new[] { expected }, analysed);
         Assert.Equal(new[] { expected }, response.Diagnostics);
-        Assert.Equal(new[] { "Pregnant" }, response.Enabled);
+        Assert.Equal(new[] { "ReviewPanel" }, response.Enabled);
         Assert.Equal(new[] { "Other" }, response.Disabled);
         Assert.Empty(response.Cleared);
         Assert.Empty(response.Assigned);
@@ -279,7 +188,7 @@ public sealed class DiagnosticsTests
 
         // The Page block's section is never a field section, so only the two field blocks are listed.
         Assert.Equal(
-            new[] { new CheckCodeBlock("A", "After", 2), new CheckCodeBlock("GetCoordinates", "Click", 7) },
+            new[] { new CheckCodeBlock("A", "After", 2), new CheckCodeBlock("LocateMarker", "Click", 7) },
             concrete.ListBlocks(MixedProgram));
     }
 
@@ -388,43 +297,32 @@ public sealed class DiagnosticsTests
             Interpreter.Run(Synthetic, program, "FieldAfter", "T", Values()));
     }
 
-    // CaseReport's unsupportedCheckCode is empty: the program uses only the subset.
     [Fact]
-    public void SeededCaseReportProgramHasNoDiagnosticAndListsItsTwoBlocks()
+    public void SyntheticSubsetProgramHasNoDiagnosticAndListsItsTwoBlocks()
     {
-        Assert.Empty(Interpreter.Analyze(CaseReport, CaseReportProgram));
+        Assert.Empty(Interpreter.Analyze(Synthetic, SubsetProgram));
         Assert.Equal(
-            new[] { new CheckCodeBlock("Sex", "After", 7), new CheckCodeBlock("LastName", "Before", 19) },
-            concrete.ListBlocks(CaseReportProgram));
+            new[] { new CheckCodeBlock("EntryMode", "After", 5), new CheckCodeBlock("Preview", "Before", 16) },
+            concrete.ListBlocks(SubsetProgram));
     }
 
-    // The interpreter reports only the GEOCODE info for FoodHistory. The warning for the GetCoordinates Click block,
-    // attached to a command button that never raises events, is the form service's, built from ListBlocks.
     [Fact]
-    public void SeededFoodHistoryProgramHasOnlyTheGeocodeInfoAndListsEveryBlock()
+    public void SyntheticMultiBlockProgramHasOnlyTheGeocodeInfoAndListsEveryBlock()
     {
         Assert.Equal(
-            new[] { new Diagnostic(DiagnosticSeverity.Info, FoodHistory, 12, "GEOCODE", GeocodeInfo) },
-            Interpreter.Analyze(FoodHistory, FoodHistoryProgram));
+            new[] { new Diagnostic(DiagnosticSeverity.Info, Synthetic, 10, "GEOCODE", GeocodeInfo) },
+            Interpreter.Analyze(Synthetic, MultiBlockProgram));
 
-        // Counted from the program text, which governs: eleven Field blocks with one non-empty section each (DOB,
-        // GetCoordinates, OnsetDate, the seven race checkboxes and FeverTemp), not twelve.
         Assert.Equal(
             new[]
             {
-                new CheckCodeBlock("DOB", "After", 2),
-                new CheckCodeBlock("GetCoordinates", "Click", 11),
-                new CheckCodeBlock("OnsetDate", "After", 17),
-                new CheckCodeBlock("Asian", "Click", 23),
-                new CheckCodeBlock("Black", "Click", 34),
-                new CheckCodeBlock("Multiracial", "Click", 45),
-                new CheckCodeBlock("NativeHawaiianOtherPacificIslander", "Click", 56),
-                new CheckCodeBlock("UnknownOther", "Click", 67),
-                new CheckCodeBlock("AmericanIndianAlaskanNative", "Click", 78),
-                new CheckCodeBlock("White", "Click", 89),
-                new CheckCodeBlock("FeverTemp", "After", 100),
+                new CheckCodeBlock("DisplayMode", "After", 2),
+                new CheckCodeBlock("LocateMarker", "Click", 9),
+                new CheckCodeBlock("ShowMarker", "Click", 16),
+                new CheckCodeBlock("ResetMarker", "Click", 22),
+                new CheckCodeBlock("HideMarker", "Click", 28),
             },
-            concrete.ListBlocks(FoodHistoryProgram));
+            concrete.ListBlocks(MultiBlockProgram));
     }
 
     [Fact]
@@ -438,33 +336,31 @@ public sealed class DiagnosticsTests
             Values(
                 ("A", null),
                 ("B", null),
-                ("PatientAddress", ValueSentinel),
-                ("Latitude", null),
-                ("Longitude", null)));
+                ("MarkerLabel", ValueSentinel),
+                ("Easting", null),
+                ("Northing", null)));
 
         Assert.Equal(new[] { MixedHide }, response.Diagnostics);
         AssertNoEffect(response);
     }
 
-    // The interpreter path of scenario EC-GEO-01: the Click section runs, GEOCODE is skipped with one info on its
-    // line, and nothing else happens.
+    // The Click section runs, but GEOCODE is skipped with one info on its line and no other effect.
     [Theory]
     [MemberData(nameof(GeocodePrograms))]
-    public void ClickOnTheGeocodeFieldReportsOneInfoAndNoEffect(string form, string program, int line)
+    public void ClickOnTheGeocodeFieldReportsOneInfoAndNoEffect(string program, int line)
     {
         FieldEventResponse response = Interpreter.Run(
-            form,
+            Synthetic,
             program,
             "FieldClick",
-            "GetCoordinates",
-            Values(("PatientAddress", ValueSentinel), ("Latitude", null), ("Longitude", null)));
+            "LocateMarker",
+            Values(("LocateMarker", true), ("MarkerLabel", ValueSentinel), ("Easting", 4), ("Northing", 8)));
+        Diagnostic expected = new(DiagnosticSeverity.Info, Synthetic, line, "GEOCODE", GeocodeInfo);
 
+        Assert.Equal(expected, Assert.Single(response.Diagnostics));
         Assert.Equal(
-            new[] { new Diagnostic(DiagnosticSeverity.Info, form, line, "GEOCODE", GeocodeInfo) },
-            response.Diagnostics);
-        Assert.Equal(
-            Interpreter.Analyze(form, program).Where(diagnostic => diagnostic.Severity == DiagnosticSeverity.Info),
-            response.Diagnostics);
+            expected,
+            Assert.Single(Interpreter.Analyze(Synthetic, program), diagnostic => diagnostic.Severity == DiagnosticSeverity.Info));
         AssertNoEffect(response);
         AssertCarryNoValue(response.Diagnostics);
     }
@@ -567,28 +463,28 @@ public sealed class DiagnosticsTests
     public void ListBlocksReturnsEveryNonEmptySectionInProgramOrder()
     {
         string program = Lines(
-            "Field Sex",
+            "Field EntryMode",
             "\tAfter",
-            "\t\tENABLE Pregnant",
+            "\t\tENABLE Adjustment",
             "\tEnd-After",
             "End-Field",
-            "Field LastName",
+            "Field Preview",
             "\tBefore",
-            "\t\tDISABLE Pregnant",
+            "\t\tDISABLE Adjustment",
             "\tEnd-Before",
             "End-Field",
-            "Field [Asian]",
+            "Field [Reset Option]",
             "\tClick",
-            "\t\tASSIGN Black = (-)",
+            "\t\tASSIGN IncludeDetails = (-)",
             "\tEnd-Click",
             "End-Field");
 
         Assert.Equal(
             new[]
             {
-                new CheckCodeBlock("Sex", "After", 2),
-                new CheckCodeBlock("LastName", "Before", 7),
-                new CheckCodeBlock("Asian", "Click", 12),
+                new CheckCodeBlock("EntryMode", "After", 2),
+                new CheckCodeBlock("Preview", "Before", 7),
+                new CheckCodeBlock("Reset Option", "Click", 12),
             },
             concrete.ListBlocks(program));
     }
@@ -600,29 +496,29 @@ public sealed class DiagnosticsTests
     {
         string program = string.Join(
             multiLine ? "\n" : " ",
-            "Field Sex",
+            "Field EntryMode",
             "Before",
             "End-Before",
             "After",
-            "ENABLE Pregnant",
+            "ENABLE Adjustment",
             "End-After",
             "End-Field",
-            "Field GetCoordinates",
+            "Field RefreshPreview",
             "Click",
             "/* no code yet */",
             "End-Click",
             "End-Field",
-            "Field LastName End-Field");
+            "Field Preview End-Field");
 
         Assert.Empty(Interpreter.Analyze(Synthetic, program));
-        AssertNoEffectAndNoDiagnostic(Interpreter.Run(Synthetic, program, "FieldBefore", "Sex", Values()));
-        AssertNoEffectAndNoDiagnostic(Interpreter.Run(Synthetic, program, "FieldClick", "GetCoordinates", Values()));
+        AssertNoEffectAndNoDiagnostic(Interpreter.Run(Synthetic, program, "FieldBefore", "EntryMode", Values()));
+        AssertNoEffectAndNoDiagnostic(Interpreter.Run(Synthetic, program, "FieldClick", "RefreshPreview", Values()));
         Assert.Equal(
             new[]
             {
-                new CheckCodeBlock("Sex", "Before", multiLine ? 2 : 1),
-                new CheckCodeBlock("Sex", "After", multiLine ? 4 : 1),
-                new CheckCodeBlock("GetCoordinates", "Click", multiLine ? 9 : 1),
+                new CheckCodeBlock("EntryMode", "Before", multiLine ? 2 : 1),
+                new CheckCodeBlock("EntryMode", "After", multiLine ? 4 : 1),
+                new CheckCodeBlock("RefreshPreview", "Click", multiLine ? 9 : 1),
             },
             concrete.ListBlocks(program));
     }

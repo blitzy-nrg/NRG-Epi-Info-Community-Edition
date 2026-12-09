@@ -1,4 +1,6 @@
 using System.Runtime.ExceptionServices;
+using System.Text.Json;
+using System.Text.Json.Serialization.Metadata;
 using EpiInfo.CheckCode.Parsing;
 using EpiInfo.Domain.Contracts;
 using Xunit;
@@ -10,7 +12,7 @@ namespace EpiInfo.CheckCode.Tests;
 /// statements and precedence of <c>Epi.Core.EnterInterpreter/grammar/EpiInfo.Enter.Grammar.grm</c> cut down to the
 /// subset (FIELD blocks L620-627, IF L434-437, ENABLE/DISABLE/CLEAR L423-425/L301/L168, ASSIGN L281, DIALOG L364 and
 /// L383-385, GEOCODE L636, AND/NOT/= L490-497, values L525-529). Every other construct must be diagnosed with its
-/// fixed sentence and must never reach the syntax tree. Every case is database-free.
+/// fixed sentence and must never reach the syntax tree. All programs are synthetic; every case is database-free.
 /// </summary>
 /// <remarks>
 /// Most diagnosed cases place one construct on line 3 of a <c>Field F</c> / <c>After</c> block and an
@@ -24,155 +26,82 @@ public sealed class ParserTests
     private const string ElseIfMessage = "ELSE-IF is not supported; the IF statement was skipped.";
     private const string SentinelField = "Sentinel";
 
-    private const string FeverWarning =
-        "Warning: A fever temperature has been entered, but 'fever' was not selected as a symptom.";
-
-    // The CaseReport program of testdata/sql/03_forms.sql (metaViews.CheckCode, L26-53), line for line, with the
-    // newline that closes the SQL literal.
-    private static readonly string CaseReportProgram = string.Join(
-        "\n",
-        "/*",
-        "\t1. use the \"find code block\" to navigate and create code blocks.",
-        "\t2. all check code needs to appear inside of checkcode blocks.",
-        "\t",
+    private static readonly string SyntheticBranchProgram = Lines(
+        "/* Panel state rules.",
+        "\tThe details panel is available only in edit mode.",
         "*/",
-        "Field Sex",
-        "\tAfter",
-        "\t\t//add code here",
-        "\t\tIF Sex = \"1\" THEN",
-        "\t\t\tENABLE Pregnant",
-        "\t\tELSE",
-        "\t\t\tDISABLE Pregnant",
-        "\t\t\tCLEAR Pregnant",
-        "\t\tEND-IF",
-        "\tEnd-After",
-        "End-Field",
         string.Empty,
-        "Field LastName",
-        "\tBefore",
-        "\t\t//add code here",
-        "\t\tIF Sex = \"1\" THEN",
-        "\t\t\tENABLE Pregnant",
+        "field ModeChoice",
+        "\tafter",
+        "\t\tIF ModeChoice = \"edit\" THEN",
+        "\t\t\tENABLE DetailsPanel",
         "\t\tELSE",
-        "\t\t\tDISABLE Pregnant",
-        "\t\t\tCLEAR Pregnant",
-        "\t\tEND-IF",
-        "\tEnd-Before",
-        "End-Field",
-        string.Empty);
+        "\t\t\tDISABLE DetailsPanel",
+        "\t\t\tCLEAR DetailsPanel",
+        "\t\tend-if",
+        "\tend-after",
+        "end-field",
+        string.Empty,
+        "field EntryLabel",
+        "\tbefore",
+        "\t\t// Refresh the panel when entering the label.",
+        "\t\tIF ModeChoice = \"edit\" THEN",
+        "\t\t\tENABLE DetailsPanel",
+        "\t\tELSE",
+        "\t\t\tDISABLE DetailsPanel",
+        "\t\t\tCLEAR DetailsPanel",
+        "\t\tend-if",
+        "\tend-before",
+        "end-field");
 
-    // The FoodHistory program of testdata/sql/03_forms.sql (metaViews.CheckCode, L55-161), line for line, with the
-    // SQL '' written as ' and the newline that closes the SQL literal.
-    private static readonly string FoodHistoryProgram = string.Join(
-        "\n",
-        "Field DOB",
-        "\tAfter",
-        "\t\t// Assigns the difference in years between the value entered into DOB and the value",
-        "\t\t// entered into DateOfInterview to the AGE field. This acts as an automatic age",
-        "\t\t// calculator during data entry.",
-        "\t\tASSIGN AGE = YEARS(DOB, DateofInterview)",
-        "\tEnd-After",
-        "End-Field",
+    private static readonly string SyntheticMixedSectionProgram = Lines(
+        "field OpenedOn",
+        "\tafter",
+        "\t\tASSIGN SPANYEARS = YEARS(OpenedOn, ClosedOn)",
+        "\tend-after",
+        "end-field",
         string.Empty,
-        "Field GetCoordinates",
-        "\tClick",
-        "\t\tGEOCODE PatientAddress, Latitude, Longitude",
-        "\tEnd-Click",
-        "End-Field",
+        "field LocatePlace",
+        "\tclick",
+        "\t\tGEOCODE PlaceLabel, NorthAxis, EastAxis",
+        "\tend-click",
+        "end-field",
         string.Empty,
-        "Field OnsetDate",
-        "\tAfter",
-        "\t\tASSIGN OnsetWeek = EPIWEEK(OnsetDate)",
-        "\tEnd-After",
-        "End-Field",
+        "field ClosedOn",
+        "\tafter",
+        "\t\tASSIGN ClosingWeek = EPIWEEK(ClosedOn)",
+        "\tend-after",
+        "end-field",
         string.Empty,
-        "Field Asian",
-        "\tClick",
-        "\t\tASSIGN Black = (-)",
-        "\t\tASSIGN AmericanIndianAlaskanNative = (-)",
-        "\t\tASSIGN NativeHawaiianOtherPacificIslander = (-)",
-        "\t\tASSIGN White = (-)",
-        "\t\tASSIGN Multiracial = (-)",
-        "\t\tASSIGN UnknownOther = (-)",
-        "\tEnd-Click",
-        "End-Field",
+        "field UseAmber",
+        "\tclick",
+        "\t\tASSIGN UseCyan = (-)",
+        "\t\tASSIGN UsePlum = (-)",
+        "\tend-click",
+        "end-field",
         string.Empty,
-        "Field Black",
-        "\tClick",
-        "\t\tASSIGN Asian = (-)",
-        "\t\tASSIGN AmericanIndianAlaskanNative = (-)",
-        "\t\tASSIGN NativeHawaiianOtherPacificIslander = (-)",
-        "\t\tASSIGN White = (-)",
-        "\t\tASSIGN Multiracial = (-)",
-        "\t\tASSIGN UnknownOther = (-)",
-        "\tEnd-Click",
-        "End-Field",
+        "field UseCyan",
+        "\tclick",
+        "\t\tASSIGN UsePlum = (-)",
+        "\t\tASSIGN UseAmber = (-)",
+        "\tend-click",
+        "end-field",
         string.Empty,
-        "Field Multiracial",
-        "\tClick",
-        "\t\tASSIGN Asian = (-)",
-        "\t\tASSIGN AmericanIndianAlaskanNative = (-)",
-        "\t\tASSIGN NativeHawaiianOtherPacificIslander = (-)",
-        "\t\tASSIGN White = (-)",
-        "\t\tASSIGN Black = (-)",
-        "\t\tASSIGN UnknownOther = (-)",
-        "\tEnd-Click",
-        "End-Field",
+        "field UsePlum",
+        "\tclick",
+        "\t\tASSIGN UseAmber = (-)",
+        "\t\tASSIGN UseCyan = (-)",
+        "\tend-click",
+        "end-field",
         string.Empty,
-        "Field NativeHawaiianOtherPacificIslander",
-        "\tClick",
-        "\t\tASSIGN Asian = (-)",
-        "\t\tASSIGN AmericanIndianAlaskanNative = (-)",
-        "\t\tASSIGN Multiracial = (-)",
-        "\t\tASSIGN White = (-)",
-        "\t\tASSIGN Black = (-)",
-        "\t\tASSIGN UnknownOther = (-)",
-        "\tEnd-Click",
-        "End-Field",
-        string.Empty,
-        "Field UnknownOther",
-        "\tClick",
-        "\t\tASSIGN Asian = (-)",
-        "\t\tASSIGN AmericanIndianAlaskanNative = (-)",
-        "\t\tASSIGN Multiracial = (-)",
-        "\t\tASSIGN White = (-)",
-        "\t\tASSIGN Black = (-)",
-        "\t\tASSIGN NativeHawaiianOtherPacificIslander = (-)",
-        "\tEnd-Click",
-        "End-Field",
-        string.Empty,
-        "Field AmericanIndianAlaskanNative",
-        "\tClick",
-        "\t\tASSIGN Asian = (-)",
-        "\t\tASSIGN UnknownOther = (-)",
-        "\t\tASSIGN Multiracial = (-)",
-        "\t\tASSIGN White = (-)",
-        "\t\tASSIGN Black = (-)",
-        "\t\tASSIGN NativeHawaiianOtherPacificIslander = (-)",
-        "\tEnd-Click",
-        "End-Field",
-        string.Empty,
-        "Field White",
-        "\tClick",
-        "\t\tASSIGN Asian = (-)",
-        "\t\tASSIGN UnknownOther = (-)",
-        "\t\tASSIGN Multiracial = (-)",
-        "\t\tASSIGN AmericanIndianAlaskanNative = (-)",
-        "\t\tASSIGN Black = (-)",
-        "\t\tASSIGN NativeHawaiianOtherPacificIslander = (-)",
-        "\tEnd-Click",
-        "End-Field",
-        string.Empty,
-        "Field FeverTemp",
-        "\tAfter",
-        "\t\t// if the fever temperature field has been filled in and the fever checkbox is unchecked,",
-        "\t\t// prompt the user that there might be a problem.",
-        "\t\tIF NOT FeverTemp = (.) AND Fever = (-) THEN",
-        "\t\t\tDIALOG \"Warning: A fever temperature has been entered, but 'fever' was not selected as a symptom.\"",
-        "\t\tEND-IF",
-        "\tEnd-After",
-        "End-Field",
-        string.Empty);
+        "field ReviewEntry",
+        "\tafter",
+        "\t\tIF NOT SpanYears = (.)",
+        "\t\t   AND IsConfirmed = (-) THEN",
+        "\t\t\tDIALOG \"Confirm the entry's 'span' before continuing.\"",
+        "\t\tend-if",
+        "\tend-after",
+        "end-field");
 
     // A program with findings in several blocks, on distinct lines, of every kind the parser raises.
     private static readonly string MixedProgram = string.Join(
@@ -196,49 +125,49 @@ public sealed class ParserTests
 
     public static TheoryData<string, Expr> AssignedValues => new()
     {
-        { "ASSIGN X = YEARS(DOB, DateofInterview)", new YearsCall(Id("DOB"), Id("DateofInterview"), 3) },
-        { "ASSIGN X = years(DOB, (.))", new YearsCall(Id("DOB"), new MissingLiteral(3), 3) },
-        { "ASSIGN X = EPIWEEK(OnsetDate)", new EpiWeekCall(Id("OnsetDate"), null, 3) },
-        { "ASSIGN X = EPIWEEK(OnsetDate, 2)", new EpiWeekCall(Id("OnsetDate"), 2d, 3) },
+        { "ASSIGN X = YEARS(OpenedOn, ClosedOn)", new YearsCall(Id("OpenedOn"), Id("ClosedOn"), 3) },
+        { "ASSIGN X = years(OpenedOn, (.))", new YearsCall(Id("OpenedOn"), new MissingLiteral(3), 3) },
+        { "ASSIGN X = EPIWEEK(LoggedOn)", new EpiWeekCall(Id("LoggedOn"), null, 3) },
+        { "ASSIGN X = EPIWEEK(LoggedOn, 2)", new EpiWeekCall(Id("LoggedOn"), 2d, 3) },
         { "ASSIGN X = EpiWeek(\"01-15-2011\", 1)", new EpiWeekCall(new StringLiteral("01-15-2011", 3), 1d, 3) },
         { "ASSIGN X = (-)", new FalseLiteral(3) },
         { "ASSIGN X = (.)", new MissingLiteral(3) },
         { "ASSIGN X = \"t\"", new StringLiteral("t", 3) },
         { "ASSIGN X = \"\"", new StringLiteral(string.Empty, 3) },
         { "ASSIGN X = Y", Id("Y") },
-        { "ASSIGN X = [Date of Birth]", Id("Date of Birth") },
+        { "ASSIGN X = [Opening Date]", Id("Opening Date") },
     };
 
     [Fact]
     public void FieldBlockWithBeforeAfterAndClickSectionsInGrammarOrderParsesEachSection()
     {
         ParsedProgram parsed = Parser.Parse(Lines(
-            "Field Sex",
+            "Field ModeChoice",
             " Before",
-            "  DISABLE Pregnant",
+            "  DISABLE DetailsPanel",
             " End-Before",
             " After",
-            "  ENABLE Pregnant",
+            "  ENABLE DetailsPanel",
             " End-After",
             " Click",
-            "  CLEAR Pregnant",
+            "  CLEAR DetailsPanel",
             " End-Click",
             "End-Field"));
 
         Assert.Empty(parsed.Diagnostics);
         FieldBlock block = Assert.Single(parsed.FieldBlocks);
-        Assert.Equal(("Sex", 1), (block.Field, block.Line));
+        Assert.Equal(("ModeChoice", 1), (block.Field, block.Line));
         EventSection before = AssertSection(block.Before, "Before", 2);
         EventSection after = AssertSection(block.After, "After", 5);
         EventSection click = AssertSection(block.Click, "Click", 8);
-        Assert.Equal(new[] { "Pregnant" }, Assert.IsType<DisableStatement>(Assert.Single(before.Statements)).Fields);
-        Assert.Equal(new[] { "Pregnant" }, Assert.IsType<EnableStatement>(Assert.Single(after.Statements)).Fields);
-        Assert.Equal(new[] { "Pregnant" }, Assert.IsType<ClearStatement>(Assert.Single(click.Statements)).Fields);
+        Assert.Equal(new[] { "DetailsPanel" }, Assert.IsType<DisableStatement>(Assert.Single(before.Statements)).Fields);
+        Assert.Equal(new[] { "DetailsPanel" }, Assert.IsType<EnableStatement>(Assert.Single(after.Statements)).Fields);
+        Assert.Equal(new[] { "DetailsPanel" }, Assert.IsType<ClearStatement>(Assert.Single(click.Statements)).Fields);
         Assert.Equal(
             new[]
             {
-                new BlockLocation("Sex", "Before", 2), new BlockLocation("Sex", "After", 5),
-                new BlockLocation("Sex", "Click", 8),
+                new BlockLocation("ModeChoice", "Before", 2), new BlockLocation("ModeChoice", "After", 5),
+                new BlockLocation("ModeChoice", "Click", 8),
             },
             parsed.Blocks);
     }
@@ -246,25 +175,25 @@ public sealed class ParserTests
     [Fact]
     public void FieldBlockWithOnlyAnAfterSectionHasNoOtherSection()
     {
-        ParsedProgram parsed = Parser.Parse(InField("Sex", "After", "ENABLE Pregnant"));
+        ParsedProgram parsed = Parser.Parse(InField("ModeChoice", "After", "ENABLE DetailsPanel"));
 
         Assert.Empty(parsed.Diagnostics);
         FieldBlock block = Assert.Single(parsed.FieldBlocks);
         Assert.Null(block.Before);
         Assert.Null(block.Click);
         AssertSection(block.After, "After", 2);
-        Assert.Equal(new[] { new BlockLocation("Sex", "After", 2) }, parsed.Blocks);
+        Assert.Equal(new[] { new BlockLocation("ModeChoice", "After", 2) }, parsed.Blocks);
     }
 
     [Fact]
     public void ExplicitEmptyAndCommentOnlySectionsAreKeptAndListedInBlocks()
     {
         ParsedProgram parsed = Parser.Parse(Lines(
-            "Field Sex",
+            "Field ModeChoice",
             " Before",
             " End-Before",
             " After",
-            "  ENABLE Pregnant",
+            "  ENABLE DetailsPanel",
             " End-After",
             " Click",
             "  // comments are not tokens, so this section is empty too",
@@ -298,39 +227,32 @@ public sealed class ParserTests
         Assert.Equal(
             new[]
             {
-                new BlockLocation("Sex", "Before", 2),
-                new BlockLocation("Sex", "After", 4),
-                new BlockLocation("Sex", "Click", 7),
+                new BlockLocation("ModeChoice", "Before", 2),
+                new BlockLocation("ModeChoice", "After", 4),
+                new BlockLocation("ModeChoice", "Click", 7),
             },
             parsed.Blocks);
     }
 
     [Fact]
-    public void IfElseOfTheSeededCaseReportFormParsesBothBranches()
+    public void InlineIfElseParsesBothBranchesOnTheSameLine()
     {
         EventSection section = ParseAfter(
-            "IF Sex = \"1\" THEN ENABLE Pregnant ELSE DISABLE Pregnant CLEAR Pregnant END-IF",
+            "IF ModeChoice = \"edit\" THEN ENABLE DetailsPanel ELSE DISABLE DetailsPanel CLEAR DetailsPanel END-IF",
             out ParsedProgram parsed);
 
         Assert.Empty(parsed.Diagnostics);
-        IfStatement statement = Assert.IsType<IfStatement>(Assert.Single(section.Statements));
-        Comparison term = Assert.Single(statement.Condition.Terms);
-        Assert.Equal(new Comparison(Id("Sex"), new StringLiteral("1", 3), false, 3), term);
-        Assert.Equal(new[] { "Pregnant" }, Assert.IsType<EnableStatement>(Assert.Single(statement.Then)).Fields);
-        Assert.Collection(
-            statement.Else,
-            disable => Assert.Equal(new[] { "Pregnant" }, Assert.IsType<DisableStatement>(disable).Fields),
-            clear => Assert.Equal(new[] { "Pregnant" }, Assert.IsType<ClearStatement>(clear).Fields));
+        AssertPanelBranches(section, ifLine: 3, enableLine: 3, disableLine: 3, clearLine: 3);
     }
 
     [Fact]
     public void IfWithoutElseHasAnEmptyElseBranch()
     {
-        EventSection section = ParseAfter("IF Sex = \"1\" THEN ENABLE Pregnant END-IF", out ParsedProgram parsed);
+        EventSection section = ParseAfter("IF ModeChoice = \"1\" THEN ENABLE DetailsPanel END-IF", out ParsedProgram parsed);
 
         Assert.Empty(parsed.Diagnostics);
         IfStatement statement = Assert.IsType<IfStatement>(Assert.Single(section.Statements));
-        Assert.Equal(new[] { "Pregnant" }, Assert.IsType<EnableStatement>(Assert.Single(statement.Then)).Fields);
+        Assert.Equal(new[] { "DetailsPanel" }, Assert.IsType<EnableStatement>(Assert.Single(statement.Then)).Fields);
         Assert.Empty(statement.Else);
     }
 
@@ -368,7 +290,7 @@ public sealed class ParserTests
             + " ELSE ASSIGN X = " + NestingTestStack.Repeat("EPIWEEK(", depth) + "(.)" + new string(')', depth) + " "
             + NestingTestStack.Repeat("END-IF ", depth) + "ENABLE Sentinel";
 
-        NestingTestStack.Run(smallStack, () =>
+        NestingTestStack.Run(depth, smallStack, () =>
         {
             EventSection section = ParseAfter(body, out ParsedProgram parsed);
 
@@ -458,17 +380,17 @@ public sealed class ParserTests
     [Fact]
     public void AssignKeepsTheTargetAsWritten()
     {
-        EventSection section = ParseAfter("ASSIGN AGE = YEARS(DOB, DateofInterview)", out ParsedProgram parsed);
+        EventSection section = ParseAfter("ASSIGN SPANYEARS = YEARS(OpenedOn, ClosedOn)", out ParsedProgram parsed);
 
         Assert.Empty(parsed.Diagnostics);
         AssignStatement assign = Assert.IsType<AssignStatement>(Assert.Single(section.Statements));
-        Assert.Equal("AGE", assign.Target);
+        Assert.Equal("SPANYEARS", assign.Target);
     }
 
     [Theory]
     [InlineData("DIALOG \"Check the value.\"", null)]
-    [InlineData("DIALOG \"Check the value.\" TITLETEXT = \"Fever\"", "Fever")]
-    [InlineData("dialog \"Check the value.\" titletext = \"Fever\"", "Fever")]
+    [InlineData("DIALOG \"Check the value.\" TITLETEXT = \"Value Review\"", "Value Review")]
+    [InlineData("dialog \"Check the value.\" titletext = \"Value Review\"", "Value Review")]
     public void SimpleDialogTakesAnOptionalTitle(string body, string? title)
     {
         EventSection section = ParseAfter(body, out ParsedProgram parsed);
@@ -481,11 +403,11 @@ public sealed class ParserTests
     public void GeocodeParsesAndRaisesExactlyOneInfoOnItsLine()
     {
         EventSection section = ParseSection(
-            InField("GetCoordinates", "Click", "GEOCODE PatientAddress, Latitude, Longitude"),
+            InField("LocatePlace", "Click", "GEOCODE PlaceLabel, NorthAxis, EastAxis"),
             out ParsedProgram parsed);
 
         Assert.Equal(
-            new GeocodeStatement("PatientAddress", "Latitude", "Longitude", 3),
+            new GeocodeStatement("PlaceLabel", "NorthAxis", "EastAxis", 3),
             Assert.Single(section.Statements));
         Assert.Equal(
             new SourceDiagnostic(DiagnosticSeverity.Info, 3, "GEOCODE", GeocodeInfo),
@@ -497,7 +419,7 @@ public sealed class ParserTests
     public void NotBindsToOneComparisonAndAndJoinsTheTerms()
     {
         EventSection section = ParseAfter(
-            "IF NOT FeverTemp = (.) AND Fever = (-) THEN ENABLE X END-IF",
+            "IF NOT SampleReading = (.) AND IsConfirmed = (-) THEN ENABLE X END-IF",
             out ParsedProgram parsed);
 
         Assert.Empty(parsed.Diagnostics);
@@ -505,8 +427,8 @@ public sealed class ParserTests
         Assert.Equal(
             new[]
             {
-                new Comparison(Id("FeverTemp"), new MissingLiteral(3), true, 3),
-                new Comparison(Id("Fever"), new FalseLiteral(3), false, 3),
+                new Comparison(Id("SampleReading"), new MissingLiteral(3), true, 3),
+                new Comparison(Id("IsConfirmed"), new FalseLiteral(3), false, 3),
             },
             statement.Condition.Terms);
     }
@@ -534,9 +456,9 @@ public sealed class ParserTests
     public void BracketedIdentifiersAndKeywordsInAnyCaseParse()
     {
         ParsedProgram parsed = Parser.Parse(Lines(
-            "field [Last Name]",
+            "field [Entry Label]",
             "after",
-            "If [Sex Code] = \"1\" tHeN",
+            "If [Mode Code] = \"1\" tHeN",
             "eNaBlE [My Field]",
             "end-if",
             "END-after",
@@ -544,14 +466,14 @@ public sealed class ParserTests
 
         Assert.Empty(parsed.Diagnostics);
         FieldBlock block = Assert.Single(parsed.FieldBlocks);
-        Assert.Equal("Last Name", block.Field);
+        Assert.Equal("Entry Label", block.Field);
         EventSection after = AssertSection(block.After, "After", 2);
         IfStatement statement = Assert.IsType<IfStatement>(Assert.Single(after.Statements));
         Assert.Equal(
-            new Comparison(Id("Sex Code"), new StringLiteral("1", 3), false, 3),
+            new Comparison(Id("Mode Code"), new StringLiteral("1", 3), false, 3),
             Assert.Single(statement.Condition.Terms));
         Assert.Equal(new[] { "My Field" }, Assert.IsType<EnableStatement>(Assert.Single(statement.Then)).Fields);
-        Assert.Equal(new[] { new BlockLocation("Last Name", "After", 2) }, parsed.Blocks);
+        Assert.Equal(new[] { new BlockLocation("Entry Label", "After", 2) }, parsed.Blocks);
     }
 
     // Newlines are whitespace in the grammar, so statements need no separator between them.
@@ -576,100 +498,95 @@ public sealed class ParserTests
     }
 
     [Fact]
-    public void SeededCaseReportProgramParsesWithoutDiagnostics()
+    public void SyntheticAfterAndBeforeBlocksParseBothBranchesWithoutDiagnostics()
     {
-        ParsedProgram parsed = Parser.Parse(CaseReportProgram);
+        ParsedProgram parsed = Parser.Parse(SyntheticBranchProgram);
 
         Assert.Empty(parsed.Diagnostics);
         Assert.Equal(
-            new[] { new BlockLocation("Sex", "After", 7), new BlockLocation("LastName", "Before", 19) },
+            new[] { new BlockLocation("ModeChoice", "After", 6), new BlockLocation("EntryLabel", "Before", 17) },
             parsed.Blocks);
         Assert.Collection(
             parsed.FieldBlocks,
-            sex =>
-            {
-                Assert.Equal(("Sex", 6), (sex.Field, sex.Line));
-                Assert.Null(sex.Before);
-                Assert.Null(sex.Click);
-                AssertSeededSexBranches(AssertSection(sex.After, "After", 7), ifLine: 9);
-            },
-            lastName =>
-            {
-                Assert.Equal(("LastName", 18), (lastName.Field, lastName.Line));
-                Assert.Null(lastName.After);
-                Assert.Null(lastName.Click);
-                AssertSeededSexBranches(AssertSection(lastName.Before, "Before", 19), ifLine: 21);
-            });
+            block => AssertPanelBranches(
+                AssertOnlySection(block, "ModeChoice", 5, "After", 6),
+                ifLine: 7, enableLine: 8, disableLine: 10, clearLine: 11),
+            block => AssertPanelBranches(
+                AssertOnlySection(block, "EntryLabel", 16, "Before", 17),
+                ifLine: 19, enableLine: 20, disableLine: 22, clearLine: 23));
     }
 
     [Fact]
-    public void SeededFoodHistoryProgramParsesWithTheGeocodeInfoAsItsOnlyDiagnostic()
+    public void SyntheticMixedSectionsParseWithTheGeocodeInfoAsTheOnlyDiagnostic()
     {
-        ParsedProgram parsed = Parser.Parse(FoodHistoryProgram);
+        ParsedProgram parsed = Parser.Parse(SyntheticMixedSectionProgram);
 
         Assert.Equal(
-            new SourceDiagnostic(DiagnosticSeverity.Info, 12, "GEOCODE", GeocodeInfo),
+            new SourceDiagnostic(DiagnosticSeverity.Info, 9, "GEOCODE", GeocodeInfo),
             Assert.Single(parsed.Diagnostics));
         Assert.Equal(
             new[]
             {
-                new BlockLocation("DOB", "After", 2),
-                new BlockLocation("GetCoordinates", "Click", 11),
-                new BlockLocation("OnsetDate", "After", 17),
-                new BlockLocation("Asian", "Click", 23),
-                new BlockLocation("Black", "Click", 34),
-                new BlockLocation("Multiracial", "Click", 45),
-                new BlockLocation("NativeHawaiianOtherPacificIslander", "Click", 56),
-                new BlockLocation("UnknownOther", "Click", 67),
-                new BlockLocation("AmericanIndianAlaskanNative", "Click", 78),
-                new BlockLocation("White", "Click", 89),
-                new BlockLocation("FeverTemp", "After", 100),
+                new BlockLocation("OpenedOn", "After", 2),
+                new BlockLocation("LocatePlace", "Click", 8),
+                new BlockLocation("ClosedOn", "After", 14),
+                new BlockLocation("UseAmber", "Click", 20),
+                new BlockLocation("UseCyan", "Click", 27),
+                new BlockLocation("UsePlum", "Click", 34),
+                new BlockLocation("ReviewEntry", "After", 41),
             },
             parsed.Blocks);
-        Assert.All(
+        Assert.Collection(
             parsed.FieldBlocks,
-            block => Assert.All(
-                new[] { block.Before, block.After, block.Click }.OfType<EventSection>(),
-                section => Assert.Empty(section.Warnings)));
-
-        IReadOnlyDictionary<string, FieldBlock> blocks = parsed.FieldBlocks.ToDictionary(block => block.Field);
-        Assert.Equal(
-            new AssignStatement(
-                "AGE",
-                new YearsCall(new IdentifierRef("DOB", 6), new IdentifierRef("DateofInterview", 6), 6),
-                6),
-            Assert.Single(AssertSection(blocks["DOB"].After, "After", 2).Statements));
-        Assert.Equal(
-            new GeocodeStatement("PatientAddress", "Latitude", "Longitude", 12),
-            Assert.Single(AssertSection(blocks["GetCoordinates"].Click, "Click", 11).Statements));
-        Assert.Equal(
-            new AssignStatement("OnsetWeek", new EpiWeekCall(new IdentifierRef("OnsetDate", 18), null, 18), 18),
-            Assert.Single(AssertSection(blocks["OnsetDate"].After, "After", 17).Statements));
-
-        EventSection asian = AssertSection(blocks["Asian"].Click, "Click", 23);
-        Assert.Equal(
-            new[]
+            block => Assert.Equal(
+                new AssignStatement(
+                    "SPANYEARS", new YearsCall(new IdentifierRef("OpenedOn", 3), new IdentifierRef("ClosedOn", 3), 3), 3),
+                Assert.Single(AssertOnlySection(block, "OpenedOn", 1, "After", 2).Statements)),
+            block => Assert.Equal(
+                new GeocodeStatement("PlaceLabel", "NorthAxis", "EastAxis", 9),
+                Assert.Single(AssertOnlySection(block, "LocatePlace", 7, "Click", 8).Statements)),
+            block => Assert.Equal(
+                new AssignStatement("ClosingWeek", new EpiWeekCall(new IdentifierRef("ClosedOn", 15), null, 15), 15),
+                Assert.Single(AssertOnlySection(block, "ClosedOn", 13, "After", 14).Statements)),
+            block => Assert.Equal(
+                new Statement[]
+                {
+                    new AssignStatement("UseCyan", new FalseLiteral(21), 21),
+                    new AssignStatement("UsePlum", new FalseLiteral(22), 22),
+                },
+                AssertOnlySection(block, "UseAmber", 19, "Click", 20).Statements),
+            block => Assert.Equal(
+                new Statement[]
+                {
+                    new AssignStatement("UsePlum", new FalseLiteral(28), 28),
+                    new AssignStatement("UseAmber", new FalseLiteral(29), 29),
+                },
+                AssertOnlySection(block, "UseCyan", 26, "Click", 27).Statements),
+            block => Assert.Equal(
+                new Statement[]
+                {
+                    new AssignStatement("UseAmber", new FalseLiteral(35), 35),
+                    new AssignStatement("UseCyan", new FalseLiteral(36), 36),
+                },
+                AssertOnlySection(block, "UsePlum", 33, "Click", 34).Statements),
+            block =>
             {
-                "Black", "AmericanIndianAlaskanNative", "NativeHawaiianOtherPacificIslander", "White", "Multiracial",
-                "UnknownOther",
-            },
-            asian.Statements.Select(statement => Assert.IsType<AssignStatement>(statement).Target));
-        Assert.All(
-            asian.Statements,
-            statement => Assert.IsType<FalseLiteral>(Assert.IsType<AssignStatement>(statement).Value));
-
-        EventSection fever = AssertSection(blocks["FeverTemp"].After, "After", 100);
-        IfStatement check = Assert.IsType<IfStatement>(Assert.Single(fever.Statements));
-        Assert.Equal(103, check.Line);
-        Assert.Equal(
-            new[]
-            {
-                new Comparison(new IdentifierRef("FeverTemp", 103), new MissingLiteral(103), true, 103),
-                new Comparison(new IdentifierRef("Fever", 103), new FalseLiteral(103), false, 103),
-            },
-            check.Condition.Terms);
-        Assert.Equal(new DialogStatement(FeverWarning, null, 104), Assert.Single(check.Then));
-        Assert.Empty(check.Else);
+                EventSection review = AssertOnlySection(block, "ReviewEntry", 40, "After", 41);
+                IfStatement check = Assert.IsType<IfStatement>(Assert.Single(review.Statements));
+                Assert.Equal(42, check.Line);
+                Assert.Equal(42, check.Condition.Line);
+                Assert.Equal(
+                    new[]
+                    {
+                        new Comparison(new IdentifierRef("SpanYears", 42), new MissingLiteral(42), true, 42),
+                        new Comparison(new IdentifierRef("IsConfirmed", 43), new FalseLiteral(43), false, 43),
+                    },
+                    check.Condition.Terms);
+                Assert.Equal(
+                    new DialogStatement("Confirm the entry's 'span' before continuing.", null, 44),
+                    Assert.Single(check.Then));
+                Assert.Empty(check.Else);
+            });
     }
 
     // OR and XOR (grammar L486-487), the comparison operators other than '=' and LIKE (L496-502), and every
@@ -754,7 +671,7 @@ public sealed class ParserTests
     [InlineData("ASSIGN X = (+)", 3, "(+)")]
     [InlineData("ASSIGN X = 5", 3, "number literal")]
     [InlineData("ASSIGN X = 2.5", 3, "number literal")]
-    [InlineData("ASSIGN X = YEARS(DOB, 5)", 3, "number literal")]
+    [InlineData("ASSIGN X = YEARS(OpenedOn, 5)", 3, "number literal")]
     [InlineData("ASSIGN D = 01/15/2011", 3, "date literal")]
     [InlineData("ASSIGN D = 12-31-2012", 3, "date literal")]
     [InlineData("ASSIGN T = 13:45", 3, "time literal")]
@@ -773,7 +690,7 @@ public sealed class ParserTests
     [InlineData("ASSIGN X \"1\"", 3, "string literal")]
     [InlineData("DIALOG Message", 3, "Message")]
     [InlineData("GEOCODE A B C", 3, "B")]
-    [InlineData("ASSIGN X = EPIWEEK(OnsetDate, A)", 3, "A")]
+    [InlineData("ASSIGN X = EPIWEEK(LoggedOn, A)", 3, "A")]
     public void MalformedSupportedStatementIsSkippedWithASyntaxWarning(string construct, int line, string command) =>
         AssertSkipped(construct, line, command, $"Unsupported syntax near '{command}'.");
 
@@ -793,8 +710,49 @@ public sealed class ParserTests
         Assert.True(Lexer.Tokenize("define")[0].IsKeyword("DEFINE"));
     }
 
-    // Every other command (grammar L76-144), LET and simple assignment (L283-285), the dialog variants (L365-381)
-    // and ALWAYS (L275) are reported by their first token and skipped.
+    public static TheoryData<string, string> UnsupportedDialogVariants
+    {
+        get
+        {
+            // Each dialog variant in grammar L365-381, with and without TITLETEXT. The list uses L185-187.
+            string[] operands =
+            [
+                "ResultValue",
+                "ResultValue TEXTINPUT",
+                "ResultValue TEXTINPUT \"AA\"",
+                "ResultValue NUMERIC",
+                "ResultValue NUMERIC \"##\"",
+                "ResultValue DBVALUES Dataset ColumnName",
+                "ResultValue YN",
+                "ResultValue DBVIEWS",
+                "ResultValue DATABASES",
+                "ResultValue DBVARIABLES",
+                "ResultValue \"Amber\", \"Cyan\"",
+                "ResultValue READ",
+                "ResultValue READ \"Notes|*.txt\"",
+                "ResultValue WRITE",
+                "ResultValue WRITE \"Notes|*.txt\"",
+                "ResultValue DATEFORMAT",
+                "ResultValue TIMEFORMAT",
+                "ResultValue DATETIMEFORMAT",
+                "ResultValue DATEFORMAT \"yyyy-MM-dd\"",
+                "ResultValue DATETIMEFORMAT \"yyyy-MM-dd HH:mm\"",
+                "ResultValue TIMEFORMAT \"HH:mm\"",
+            ];
+            var variants = new TheoryData<string, string>();
+            foreach (string operand in operands)
+            {
+                string dialog = $"DIALOG \"Choose a value\" {operand}";
+                variants.Add(dialog, "DIALOG");
+                variants.Add(dialog + " TITLETEXT = \"Prompt\"", "DIALOG");
+            }
+
+            return variants;
+        }
+    }
+
+    // Unsupported commands are reported by their first token and skipped, including CALL, FILEDIALOG and GETPATH
+    // (grammar L540, L563-574), LET and simple assignment (L283-285), dialog variants and ALWAYS (L275).
     [Theory]
     [InlineData("HIDE A", "HIDE")]
     [InlineData("hide A B", "HIDE")]
@@ -802,13 +760,17 @@ public sealed class ParserTests
     [InlineData("GOTO A", "GOTO")]
     [InlineData("BEEP", "BEEP")]
     [InlineData("SET-REQUIRED A", "SET-REQUIRED")]
+    [InlineData("CALL RefreshPanel", "CALL")]
+    [InlineData("FILEDIALOG ChosenFile", "FILEDIALOG")]
+    [InlineData("FILEDIALOG ChosenFile, \"Notes|*.txt\"", "FILEDIALOG")]
+    [InlineData("GETPATH ChosenFolder", "GETPATH")]
+    [InlineData("GETPATH ChosenFolder \"Choose a folder\"", "GETPATH")]
     [InlineData("LET X = \"1\"", "LET")]
     [InlineData("X = \"1\"", "X")]
-    [InlineData("DIALOG \"Enter the age\" Age NUMERIC", "DIALOG")]
-    [InlineData("DIALOG \"Proceed?\" Answer YN TITLETEXT = \"Check\"", "DIALOG")]
     [InlineData("DIALOG \"Proceed?\" YN", "DIALOG")]
     [InlineData("ALWAYS ENABLE A END", "ALWAYS")]
     [InlineData("ALWAYS\n  IF A = \"1\" THEN ENABLE B END-IF\nEND", "ALWAYS")]
+    [MemberData(nameof(UnsupportedDialogVariants))]
     public void UnsupportedCommandIsSkipped(string construct, string command) =>
         AssertSkipped(construct, 3, command, $"Command {command} is not supported and was skipped.");
 
@@ -909,19 +871,19 @@ public sealed class ParserTests
     public void BlocksListEveryNonEmptySectionInProgramOrder()
     {
         ParsedProgram parsed = Parser.Parse(Lines(
-            "Field Sex",
+            "Field ModeChoice",
             "  After",
-            "    ENABLE Pregnant",
+            "    ENABLE DetailsPanel",
             "  End-After",
             "End-Field",
-            "Field LastName",
+            "Field EntryLabel",
             "  Before",
-            "    DISABLE Pregnant",
+            "    DISABLE DetailsPanel",
             "  End-Before",
             "End-Field",
-            "Field Asian",
+            "Field UseAmber",
             "  Click",
-            "    ASSIGN Black = (-)",
+            "    ASSIGN UseCyan = (-)",
             "  End-Click",
             "End-Field"));
 
@@ -929,12 +891,12 @@ public sealed class ParserTests
         Assert.Equal(
             new[]
             {
-                new BlockLocation("Sex", "After", 2), new BlockLocation("LastName", "Before", 7),
-                new BlockLocation("Asian", "Click", 12),
+                new BlockLocation("ModeChoice", "After", 2), new BlockLocation("EntryLabel", "Before", 7),
+                new BlockLocation("UseAmber", "Click", 12),
             },
             parsed.Blocks);
         Assert.Equal(
-            new[] { ("Sex", 1), ("LastName", 6), ("Asian", 11) },
+            new[] { ("ModeChoice", 1), ("EntryLabel", 6), ("UseAmber", 11) },
             parsed.FieldBlocks.Select(block => (block.Field, block.Line)));
     }
 
@@ -972,18 +934,18 @@ public sealed class ParserTests
     public void EveryBlockOfAFieldNameIsKeptAndSectionsForReturnsThemInProgramOrder()
     {
         ParsedProgram parsed = Parser.Parse(
-            InField("Sex", "After", "ENABLE A") + "\n" + InField("SEX", "After", "ENABLE B"));
+            InField("ModeChoice", "After", "ENABLE A") + "\n" + InField("MODECHOICE", "After", "ENABLE B"));
 
         Assert.Empty(parsed.Diagnostics);
         Assert.Equal(
-            new[] { new BlockLocation("Sex", "After", 2), new BlockLocation("SEX", "After", 7) },
+            new[] { new BlockLocation("ModeChoice", "After", 2), new BlockLocation("MODECHOICE", "After", 7) },
             parsed.Blocks);
         Assert.Equal(
             new[] { "A", "B" },
-            parsed.SectionsFor("sex", "after")
+            parsed.SectionsFor("modechoice", "after")
                 .Select(section => Assert.IsType<EnableStatement>(Assert.Single(section.Statements)).Fields.Single()));
-        Assert.Empty(parsed.SectionsFor("Sex", "Before"));
-        Assert.Empty(parsed.SectionsFor("Pregnant", "After"));
+        Assert.Empty(parsed.SectionsFor("ModeChoice", "Before"));
+        Assert.Empty(parsed.SectionsFor("DetailsPanel", "After"));
     }
 
     [Theory]
@@ -1144,24 +1106,77 @@ public sealed class ParserTests
     }
 
     [Fact]
-    public void ParsingTheSameTextAlwaysGivesTheSameResult()
+    public async Task ConcurrentParsesOfDistinctProgramsKeepTheirCompleteSyntax()
     {
-        string program = MixedProgram + "\n" + FoodHistoryProgram;
-        ParsedProgram first = Parser.Parse(program);
-        var results = new ParsedProgram[16];
+        string[] programs =
+        [
+            SyntheticBranchProgram,
+            SyntheticMixedSectionProgram,
+            MixedProgram,
+            InField("AuditEntry", "Before", Lines(
+                "IF YEARS((.), EntryDate) = EPIWEEK(EntryDate, 2) AND Label = \"ready\" THEN",
+                "  IF IsReady = (-) THEN ASSIGN StatusLabel = Label",
+                "  ELSE DIALOG \"Check the entry.\" TITLETEXT = \"Review\" END-IF",
+                "ELSE HIDE Details CLEAR StatusLabel END-IF")),
+        ];
+        var options = new JsonSerializerOptions
+        {
+            TypeInfoResolver = new DefaultJsonTypeInfoResolver { Modifiers = { IncludeSyntaxNodeTypes } },
+        };
 
-        Parallel.For(0, results.Length, index => results[index] = Parser.Parse(program));
+        (ParsedProgram Tree, string Snapshot) ParseAndSnapshot(string program)
+        {
+            ParsedProgram tree = Parser.Parse(program);
+            return (tree, JsonSerializer.Serialize(tree, options));
+        }
 
-        Assert.All(
-            results.Append(Parser.Parse(program)),
-            result =>
+        var sequential = programs.Select(ParseAndSnapshot).ToArray();
+        using var start = new Barrier(programs.Length);
+        var tasks = programs.Select(program => Task.Factory.StartNew(
+            () =>
             {
-                Assert.Equal(first.Blocks, result.Blocks);
-                Assert.Equal(first.Diagnostics, result.Diagnostics);
-                Assert.Equal(
-                    first.FieldBlocks.Select(block => (block.Field, block.Line)),
-                    result.FieldBlocks.Select(block => (block.Field, block.Line)));
-            });
+                if (!start.SignalAndWait(TimeSpan.FromSeconds(10)))
+                {
+                    throw new TimeoutException("The concurrent parser workers did not reach the start barrier.");
+                }
+
+                return ParseAndSnapshot(program);
+            },
+            CancellationToken.None,
+            TaskCreationOptions.LongRunning,
+            TaskScheduler.Default)).ToArray();
+        var concurrent = await Task.WhenAll(tasks).WaitAsync(TimeSpan.FromSeconds(30));
+
+        for (int index = 0; index < programs.Length; index++)
+        {
+            Assert.Equal(sequential[index].Snapshot, concurrent[index].Snapshot);
+            Assert.Equal(sequential[index].Snapshot, JsonSerializer.Serialize(sequential[index].Tree, options));
+            Assert.Equal(concurrent[index].Snapshot, JsonSerializer.Serialize(concurrent[index].Tree, options));
+        }
+    }
+
+    // Keep the concrete node kind and operands at every nesting level, rather than comparing list references.
+    private static void IncludeSyntaxNodeTypes(JsonTypeInfo info)
+    {
+        Type[] nodeTypes = info.Type == typeof(Statement)
+            ? [typeof(IfStatement), typeof(EnableStatement), typeof(DisableStatement), typeof(ClearStatement),
+                typeof(AssignStatement), typeof(DialogStatement), typeof(GeocodeStatement)]
+            : info.Type == typeof(Expr)
+                ? [typeof(IdentifierRef), typeof(StringLiteral), typeof(MissingLiteral), typeof(FalseLiteral),
+                    typeof(YearsCall), typeof(EpiWeekCall)]
+                : [];
+        if (nodeTypes.Length == 0)
+        {
+            return;
+        }
+
+        var polymorphism = new JsonPolymorphismOptions();
+        foreach (Type nodeType in nodeTypes)
+        {
+            polymorphism.DerivedTypes.Add(new JsonDerivedType(nodeType, nodeType.Name));
+        }
+
+        info.PolymorphismOptions = polymorphism;
     }
 
     private static string InField(string field, string section, string body) =>
@@ -1215,40 +1230,57 @@ public sealed class ParserTests
         Assert.Equal(new[] { new BlockLocation("Following", "After", fieldLine + 1) }, parsed.Blocks);
     }
 
-    private static void AssertSeededSexBranches(EventSection section, int ifLine)
+    private static EventSection AssertOnlySection(
+        FieldBlock block, string field, int fieldLine, string eventName, int eventLine)
+    {
+        Assert.Equal((field, fieldLine), (block.Field, block.Line));
+        EventSection section = AssertSection(
+            Assert.Single(new[] { block.Before, block.After, block.Click }.OfType<EventSection>()), eventName, eventLine);
+        Assert.Same(section, eventName switch
+        {
+            "Before" => block.Before,
+            "After" => block.After,
+            _ => block.Click,
+        });
+        Assert.Empty(section.Warnings);
+        return section;
+    }
+
+    private static void AssertPanelBranches(EventSection section, int ifLine, int enableLine, int disableLine, int clearLine)
     {
         IfStatement statement = Assert.IsType<IfStatement>(Assert.Single(section.Statements));
         Assert.Equal(ifLine, statement.Line);
+        Assert.Equal(ifLine, statement.Condition.Line);
         Assert.Equal(
-            new Comparison(new IdentifierRef("Sex", ifLine), new StringLiteral("1", ifLine), false, ifLine),
+            new Comparison(new IdentifierRef("ModeChoice", ifLine), new StringLiteral("edit", ifLine), false, ifLine),
             Assert.Single(statement.Condition.Terms));
-        Statement enable = Assert.Single(statement.Then);
-        AssertFields(Assert.IsType<EnableStatement>(enable).Fields, ifLine + 1, enable);
+        EnableStatement enable = Assert.IsType<EnableStatement>(Assert.Single(statement.Then));
+        Assert.Equal(("DetailsPanel", enableLine), (Assert.Single(enable.Fields), enable.Line));
         Assert.Collection(
             statement.Else,
-            disable => AssertFields(Assert.IsType<DisableStatement>(disable).Fields, ifLine + 3, disable),
-            clear => AssertFields(Assert.IsType<ClearStatement>(clear).Fields, ifLine + 4, clear));
-    }
-
-    private static void AssertFields(IReadOnlyList<string> fields, int line, Statement statement)
-    {
-        Assert.Equal(new[] { "Pregnant" }, fields);
-        Assert.Equal(line, statement.Line);
+            node =>
+            {
+                DisableStatement disable = Assert.IsType<DisableStatement>(node);
+                Assert.Equal(("DetailsPanel", disableLine), (Assert.Single(disable.Fields), disable.Line));
+            },
+            node =>
+            {
+                ClearStatement clear = Assert.IsType<ClearStatement>(node);
+                Assert.Equal(("DetailsPanel", clearLine), (Assert.Single(clear.Fields), clear.Line));
+            });
     }
 }
 
+// The small stack exposes unintended recursion. A runtime stack overflow cannot be caught;
+// isolating it would require a separate test executable.
 internal static class NestingTestStack
 {
+    private const int RunTimeoutSeconds = 120;
+
     internal static string Repeat(string text, int count) => string.Concat(Enumerable.Repeat(text, count));
 
-    internal static void Run(bool smallStack, Action action)
+    internal static void Run(int depth, bool smallStack, Action action)
     {
-        if (!smallStack)
-        {
-            action();
-            return;
-        }
-
         ExceptionDispatchInfo? failure = null;
         var thread = new Thread(() =>
         {
@@ -1260,10 +1292,15 @@ internal static class NestingTestStack
             {
                 failure = ExceptionDispatchInfo.Capture(exception);
             }
-        }, 256 * 1024)
+        }, smallStack ? 256 * 1024 : 0)
         { IsBackground = true };
         thread.Start();
-        thread.Join();
+        if (!thread.Join(TimeSpan.FromSeconds(RunTimeoutSeconds)))
+        {
+            string stackMode = smallStack ? "small stack (256 KB)" : "runtime default stack";
+            throw new TimeoutException($"Nesting test at depth {depth} timed out after {RunTimeoutSeconds} seconds on the {stackMode}.");
+        }
+
         failure?.Throw();
     }
 }
