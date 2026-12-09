@@ -37,12 +37,15 @@ internal static class RepositoryRoot
     }
 }
 
-/// <summary>The references one project of the solution may declare.</summary>
+/// <summary>
+/// The references a project must declare with unconditional <c>Include</c> items,
+/// except packages in <see cref="OptionalPackages"/>.
+/// </summary>
 /// <param name="RelativePath">The project file, repository-relative with <c>/</c> separators.</param>
 /// <param name="Sdk">The only MSBuild SDK the project may use.</param>
-/// <param name="ProjectReferences">The projects it may reference, repository-relative with <c>/</c> separators.</param>
-/// <param name="Packages">The package ids it may reference; versions come from Directory.Packages.props.</param>
-/// <param name="FrameworkReferences">The shared frameworks it may reference.</param>
+/// <param name="ProjectReferences">Required projects, repository-relative with <c>/</c> separators.</param>
+/// <param name="Packages">Required and optional package IDs; versions come from Directory.Packages.props.</param>
+/// <param name="FrameworkReferences">Required shared frameworks.</param>
 internal sealed record ProjectRule(
     string RelativePath,
     string Sdk,
@@ -51,9 +54,14 @@ internal sealed record ProjectRule(
     IReadOnlyList<string> FrameworkReferences)
 {
     public string Name => Path.GetFileNameWithoutExtension(RelativePath);
+
+    /// <summary>Package IDs in <see cref="Packages"/> that are allowed but not required.</summary>
+    public IReadOnlyList<string> OptionalPackages { get; init; } = [];
 }
 
-/// <summary>The project graph of the solution: one row per project, and nothing outside a row is allowed.</summary>
+/// <summary>
+/// One row per solution project: each nonoptional reference is required, and none outside the row is allowed.
+/// </summary>
 internal static class ProjectRules
 {
     private const string Sdk = "Microsoft.NET.Sdk";
@@ -78,8 +86,10 @@ internal static class ProjectRules
         new(CheckCode, Sdk, [Domain], [], []),
         new(Data, Sdk, [Domain], [SqlClient, Dapper], []),
         new(Api, WebSdk, [Domain, Data, CheckCode], ["Microsoft.AspNetCore.OpenApi"], []),
-        new("tests/EpiInfo.Domain.Tests/EpiInfo.Domain.Tests.csproj", Sdk, [Domain], [.. TestPackages, Coverage], []),
-        new("tests/EpiInfo.CheckCode.Tests/EpiInfo.CheckCode.Tests.csproj", Sdk, [CheckCode], [.. TestPackages, Coverage], []),
+        new("tests/EpiInfo.Domain.Tests/EpiInfo.Domain.Tests.csproj", Sdk, [Domain], [.. TestPackages, Coverage], [])
+            { OptionalPackages = [Coverage] },
+        new("tests/EpiInfo.CheckCode.Tests/EpiInfo.CheckCode.Tests.csproj", Sdk, [CheckCode], [.. TestPackages, Coverage], [])
+            { OptionalPackages = [Coverage] },
         new("tests/EpiInfo.Data.Tests/EpiInfo.Data.Tests.csproj", Sdk, [Data], [.. TestPackages], []),
         new("tests/EpiInfo.Api.Tests/EpiInfo.Api.Tests.csproj", Sdk, [Api], [.. TestPackages, SqlClient, Dapper], ["Microsoft.AspNetCore.App"]),
     ];
@@ -172,14 +182,24 @@ internal static class ProjectFileChecker
     private static void CheckItems(
         XElement root, ProjectRule rule, string repositoryRoot, string projectDirectory, List<string> descriptions)
     {
-        var allowedProjects = rule.ProjectReferences.Select(allowed => Resolve(repositoryRoot, allowed)).ToList();
+        var allowedProjects = rule.ProjectReferences.Select(allowed => Resolve(repositoryRoot, allowed)).ToHashSet(StringComparer.Ordinal);
+        var effective = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["ProjectReference"] = new(StringComparer.Ordinal),
+            ["PackageReference"] = new(StringComparer.OrdinalIgnoreCase),
+            ["FrameworkReference"] = new(StringComparer.OrdinalIgnoreCase),
+        };
 
         foreach (var item in root.Descendants().Where(element => element.Parent is { } parent && Is(parent, "ItemGroup")))
         {
             var itemType = item.Name.LocalName;
+            effective.TryGetValue(itemType, out var references);
+            var includes = references is null
+                ? SplitList(item.Attribute("Include")?.Value)
+                : ReadStaticReferenceValues(item, "Include", descriptions);
 
-            // Remove names what an item drops, never what it adds, so only Include and Update are read.
-            var values = SplitList(item.Attribute("Include")?.Value).Concat(SplitList(item.Attribute("Update")?.Value));
+            // Update can name a forbidden reference but cannot establish a required edge.
+            var values = includes.Concat(SplitList(item.Attribute("Update")?.Value));
             foreach (var value in values)
             {
                 if (Is(item, "ProjectReference"))
@@ -188,7 +208,7 @@ internal static class ProjectFileChecker
                     {
                         descriptions.Add($"ProjectReference '{value}' cannot be resolved (it uses an MSBuild property)");
                     }
-                    else if (!allowedProjects.Contains(Resolve(projectDirectory, value), StringComparer.Ordinal))
+                    else if (!allowedProjects.Contains(Resolve(projectDirectory, value)))
                     {
                         descriptions.Add($"ProjectReference '{value}' is outside the allowed row");
                     }
@@ -226,6 +246,72 @@ internal static class ProjectFileChecker
                     descriptions.Add($"{itemType} HintPath '{hintPath}' names a barred component ({barred})");
                 }
             }
+
+            if (references is not null)
+            {
+                var excludes = ReadStaticReferenceValues(item, "Exclude", descriptions);
+                var removes = ReadStaticReferenceValues(item, "Remove", descriptions);
+                if (Is(item, "ProjectReference"))
+                {
+                    includes = ResolveProjectReferences(projectDirectory, includes);
+                    excludes = ResolveProjectReferences(projectDirectory, excludes);
+                    removes = ResolveProjectReferences(projectDirectory, removes);
+                }
+
+                // MSBuild matches paths ignoring case on Windows and macOS, so subtract ignoring case on every host.
+                if (!HasConditionalScope(item))
+                {
+                    // Exclude applies only to this Include, not to references added by earlier items.
+                    var excludedReferences = excludes.ToHashSet(StringComparer.OrdinalIgnoreCase);
+                    references.UnionWith(includes.Where(reference => !excludedReferences.Contains(reference)));
+                }
+
+                // A later Remove can drop the edge even if it only runs under a condition.
+                var removedReferences = removes.ToHashSet(StringComparer.OrdinalIgnoreCase);
+                references.RemoveWhere(removedReferences.Contains);
+            }
+        }
+
+        ReportMissingReferences("ProjectReference", rule.ProjectReferences.Where(reference =>
+            !effective["ProjectReference"].Contains(Resolve(repositoryRoot, reference))), descriptions);
+        ReportMissingReferences("PackageReference", rule.Packages.Except(rule.OptionalPackages, StringComparer.OrdinalIgnoreCase)
+            .Where(package => !effective["PackageReference"].Contains(package)), descriptions);
+        ReportMissingReferences("FrameworkReference", rule.FrameworkReferences.Except(effective["FrameworkReference"],
+            StringComparer.OrdinalIgnoreCase), descriptions);
+    }
+
+    private static IEnumerable<string> ReadStaticReferenceValues(XElement item, string operation, List<string> descriptions)
+    {
+        var values = new List<string>();
+        foreach (var value in SplitList(item.Attribute(operation)?.Value))
+        {
+            var usesProperty = value.Contains("$(", StringComparison.Ordinal);
+            if (usesProperty && operation == "Include" && Is(item, "ProjectReference"))
+            {
+                descriptions.Add($"ProjectReference '{value}' cannot be resolved (it uses an MSBuild property)");
+            }
+            else if (usesProperty || value.Contains("@(", StringComparison.Ordinal) || value.Contains("%(", StringComparison.Ordinal)
+                || value.Contains('*') || value.Contains('?'))
+            {
+                descriptions.Add($"{item.Name.LocalName} {operation} '{value}' cannot be resolved (it uses a wildcard or MSBuild expansion)");
+            }
+            else
+            {
+                values.Add(value);
+            }
+        }
+
+        return values;
+    }
+
+    private static IEnumerable<string> ResolveProjectReferences(string directory, IEnumerable<string> references) =>
+        references.Select(reference => Resolve(directory, reference));
+
+    private static void ReportMissingReferences(string itemType, IEnumerable<string> missing, List<string> descriptions)
+    {
+        foreach (var reference in missing)
+        {
+            descriptions.Add($"declares no {itemType} to '{reference}' (required by its row)");
         }
     }
 
@@ -526,6 +612,28 @@ public sealed class ProjectReferenceTests
 {
     private const string DomainProject = "src/EpiInfo.Domain/EpiInfo.Domain.csproj";
     private const string CheckCodeProject = "src/EpiInfo.CheckCode/EpiInfo.CheckCode.csproj";
+    private const string DataProject = "src/EpiInfo.Data/EpiInfo.Data.csproj";
+    private const string DomainTestsProject = "tests/EpiInfo.Domain.Tests/EpiInfo.Domain.Tests.csproj";
+    private const string CheckCodeTestsProject = "tests/EpiInfo.CheckCode.Tests/EpiInfo.CheckCode.Tests.csproj";
+    private const string ApiTestsProject = "tests/EpiInfo.Api.Tests/EpiInfo.Api.Tests.csproj";
+    private const string DomainReference = """<ProjectReference Include="..\EpiInfo.Domain\EpiInfo.Domain.csproj" />""";
+    private const string DomainRemoval = """<ProjectReference Remove="../EpiInfo.Domain/./EpiInfo.Domain.csproj" />""";
+    private const string ExcludedDomainReference =
+        """<ProjectReference Include="..\EpiInfo.Domain\EpiInfo.Domain.csproj" Exclude="..\EpiInfo.Domain\EpiInfo.Domain.csproj" />""";
+    private const string SqlClientReference = """<PackageReference Include="Microsoft.Data.SqlClient" />""";
+    private const string DapperReference = """<PackageReference Include="Dapper" />""";
+    private const string TestPackageReferences = """
+        <PackageReference Include="microsoft.net.test.sdk" />
+        <PackageReference Include="xunit" />
+        <PackageReference Include="xunit.runner.visualstudio" />
+        """;
+    private const string CoverageReference = """<PackageReference Include="coverlet.collector" />""";
+    private const string DomainTestsReferences = TestPackageReferences
+        + """<ProjectReference Include="..\..\src\EpiInfo.Domain\EpiInfo.Domain.csproj" />""";
+    private const string CheckCodeTestsReferences = TestPackageReferences
+        + """<ProjectReference Include="..\..\src\EpiInfo.CheckCode\EpiInfo.CheckCode.csproj" />""";
+    private const string ApiTestsReferences = TestPackageReferences + SqlClientReference + DapperReference
+        + """<ProjectReference Include="..\..\src\EpiInfo.Api\EpiInfo.Api.csproj" />""";
     private const string CleanProperties =
         "<TargetFramework>net10.0</TargetFramework><Nullable>enable</Nullable>"
         + "<WarningsAsErrors>nullable</WarningsAsErrors><ImplicitUsings>enable</ImplicitUsings>";
@@ -658,16 +766,13 @@ public sealed class ProjectReferenceTests
 
     [Theory]
     [InlineData("FrameworkReference", "Microsoft.AspNetCore.App")]
-    [InlineData("WindowsFormsReference", "System.Windows.Forms")]
     [InlineData("UseWindowsForms", "UseWindowsForms")]
     [InlineData("UseWindowsFormsDisabled", "UseWindowsForms is declared ('false')")]
     [InlineData("WebSdk", "Microsoft.NET.Sdk.Web")]
-    [InlineData("GoldParserReference", "GoldParserEngine")]
     [InlineData("GrammarTables", ".cgt")]
     [InlineData("GrammarTablesWithComma", ".cgt")]
     [InlineData("GrammarPathSegmentWithComma", ".cgt")]
     [InlineData("GrammarHintPathWithComma", "HintPath 'grammar\\EpiInfo,Enter.Grammar.cgt' names a barred component")]
-    [InlineData("LegacyProjectReference", "Epi.Core")]
     [InlineData("UnlistedPackage", "Newtonsoft.Json")]
     [InlineData("NetFrameworkTarget", "TargetFramework")]
     [InlineData("NullableRemoved", "Nullable")]
@@ -706,6 +811,27 @@ public sealed class ProjectReferenceTests
     }
 
     [Theory]
+    [InlineData("WindowsFormsReference",
+        "Reference 'System.Windows.Forms': Reference items are not allowed",
+        "Reference 'System.Windows.Forms' names a barred component (System.Windows.Forms)")]
+    [InlineData("GoldParserReference",
+        "Reference 'GoldParserEngine, Version=1.13.2403.14266': Reference items are not allowed",
+        "Reference 'GoldParserEngine, Version=1.13.2403.14266' names a barred component (GoldParserEngine)",
+        "Reference HintPath '..\\Epi.Core\\GoldParserEngine.dll' names a barred component (Epi.Core)")]
+    [InlineData("NeutralReference", "Reference 'Contoso.Utilities': Reference items are not allowed")]
+    [InlineData("WindowsFormsNone", "None 'lib\\System.Windows.Forms.dll' names a barred component (System.Windows.Forms)")]
+    [InlineData("LegacyProjectReference",
+        "ProjectReference '..\\..\\Epi.Core\\Epi.Core.csproj' is outside the allowed row",
+        "ProjectReference '..\\..\\Epi.Core\\Epi.Core.csproj' names a barred component (Epi.Core)")]
+    public void DomainLikeItemViolationsAreReportedByEachBranch(string variant, params string[] expectedDescriptions)
+    {
+        var messages = ProjectFileChecker.Check(
+            DomainProject, XDocument.Parse(Variant(variant)), ProjectRules.For(DomainProject), DetachedRoot);
+
+        Assert.Equal(expectedDescriptions.Select(description => $"{DomainProject}: {description}"), messages);
+    }
+
+    [Theory]
     [InlineData("..\\epiinfo.domain\\EpiInfo.Domain.csproj")]
     [InlineData("..\\EpiInfo.Domain\\epiinfo.domain.csproj")]
     public void ProjectReferenceWithWrongCaseIsReported(string reference)
@@ -716,8 +842,100 @@ public sealed class ProjectReferenceTests
             ProjectRules.For(CheckCodeProject),
             DetachedRoot);
 
-        var message = Assert.Single(messages);
-        Assert.Contains($"ProjectReference '{reference}' is outside the allowed row", message, StringComparison.Ordinal);
+        Assert.Equal(new[]
+        {
+            $"{CheckCodeProject}: ProjectReference '{reference}' is outside the allowed row",
+            $"{CheckCodeProject}: declares no ProjectReference to '{DomainProject}' (required by its row)",
+        }, messages);
+    }
+
+    [Theory]
+    [InlineData(CheckCodeProject, "", "", "ProjectReference", DomainProject)]
+    [InlineData(CheckCodeProject, """<ProjectReference Update="..\EpiInfo.Domain\EpiInfo.Domain.csproj" />""",
+        "", "ProjectReference", DomainProject)]
+    [InlineData(CheckCodeProject,
+        """<ProjectReference Include="..\EpiInfo.Domain\EpiInfo.Domain.csproj" Condition="'$(Configuration)' == 'Debug'" />""",
+        "", "ProjectReference", DomainProject)]
+    [InlineData(CheckCodeProject, "",
+        """<ItemGroup Condition="'$(Configuration)' == 'Debug'">""" + DomainReference + "</ItemGroup>",
+        "ProjectReference", DomainProject)]
+    [InlineData(CheckCodeProject, "",
+        """<Choose><When Condition="'$(Configuration)' == 'Debug'" /><Otherwise><ItemGroup>"""
+        + DomainReference + "</ItemGroup></Otherwise></Choose>", "ProjectReference", DomainProject)]
+    [InlineData(CheckCodeProject, "", """<Target Name="AddDomain"><ItemGroup>""" + DomainReference + "</ItemGroup></Target>",
+        "ProjectReference", DomainProject)]
+    [InlineData(CheckCodeProject, DomainReference + DomainRemoval, "", "ProjectReference", DomainProject)]
+    [InlineData(CheckCodeProject, DomainReference + """<ProjectReference Remove="..\epiinfo.domain\EpiInfo.Domain.csproj" />""",
+        "", "ProjectReference", DomainProject)]
+    [InlineData(CheckCodeProject, ExcludedDomainReference, "", "ProjectReference", DomainProject)]
+    [InlineData(CheckCodeProject,
+        """<ProjectReference Include="..\EpiInfo.Domain\EpiInfo.Domain.csproj" Exclude="..\epiinfo.domain\EpiInfo.Domain.csproj" />""",
+        "", "ProjectReference", DomainProject)]
+    [InlineData(CheckCodeProject,
+        """<ProjectReference Include="..\EpiInfo.Domain\EpiInfo.Domain.csproj" Exclude="../Other.csproj; ../EpiInfo.Domain/./EpiInfo.Domain.csproj" />""",
+        "", "ProjectReference", DomainProject)]
+    [InlineData(DataProject, DomainReference + SqlClientReference, "", "PackageReference", "Dapper")]
+    [InlineData(DataProject, DomainReference + SqlClientReference + """<PackageReference Update="Dapper" />""",
+        "", "PackageReference", "Dapper")]
+    [InlineData(DataProject, DomainReference + SqlClientReference + DapperReference
+        + """<PackageReference Remove="dapper" Condition="'$(Configuration)' == 'Debug'" />""", "", "PackageReference", "Dapper")]
+    [InlineData(DataProject, DomainReference + """<PackageReference Include="Microsoft.Data.SqlClient; Dapper" Exclude="dapper" />""",
+        "", "PackageReference", "Dapper")]
+    [InlineData(ApiTestsProject, ApiTestsReferences, "", "FrameworkReference", "Microsoft.AspNetCore.App")]
+    [InlineData(ApiTestsProject, ApiTestsReferences
+        + """<FrameworkReference Include="Microsoft.AspNetCore.App" Exclude="microsoft.aspnetcore.app" />""",
+        "", "FrameworkReference", "Microsoft.AspNetCore.App")]
+    public void RequiredReferenceWithoutEffectiveIncludeIsReported(
+        string project, string items, string projectChildren, string itemType, string reference)
+    {
+        var messages = ProjectFileChecker.Check(
+            project, XDocument.Parse(InlineProject(items: items, projectChildren: projectChildren)), ProjectRules.For(project), DetachedRoot);
+
+        Assert.Equal($"{project}: declares no {itemType} to '{reference}' (required by its row)", Assert.Single(messages));
+    }
+
+    [Theory]
+    [InlineData(CheckCodeProject, DomainReference + """<ProjectReference Remove="..\EpiInfo.Domain\*.csproj" />""",
+        """ProjectReference Remove '..\EpiInfo.Domain\*.csproj' cannot be resolved (it uses a wildcard or MSBuild expansion)""")]
+    [InlineData(CheckCodeProject,
+        """<ProjectReference Include="..\EpiInfo.Domain\EpiInfo.Domain.csproj" Exclude="..\EpiInfo.Domain\*.csproj" />""",
+        """ProjectReference Exclude '..\EpiInfo.Domain\*.csproj' cannot be resolved (it uses a wildcard or MSBuild expansion)""")]
+    [InlineData(CheckCodeProject, DomainReference + """<ProjectReference Remove="@(ProjectReference)" />""",
+        "ProjectReference Remove '@(ProjectReference)' cannot be resolved (it uses a wildcard or MSBuild expansion)")]
+    [InlineData(CheckCodeProject, """<ProjectReference Include="$(DomainPath)" />""",
+        "ProjectReference '$(DomainPath)' cannot be resolved (it uses an MSBuild property)",
+        "declares no ProjectReference to '" + DomainProject + "' (required by its row)")]
+    [InlineData(DataProject, DomainReference + SqlClientReference + DapperReference + """<PackageReference Include="Dappe?" />""",
+        "PackageReference Include 'Dappe?' cannot be resolved (it uses a wildcard or MSBuild expansion)")]
+    [InlineData(DataProject, DomainReference + SqlClientReference + """<PackageReference Include="Dapper" Exclude="$(OptionalPackages)" />""",
+        "PackageReference Exclude '$(OptionalPackages)' cannot be resolved (it uses a wildcard or MSBuild expansion)")]
+    [InlineData(ApiTestsProject, ApiTestsReferences + """<FrameworkReference Include="Microsoft.AspNetCore.App" />"""
+        + """<FrameworkReference Remove="%(Identity)" />""",
+        "FrameworkReference Remove '%(Identity)' cannot be resolved (it uses a wildcard or MSBuild expansion)")]
+    public void UnresolvableReferenceOperationIsReported(string project, string items, params string[] expectedDescriptions)
+    {
+        var messages = ProjectFileChecker.Check(
+            project, XDocument.Parse(InlineProject(items: items)), ProjectRules.For(project), DetachedRoot);
+
+        Assert.Equal(expectedDescriptions.Select(description => $"{project}: {description}"), messages);
+    }
+
+    [Theory]
+    [InlineData(DomainTestsProject, DomainTestsReferences)]
+    [InlineData(DomainTestsProject, DomainTestsReferences + CoverageReference)]
+    [InlineData(CheckCodeTestsProject, CheckCodeTestsReferences)]
+    [InlineData(CheckCodeTestsProject, CheckCodeTestsReferences + CoverageReference)]
+    [InlineData(CheckCodeProject, DomainReference + DomainRemoval + DomainReference)]
+    [InlineData(CheckCodeProject, DomainReference + ExcludedDomainReference)]
+    [InlineData(CheckCodeProject,
+        """<ProjectReference Include="..\EpiInfo.Domain\EpiInfo.Domain.csproj" Exclude="..\EpiInfo.Domain\Other.csproj" />""")]
+    [InlineData(ApiTestsProject, ApiTestsReferences + """<FrameworkReference Include="microsoft.aspnetcore.app" />""")]
+    public void CompleteProjectRowReportsNothing(string project, string items)
+    {
+        var messages = ProjectFileChecker.Check(
+            project, XDocument.Parse(InlineProject(items: items)), ProjectRules.For(project), DetachedRoot);
+
+        Assert.Empty(messages);
     }
 
     [Fact]
@@ -753,15 +971,32 @@ public sealed class ProjectReferenceTests
         Assert.Empty(messages);
     }
 
-    [Fact]
-    public void AssetsWithAnOrmReportOnlyTheOrmEntry()
+    [Theory]
+    [InlineData("Microsoft.EntityFrameworkCore/9.0.0", "Microsoft.EntityFrameworkCore")]
+    [InlineData("EntityFramework/6.5.1", "EntityFramework")]
+    [InlineData("NHibernate/5.5.2", "NHibernate")]
+    [InlineData("linq2db/5.4.1", "linq2db")]
+    [InlineData("ServiceStack.OrmLite/8.5.0", "ServiceStack.OrmLite")]
+    [InlineData("RepoDb/1.13.1", "RepoDb")]
+    [InlineData("PetaPoco/6.0.677", "PetaPoco")]
+    [InlineData("Dapper.Contrib/2.0.78", "Dapper.Contrib")]
+    [InlineData("NHIBERNATE/5.5.2", "NHibernate")]
+    [InlineData("ServiceStack.OrmLite.SqlServer/8.5.0", "ServiceStack.OrmLite")]
+    public void AssetsWithAnOrmReportOnlyTheOrmEntry(string libraryKey, string expectedPrefix)
     {
         using var assets = JsonDocument.Parse(
-            "{\"version\":3,\"libraries\":{\"Microsoft.EntityFrameworkCore/9.0.0\":{\"type\":\"package\"},"
-            + "\"Dapper/2.1.100\":{\"type\":\"package\"}}}");
+            $$"""
+            {
+                "version": 3,
+                "libraries": {
+                    "{{libraryKey}}": {"type": "package"},
+                    "Dapper/2.1.100": {"type": "package"}
+                }
+            }
+            """);
 
         var message = Assert.Single(AssetsChecker.Check("EpiInfo.Data", assets));
-        Assert.Contains("Microsoft.EntityFrameworkCore/9.0.0", message, StringComparison.Ordinal);
+        Assert.Equal($"EpiInfo.Data: restored library '{libraryKey}' is a barred ORM package ({expectedPrefix}*)", message);
     }
 
     [Fact]
@@ -783,6 +1018,8 @@ public sealed class ProjectReferenceTests
         "GoldParserReference" => InlineProject(items:
             "<Reference Include=\"GoldParserEngine, Version=1.13.2403.14266\">"
             + "<HintPath>..\\Epi.Core\\GoldParserEngine.dll</HintPath></Reference>"),
+        "NeutralReference" => InlineProject(items: "<Reference Include=\"Contoso.Utilities\" />"),
+        "WindowsFormsNone" => InlineProject(items: "<None Include=\"lib\\System.Windows.Forms.dll\" />"),
         "GrammarTables" => InlineProject(items: "<None Include=\"grammar\\EpiInfo.Enter.Grammar.cgt\" />"),
         "GrammarTablesWithComma" => InlineProject(items: "<None Include=\"grammar\\EpiInfo,Enter.Grammar.cgt\" />"),
         "GrammarPathSegmentWithComma" => InlineProject(items:

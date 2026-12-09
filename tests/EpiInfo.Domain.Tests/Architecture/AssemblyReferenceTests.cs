@@ -84,17 +84,48 @@ public sealed class AssemblyReferenceTests
     [Fact]
     public void AllowlistStaysOutsideBarredFamilies()
     {
-        // The allowlist may grow only with System namespaces outside the barred families.
-        Assert.NotEmpty(ReferenceScanner.AllowedNamespaces);
+        string[] baselineNamespaces =
+        [
+            "System",
+            "System.Collections",
+            "System.Collections.Generic",
+            "System.Collections.ObjectModel",
+            "System.Linq",
+            "System.Text",
+            "System.Text.RegularExpressions",
+            "System.Globalization",
+            "System.Threading",
+            "System.Threading.Tasks",
+            "System.Diagnostics",
+            "System.Diagnostics.CodeAnalysis",
+            "System.Runtime.CompilerServices",
+            "System.Runtime.InteropServices",
+            "System.Runtime.Versioning",
+            "System.Reflection",
+            "System.Buffers",
+        ];
 
-        string[] misplacedAllowed = ReferenceScanner.AllowedNamespaces
-            .Where(ns => !ns.StartsWith("System", StringComparison.Ordinal) || ReferenceScanner.IsBarredNamespace(ns))
+        var allowedNamespaces = ReferenceScanner.AllowedNamespaces;
+        string[] missing = baselineNamespaces.Except(allowedNamespaces, StringComparer.Ordinal).ToArray();
+        Assert.True(missing.Length == 0, "Missing baseline namespaces: " + string.Join(", ", missing));
+
+        string[] misplacedAllowed = allowedNamespaces
+            .Where(ns => (!string.Equals(ns, "System", StringComparison.Ordinal)
+                    && !ns.StartsWith("System.", StringComparison.Ordinal))
+                || ReferenceScanner.IsBarredNamespace(ns))
             .ToArray();
         Assert.True(
             misplacedAllowed.Length == 0,
-            "Allowed namespaces must start with System and lie outside the barred families ("
+            "Allowed namespaces must be System or start with System. and lie outside the barred families ("
             + string.Join(", ", ReferenceScanner.BarredNamespaceFamilies) + "), but these do not: "
             + string.Join(", ", misplacedAllowed));
+
+        string[] duplicates = allowedNamespaces
+            .GroupBy(ns => ns, StringComparer.Ordinal)
+            .Where(group => group.Count() > 1)
+            .Select(group => group.Key)
+            .ToArray();
+        Assert.True(duplicates.Length == 0, "Duplicate allowed namespaces: " + string.Join(", ", duplicates));
 
         string[] notBarred = NamespacesThatMustBeBarred
             .Where(ns => !ReferenceScanner.IsBarredNamespace(ns))
@@ -118,6 +149,38 @@ public sealed class AssemblyReferenceTests
         Assert.Equal(expected, runtimeAssemblyNames.ToHashSet(StringComparer.OrdinalIgnoreCase));
         Assert.Contains("System.Private.CoreLib", runtimeAssemblyNames, StringComparer.OrdinalIgnoreCase);
         Assert.Contains("System.Runtime", runtimeAssemblyNames, StringComparer.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void RuntimeAssemblyInventoriesAreReadOnlyAndCaseInsensitive()
+    {
+        string runtimeDirectory = System.Runtime.InteropServices.RuntimeEnvironment.GetRuntimeDirectory();
+        AssertReadOnly(ReferenceScanner.RuntimeAssemblyNames);
+        AssertReadOnly(ReferenceScanner.LoadRuntimeAssemblyNames(runtimeDirectory));
+
+        static void AssertReadOnly(IReadOnlyCollection<string> assemblyNames)
+        {
+            const string coreLib = "system.private.corelib";
+            const string newAssemblyName = "EpiInfo.TestAssembly";
+            Assert.IsNotType<HashSet<string>>(assemblyNames, exactMatch: false);
+            Assert.Contains(coreLib, Assert.IsAssignableFrom<IReadOnlySet<string>>(assemblyNames));
+            string[] original = assemblyNames.Order(StringComparer.Ordinal).ToArray();
+
+            if (assemblyNames is ICollection<string> collection)
+            {
+                Assert.True(collection.IsReadOnly);
+                Assert.Throws<NotSupportedException>(() => collection.Add(newAssemblyName));
+                Assert.Throws<NotSupportedException>(() => collection.Remove(coreLib));
+                Assert.Throws<NotSupportedException>(() => collection.Clear());
+            }
+
+            if (assemblyNames is ISet<string> set)
+            {
+                Assert.Throws<NotSupportedException>(() => set.Add(newAssemblyName));
+            }
+
+            Assert.Equal(original, assemblyNames.Order(StringComparer.Ordinal).ToArray());
+        }
     }
 
     public static TheoryData<string?> InvalidRuntimeDirectories => new()

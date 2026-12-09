@@ -2,6 +2,7 @@
 // no implicit using, no xunit type and no other file of either test project.
 using System;
 using System.Collections.Generic;
+using System.Collections.ObjectModel;
 using System.IO;
 using System.Linq;
 using System.Reflection.Metadata;
@@ -325,6 +326,6 @@ internal static class ReferenceScanner
             throw new InvalidOperationException(message);
         }
 
-        return assemblyNames;
+        return new ReadOnlySet<string>(assemblyNames);
     }
 }
