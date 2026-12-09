@@ -1,4 +1,6 @@
+using EpiInfo.Api.Services;
 using EpiInfo.Domain.Contracts;
+using EpiInfo.Domain.Exceptions;
 using EpiInfo.Domain.Permissions;
 
 namespace EpiInfo.Api.Contracts;
@@ -8,7 +10,8 @@ namespace EpiInfo.Api.Contracts;
 // order and with the same types, and adds the two permissions. It neither derives from nor embeds
 // FormDefinition: either would give the OpenAPI document an allOf or a nested object instead of the one flat
 // schema the web client asserts as FormDefinition & FormPermissions. It carries no attribute, because the API's
-// JSON options and schema transformer decide every wire name and required flag.
+// JSON options and schema transformer decide every wire name and required flag. The P2 composition stays here
+// so the P0 form service does not depend on permission awareness.
 
 /// <summary>
 /// The response of <c>GET /api/forms/{viewId}</c> when permission awareness is delivered: every member of
@@ -17,7 +20,7 @@ namespace EpiInfo.Api.Contracts;
 /// </summary>
 /// <remarks>
 /// <see cref="FormDefinition"/> itself stays the exact contract type; only the form endpoint answers with this
-/// record. Build it with <see cref="From"/>.
+/// record. Build it with <see cref="ReadAsync"/>.
 /// </remarks>
 /// <param name="ViewId"><c>metaViews.ViewId</c>.</param>
 /// <param name="Name"><c>metaViews.Name</c>, in its stored casing.</param>
@@ -45,10 +48,35 @@ public sealed record FormDefinitionWithPermissions(
     bool CanInsert,
     bool CanUpdate)
 {
+    /// <summary>Reads one form's definition and the database login's permissions on its data tables.</summary>
+    /// <remarks>
+    /// This is the only way the P2 <c>GET /api/forms/{viewId}</c> handler builds its response. A P0-only build
+    /// answers with <see cref="FormService.GetDefinitionAsync"/> and declares <see cref="FormDefinition"/>.
+    /// The definition is read first so an unknown form is reported before any permission read.
+    /// </remarks>
+    /// <param name="forms">The service that reads the form definition and fills its diagnostics.</param>
+    /// <param name="permissions">The reader of the login's permissions on the form's data tables.</param>
+    /// <param name="viewId">The <c>metaViews.ViewId</c> of the form.</param>
+    /// <param name="ct">Cancels the reads.</param>
+    /// <returns>The form's definition with its diagnostics, followed by the two permissions.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="forms"/> or <paramref name="permissions"/> is null.</exception>
+    /// <exception cref="FormNotFoundException"><paramref name="viewId"/> is not in <c>metaViews</c>.</exception>
+    /// <exception cref="DataStoreUnavailableException">The database cannot serve either read.</exception>
+    /// <exception cref="OperationCanceledException">The read was cancelled.</exception>
+    public static async Task<FormDefinitionWithPermissions> ReadAsync(
+        FormService forms, IFormPermissions permissions, int viewId, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(forms);
+        ArgumentNullException.ThrowIfNull(permissions);
+
+        var definition = await forms.GetDefinitionAsync(viewId, ct);
+        var granted = await permissions.GetAsync(viewId, ct);
+        return From(definition, granted);
+    }
+
     /// <summary>
     /// Builds the response from a form definition whose <see cref="FormDefinition.UnsupportedCheckCode"/> is
-    /// already filled and the permissions read for the same form. It is the only way the form service builds
-    /// this response.
+    /// already filled and the permissions read for the same form.
     /// </summary>
     /// <remarks>
     /// The definition's members are copied by reference, without filtering or reordering, so the response

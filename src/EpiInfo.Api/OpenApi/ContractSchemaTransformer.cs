@@ -101,11 +101,12 @@ public sealed class ContractSchemaTransformer : IOpenApiSchemaTransformer
     /// Creates the transformer once the document's enum lists are known to match the API's wire format.
     /// </summary>
     /// <exception cref="InvalidOperationException">An enum list of the document differs from the names the API's
-    /// JSON options write.</exception>
+    /// JSON options write, or the options write an undefined enum value instead of rejecting it.</exception>
     public ContractSchemaTransformer()
     {
-        // A renamed enum member or a changed enum converter would otherwise give a document whose enum lists the
-        // client accepts but the API never writes; generating the document fails instead.
+        // A renamed enum member or a changed enum converter can make the documented names differ from the wire
+        // names. A converter can also write an undefined value as a number, which the string enums do not allow.
+        // In either case, generating the document fails instead.
         if (EnumWireNameDrift.Count > 0)
         {
             throw new InvalidOperationException(
@@ -155,8 +156,8 @@ public sealed class ContractSchemaTransformer : IOpenApiSchemaTransformer
     }
 
     /// <summary>
-    /// Compares the enum lists of the document with the names the API's JSON options write for each enum member,
-    /// and returns one entry per difference; an empty list means the document matches the wire format.
+    /// Compares the document's enum lists with the names the API's JSON options write and checks that an
+    /// undefined value is rejected rather than written as a number. Returns one entry per difference.
     /// </summary>
     internal static IReadOnlyList<string> FindEnumWireNameDrift()
     {
@@ -187,6 +188,29 @@ public sealed class ContractSchemaTransformer : IOpenApiSchemaTransformer
                     $"{typeof(TEnum).Name}.{members[i]} is written as '{written}' (camelCase '{converted}') "
                     + $"but documented as '{documented[i]}'");
             }
+        }
+
+        // Try more candidates than there are members, without assuming which values are defined.
+        for (long candidate = -1; candidate < members.Length; candidate++)
+        {
+            var value = (TEnum)Enum.ToObject(typeof(TEnum), candidate);
+            if (Enum.IsDefined(value))
+            {
+                continue;
+            }
+
+            string written;
+            try
+            {
+                written = JsonSerializer.Serialize(value, ApiJson.Options);
+            }
+            catch (JsonException)
+            {
+                return;
+            }
+
+            drift.Add($"{typeof(TEnum).Name} value {value:D} is written as {written} instead of being rejected");
+            return;
         }
     }
 

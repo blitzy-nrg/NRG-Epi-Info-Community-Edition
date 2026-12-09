@@ -84,9 +84,10 @@ public static class ApiJson
     /// serializer must not imply a looser match.
     /// </description></item>
     /// <item><description>
-    /// Enums are written as camelCase strings, so <see cref="FieldType"/> and <see cref="DiagnosticSeverity"/>
-    /// render as their string unions. The field-event name is a plain string member and never passes through
-    /// this converter.
+    /// Enums are written as camelCase strings. Serialising a value that is not a defined member throws
+    /// <see cref="JsonException"/> instead of writing a number, and an integer is never read as an enum.
+    /// This keeps <see cref="FieldType"/> and <see cref="DiagnosticSeverity"/> within their documented string
+    /// unions. The field-event name is a plain string member and never passes through this converter.
     /// </description></item>
     /// <item><description>
     /// No member is ignored when null, so a response carries every member with null where there is no value.
@@ -121,7 +122,7 @@ public static class ApiJson
         // read: one with no policy would write "LegalValues" instead of "legalValues". Converters are matched
         // in list order, so the replacement takes the first converter's place.
         int index = RemoveStringEnumConverters(options.Converters);
-        options.Converters.Insert(index, new JsonStringEnumConverter(JsonNamingPolicy.CamelCase));
+        options.Converters.Insert(index, new JsonStringEnumConverter(JsonNamingPolicy.CamelCase, allowIntegerValues: false));
     }
 
     private static JsonSerializerOptions CreateOptions()

@@ -19,11 +19,12 @@ namespace EpiInfo.Api.Http;
 /// <c>application/json</c> (ignoring case; parameters such as <c>charset</c> are ignored).
 /// </description></item>
 /// <item><description>
-/// 413 <c>payload_too_large</c> when the declared <c>Content-Length</c> exceeds the server's request-body limit,
-/// before a byte is read, or when a chunked or streamed body crosses that limit while it is read.
+/// 413 <c>payload_too_large</c> when the declared <c>Content-Length</c> exceeds the server's request-body limit
+/// (before reading), or when the decoded body bytes exceed that limit.
 /// </description></item>
 /// <item><description>
-/// 400 <c>bad_request</c> with the key <c>body</c> when the body is not valid JSON or cannot be read.
+/// 400 <c>bad_request</c> with the key <c>body</c> when the body is not valid JSON, cannot be read, or has framing
+/// that exceeds the transport allowance, such as excessive chunk extensions.
 /// </description></item>
 /// </list>
 /// <para>
@@ -45,15 +46,27 @@ public static class JsonBodyReader
 
     private const string JsonMediaType = "application/json";
 
+    private const long ExtensionAllowance = 2 * 1024 * 1024;
+
     /// <summary>
     /// Checks the content type and size of <paramref name="request"/> and parses its body as one JSON document.
     /// </summary>
     /// <remarks>
+    /// <para>
+    /// After checking the declared length, the reader counts decoded bytes against the original server limit.
+    /// For a stream with no declared length and a writable size feature, it raises Kestrel's per-request limit to
+    /// a transport allowance: the costliest extension-free chunk framing Kestrel accepts for an entity at that limit,
+    /// plus room for chunk extensions and trailer fields, saturated at <see cref="long.MaxValue"/>. Framing beyond it
+    /// is unreadable (400), so only the decoded count and the declared length decide 413. Where the reader leaves
+    /// Kestrel's limit as the entity limit, Kestrel's own 413 stays 413.
+    /// </para>
+    /// <para>
     /// The body is streamed into the parser as UTF-8 (RFC 8259, section 8.1), with no request buffering and no
     /// intermediate string, so a body in another encoding fails as malformed JSON. Duplicate member names are
     /// kept for <c>RequestShape</c> to report. The caller owns the returned document and disposes it once
     /// the request shape has copied what it needs:
     /// <c>using var doc = await JsonBodyReader.ReadAsync(context.Request, ct);</c>
+    /// </para>
     /// </remarks>
     /// <param name="request">The request of a body endpoint.</param>
     /// <param name="ct">Cancels the read; normally the request's abort token.</param>
@@ -76,19 +89,35 @@ public static class JsonBodyReader
             throw ApiProblemException.UnsupportedMediaType();
         }
 
-        // The limit is read from the server rather than from a constant of this class: the composition root sets
-        // Kestrel's MaxRequestBodySize to the API's 1 MB cap, so the declared-length check and the streamed-body
-        // check always enforce the same number, decided in one place. A server reporting no limit (null) has no
-        // declared-length cap to apply.
-        long? limit = request.HttpContext.Features.Get<IHttpMaxRequestBodySizeFeature>()?.MaxRequestBodySize;
-        if (limit is long maxBytes && request.ContentLength > maxBytes)
+        IHttpMaxRequestBodySizeFeature? sizeFeature = request.HttpContext.Features.Get<IHttpMaxRequestBodySizeFeature>();
+        long? entityLimit = sizeFeature?.MaxRequestBodySize;
+        long? declaredLength = request.ContentLength;
+        if (declaredLength > entityLimit)
         {
             throw ApiProblemException.PayloadTooLarge();
         }
 
+        bool raisedTransportAllowance = false;
+        if (declaredLength is null && entityLimit is long maxEntityBytes && sizeFeature is { IsReadOnly: false })
+        {
+            // A one-byte chunk with the longest chunk-size line Kestrel accepts ("00000001" CRLF, data, CRLF) costs
+            // 13 bytes per entity byte, and the final "00000000" CRLF CRLF costs 12. ExtensionAllowance is room for
+            // chunk extensions and trailer fields, which RFC 9112 section 7.1.1 lets a server limit with a 4xx. It
+            // exceeds Kestrel's default request buffer (1 MiB), the most Kestrel parses ahead of this reader, so an
+            // entity over the limit without extensions always reaches the decoded check first. The sum saturates.
+            const int OneByteChunkSize = 13;
+            const int FinalChunkSize = 12;
+            sizeFeature.MaxRequestBodySize =
+                maxEntityBytes > (long.MaxValue - FinalChunkSize - ExtensionAllowance) / OneByteChunkSize
+                    ? long.MaxValue
+                    : maxEntityBytes * OneByteChunkSize + FinalChunkSize + ExtensionAllowance;
+            raisedTransportAllowance = true;
+        }
+
         try
         {
-            return await JsonDocument.ParseAsync(request.Body, ApiJson.DocumentOptions, ct);
+            Stream body = entityLimit is long maxBytes ? new EntitySizeLimitedStream(request.Body, maxBytes) : request.Body;
+            return await JsonDocument.ParseAsync(body, ApiJson.DocumentOptions, ct);
         }
         catch (JsonException)
         {
@@ -96,15 +125,16 @@ public static class JsonBodyReader
             // inside a string value passes the parser; RequestShape rejects it when it reads the string.
             throw ApiProblemException.BadRequest(BodyKey, MalformedBodyMessage);
         }
-        catch (BadHttpRequestException exception) when (exception.StatusCode == StatusCodes.Status413PayloadTooLarge)
+        catch (BadHttpRequestException exception)
+            when (exception.StatusCode == StatusCodes.Status413PayloadTooLarge && !raisedTransportAllowance)
         {
-            // Kestrel raises this while reading a chunked or streamed body that crosses MaxRequestBodySize. It counts
-            // the chunk framing too, so a chunked JSON payload of exactly the limit is already over it.
+            // Without a raised allowance, Kestrel's limit is the entity limit itself.
             throw ApiProblemException.PayloadTooLarge();
         }
         catch (BadHttpRequestException)
         {
-            // Malformed chunking or a body that ends before its declared length.
+            // Malformed chunking, a body that ends before its declared length, or framing beyond the raised
+            // transport allowance: that 413 measures framing, while only decoded bytes decide the entity limit.
             throw ApiProblemException.BadRequest(BodyKey, UnreadableBodyMessage);
         }
     }
@@ -118,4 +148,60 @@ public static class JsonBodyReader
         !string.IsNullOrWhiteSpace(contentType)
         && MediaTypeHeaderValue.TryParse(contentType, out MediaTypeHeaderValue? parsed)
         && parsed.MediaType.Equals(JsonMediaType, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Limits reads to a decoded byte budget without owning or buffering the request stream.</summary>
+    private sealed class EntitySizeLimitedStream(Stream body, long limit) : Stream
+    {
+        private long remainingBytes = limit;
+
+        public override bool CanRead => body.CanRead;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            ValidateBufferArguments(buffer, offset, count);
+            return Read(buffer.AsSpan(offset, count));
+        }
+
+        public override int Read(Span<byte> buffer) =>
+            CountBytes(body.Read(buffer[..ReadLength(buffer.Length)]));
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        {
+            ValidateBufferArguments(buffer, offset, count);
+            return ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+        }
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+            CountBytes(await body.ReadAsync(buffer[..ReadLength(buffer.Length)], cancellationToken));
+
+        public override void Flush()
+        {
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        // Read at most one byte beyond the remaining budget to distinguish exact length from overflow.
+        private int ReadLength(int requested) => remainingBytes < requested ? (int)remainingBytes + 1 : requested;
+
+        private int CountBytes(int count)
+        {
+            if (count > remainingBytes)
+            {
+                throw ApiProblemException.PayloadTooLarge();
+            }
+
+            remainingBytes -= count;
+            return count;
+        }
+    }
 }

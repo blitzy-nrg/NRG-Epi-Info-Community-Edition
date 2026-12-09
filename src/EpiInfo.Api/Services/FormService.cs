@@ -1,9 +1,7 @@
-using EpiInfo.Api.Contracts;
 using EpiInfo.CheckCode;
 using EpiInfo.Domain;
 using EpiInfo.Domain.Contracts;
 using EpiInfo.Domain.Metadata;
-using EpiInfo.Domain.Permissions;
 
 namespace EpiInfo.Api.Services;
 
@@ -13,9 +11,9 @@ namespace EpiInfo.Api.Services;
 /// </summary>
 /// <remarks>
 /// <para>
-/// The service only reads: it reaches the database through <see cref="IDataStore"/> and
-/// <see cref="IFormPermissions"/> alone, writes nothing and runs no check-code block. It holds no mutable state,
-/// so one instance serves every request.
+/// The service only reads: it reaches the database through <see cref="IDataStore"/> alone, writes nothing
+/// and runs no check-code block. It holds no mutable state, so one instance serves every request.
+/// The P2 permission-aware response is composed outside this service by <c>FormDefinitionWithPermissions.ReadAsync</c>.
 /// </para>
 /// <para>
 /// Store failures propagate unchanged, so an unknown form is a 404 <c>form_not_found</c> and an unreachable
@@ -37,30 +35,21 @@ public sealed class FormService
     // and the composition root resolves both registrations to this one instance.
     private readonly CheckCodeInterpreter interpreter;
 
-    private readonly IFormPermissions permissions;
-
     private readonly ILogger logger;
 
-    /// <summary>Creates the service over the application's store, interpreter and permission reader.</summary>
+    /// <summary>Creates the service over the application's store and interpreter.</summary>
     /// <param name="store">The persistence seam that supplies forms, definitions and check-code programs.</param>
     /// <param name="interpreter">The check-code interpreter whose analysis and block list fill the diagnostics.</param>
-    /// <param name="permissions">Reads the database login's insert and update permissions on a form.</param>
     /// <param name="loggers">Creates the logger of the check-code category for the diagnostics.</param>
     /// <exception cref="ArgumentNullException">Any argument is null.</exception>
-    public FormService(
-        IDataStore store,
-        CheckCodeInterpreter interpreter,
-        IFormPermissions permissions,
-        ILoggerFactory loggers)
+    public FormService(IDataStore store, CheckCodeInterpreter interpreter, ILoggerFactory loggers)
     {
         ArgumentNullException.ThrowIfNull(store);
         ArgumentNullException.ThrowIfNull(interpreter);
-        ArgumentNullException.ThrowIfNull(permissions);
         ArgumentNullException.ThrowIfNull(loggers);
 
         this.store = store;
         this.interpreter = interpreter;
-        this.permissions = permissions;
 
         // The category is the composition root's constant, never a repeated literal, so the field-event service
         // and the tests' log capture find every check-code diagnostic under the same name.
@@ -73,12 +62,9 @@ public sealed class FormService
     /// <exception cref="EpiInfo.Domain.Exceptions.DataStoreUnavailableException">The database cannot serve the call.</exception>
     public Task<IReadOnlyList<FormSummary>> ListAsync(CancellationToken ct) => store.ListFormsAsync(ct);
 
-    /// <summary>
-    /// Reads the definition of one form, adds the check-code diagnostics and the login's permissions, and logs
-    /// every diagnostic it returns.
-    /// </summary>
+    /// <summary>Reads one form's definition, adds its check-code diagnostics and logs each diagnostic.</summary>
     /// <remarks>
-    /// <see cref="FormDefinitionWithPermissions.UnsupportedCheckCode"/> holds the interpreter's
+    /// <see cref="FormDefinition.UnsupportedCheckCode"/> holds the interpreter's
     /// <see cref="ICheckCodeInterpreter.Analyze"/> diagnostics in their returned order, followed by one warning
     /// for each check-code block attached to a label, group or unsupported field, which never raises an event.
     /// When the analysis or the block listing throws, it holds exactly one warning,
@@ -86,20 +72,17 @@ public sealed class FormService
     /// </remarks>
     /// <param name="viewId">The <c>metaViews.ViewId</c> of the form.</param>
     /// <param name="ct">Cancels the call.</param>
-    /// <returns>The form's definition with its diagnostics and permissions.</returns>
+    /// <returns>The form's definition with its diagnostics.</returns>
     /// <exception cref="EpiInfo.Domain.Exceptions.FormNotFoundException"><paramref name="viewId"/> is not in <c>metaViews</c>.</exception>
     /// <exception cref="EpiInfo.Domain.Exceptions.DataStoreUnavailableException">The database cannot serve the call.</exception>
-    public async Task<FormDefinitionWithPermissions> GetDefinitionAsync(int viewId, CancellationToken ct)
+    public async Task<FormDefinition> GetDefinitionAsync(int viewId, CancellationToken ct)
     {
         var definition = await store.GetFormAsync(viewId, ct);
         var program = await store.GetCheckCodeAsync(viewId, ct);
 
         var diagnostics = AnalyzeProgram(definition, program);
         CheckCodeDiagnosticLog.Write(logger, diagnostics);
-        definition = definition with { UnsupportedCheckCode = diagnostics };
-
-        var granted = await permissions.GetAsync(viewId, ct);
-        return FormDefinitionWithPermissions.From(definition, granted);
+        return definition with { UnsupportedCheckCode = diagnostics };
     }
 
     private Diagnostic[] AnalyzeProgram(FormDefinition definition, string? program)
