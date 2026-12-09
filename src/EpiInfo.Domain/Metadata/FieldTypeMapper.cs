@@ -13,8 +13,8 @@ namespace EpiInfo.Domain.Metadata;
 /// meaning.
 /// </remarks>
 /// <param name="IsSystem">
-/// True for the system rows <c>RecStatus</c>, <c>UniqueKey</c>, <c>ForeignKey</c> and <c>GlobalRecordId</c>,
-/// and for every row without a <c>PageId</c>; such a row belongs to no page and is excluded from the definition.
+/// True only for the system types <c>RecStatus</c>, <c>UniqueKey</c>, <c>ForeignKey</c> and <c>GlobalRecordId</c>;
+/// those rows are excluded from the definition regardless of their <c>PageId</c>.
 /// </param>
 /// <param name="Type">The field type of a non-system row.</param>
 /// <param name="UnsupportedType">
@@ -26,17 +26,20 @@ namespace EpiInfo.Domain.Metadata;
 /// whatever that result is.
 /// </param>
 /// <param name="DemotedForColumn">
-/// True when the row would be a data field, or its type is decided by the column rule, but its column did not
-/// resolve (<see cref="PhysicalColumn.Status"/> is not <see cref="ColumnStatus.Resolved"/>), so it became
-/// <see cref="FieldType.Unsupported"/>. The column status gives the reason: a missing or ambiguous column, or
-/// a missing page table.
+/// True when a row that needs a column became <see cref="FieldType.Unsupported"/> because its column did not
+/// resolve, or because its resolved column has no SQL type compatible with the data alias.
+/// <see cref="PhysicalColumn.Status"/> distinguishes the two cases.
 /// </param>
 public sealed record FieldTypeMapping(
     bool IsSystem,
     FieldType Type,
     string? UnsupportedType,
     bool ByColumnRule,
-    bool DemotedForColumn = false);
+    bool DemotedForColumn = false)
+{
+    /// <summary>The data alias rejected because its resolved column cannot store it, if any.</summary>
+    internal FieldType? IncompatibleAlias { get; init; }
+}
 
 /// <summary>
 /// Maps a <c>metaFields</c> row, through its <c>metaFieldTypes</c> name and its physical column, to the
@@ -44,13 +47,13 @@ public sealed record FieldTypeMapping(
 /// </summary>
 /// <remarks>
 /// <para>
-/// Type names are compared ignoring case and white space, so <c>Phone Number</c>, <c>phonenumber</c> and
+/// Type names are compared ignoring case and spaces, so <c>Phone Number</c>, <c>phonenumber</c> and
 /// <c>PHONE NUMBER</c> are one name. The rules apply in this order, and the first that matches decides:
 /// </para>
 /// <list type="number">
 /// <item><description>
-/// System: the name is <c>RecStatus</c>, <c>UniqueKey</c>, <c>ForeignKey</c> or <c>GlobalRecordId</c>, or the
-/// row has no <c>PageId</c>. The name decides, never <c>metaFieldTypes.IsSystem</c>, which the seeded
+/// System: the name is <c>RecStatus</c>, <c>UniqueKey</c>, <c>ForeignKey</c> or <c>GlobalRecordId</c>.
+/// The name decides, not <c>PageId</c> or <c>metaFieldTypes.IsSystem</c>, which the seeded
 /// <c>GlobalRecordId</c> type leaves 0.
 /// </description></item>
 /// <item><description>Encrypted: <c>metaFields.IsEncrypted</c> makes any type unsupported.</description></item>
@@ -73,9 +76,10 @@ public sealed record FieldTypeMapping(
 /// </description></item>
 /// </list>
 /// <para>
-/// A data type from an alias, and every column-rule row, need a resolved column; without one the row becomes
-/// unsupported and <see cref="FieldTypeMapping.DemotedForColumn"/> is set. Labels, groups and the first three
-/// rules never look at the column. The mapper is pure and keeps no state, so it is safe on any thread.
+/// A data type from an alias, and every column-rule row, need a resolved column. A data alias also needs a
+/// compatible SQL type. If either requirement fails, the row becomes unsupported and
+/// <see cref="FieldTypeMapping.DemotedForColumn"/> is set. Labels, groups and the first three rules never
+/// look at the column. The mapper is pure and keeps no state, so it is safe on any thread.
 /// </para>
 /// </remarks>
 public static class FieldTypeMapper
@@ -100,7 +104,7 @@ public static class FieldTypeMapper
 
         var name = Normalise(field.FieldTypeName);
 
-        if (field.PageId is null || IsSystemName(name))
+        if (IsSystemName(name))
         {
             return SystemRow;
         }
@@ -125,11 +129,12 @@ public static class FieldTypeMapper
 
         if (alias is { } aliased)
         {
-            return new FieldTypeMapping(false, aliased, null, false);
+            return ColumnFamilies.CanStore(aliased, column.SqlTypeName)
+                ? new FieldTypeMapping(false, aliased, null, false)
+                : Unsupported(field, byColumnRule: false, demoted: true) with { IncompatibleAlias = aliased };
         }
 
-        // A resolved column without a type name is treated as non-character rather than rejected: the column
-        // rule's purpose is that a column of unknown type is never written.
+        // The fallback remains limited to character columns; a missing SQL type is not treated as a match.
         return column.SqlTypeName is { } sqlType && ColumnFamilies.IsCharacterType(sqlType)
             ? new FieldTypeMapping(false, FieldType.Text, null, true)
             : Unsupported(field, byColumnRule: true, demoted: false);
@@ -141,17 +146,11 @@ public static class FieldTypeMapper
     /// </summary>
     /// <param name="type">The field type.</param>
     /// <returns>
-    /// True for <see cref="FieldType.Text"/>, <see cref="FieldType.Multiline"/>, <see cref="FieldType.Number"/>,
-    /// <see cref="FieldType.Date"/>, <see cref="FieldType.Checkbox"/>, <see cref="FieldType.Option"/> and
-    /// <see cref="FieldType.LegalValues"/>; false for labels, groups and unsupported fields.
+    /// True for defined types with a storage family; false for labels, groups, unsupported fields and
+    /// undefined enum values.
     /// </returns>
-    public static bool IsDataType(FieldType type) => type is FieldType.Text
-        or FieldType.Multiline
-        or FieldType.Number
-        or FieldType.Date
-        or FieldType.Checkbox
-        or FieldType.Option
-        or FieldType.LegalValues;
+    public static bool IsDataType(FieldType type) =>
+        Enum.IsDefined(type) && ColumnFamilies.ForFieldType(type) is not null;
 
     private static FieldTypeMapping Unsupported(RawField field, bool byColumnRule, bool demoted) =>
         new(false, FieldType.Unsupported, field.FieldTypeName, byColumnRule, demoted);
@@ -179,9 +178,8 @@ public static class FieldTypeMapper
         _ => null,
     };
 
-    // Every white-space character is removed, not only the ASCII space, so a stray tab or trailing line break in
-    // a stored name cannot change its type. Upper-casing is invariant, so the ordinal comparisons above never
-    // depend on the current culture.
+    // Remove only ordinary spaces so other whitespace cannot make a different name match an alias.
+    // Invariant casing keeps the ordinal comparisons independent of the current culture.
     private static string Normalise(string fieldTypeName) =>
-        new string(fieldTypeName.Where(c => !char.IsWhiteSpace(c)).ToArray()).ToUpperInvariant();
+        fieldTypeName.Replace(" ", string.Empty, StringComparison.Ordinal).ToUpperInvariant();
 }

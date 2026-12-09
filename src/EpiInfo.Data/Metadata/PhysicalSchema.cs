@@ -17,7 +17,9 @@ namespace EpiInfo.Data.Metadata;
 /// </param>
 /// <param name="MaxLength">
 /// The raw <c>sys.columns.max_length</c> in bytes: 40 for <c>nvarchar(20)</c>, 8000 for
-/// <c>nvarchar(4000)</c>, -1 for <c>nvarchar(max)</c>, 16 for <c>ntext</c>, 8 for <c>float</c>.
+/// <c>nvarchar(4000)</c>, -1 for <c>nvarchar(max)</c>, 8 for <c>float</c>.
+/// For <c>ntext</c> and <c>text</c>, the value depends on the text-in-row setting and is not the
+/// logical capacity; the seeded catalog reports a 16-byte text pointer for <c>ntext</c>.
 /// </param>
 internal sealed record CatalogRow(string TableName, string? ColumnName, string? TypeName, short? MaxLength);
 
@@ -178,10 +180,10 @@ internal static class PhysicalSchema
     /// <item><description>The base table is <c>metaViews.Name</c>; a page table is <c>metaViews.Name</c>
     /// followed by <c>metaPages.PageId</c>, never <c>metaFields.DataTableName</c>, which holds the base-table
     /// name in the seeded metadata.</description></item>
-    /// <item><description>A field without a page (a system row) gets
-    /// <see cref="ColumnStatus.NotApplicable"/>; a field whose page has no usable table gets
-    /// <see cref="ColumnStatus.NoPageTable"/>; otherwise its name is matched among its page table's columns.
-    /// A plain missing column is not noted, because labels and groups have none by design.</description></item>
+    /// <item><description>A field without a page gets <see cref="ColumnStatus.NotApplicable"/> because it has no page
+    /// table to search; <see cref="FieldTypeMapper"/> determines system status by type name. A field whose page has no
+    /// usable table gets <see cref="ColumnStatus.NoPageTable"/>; otherwise its name is matched among its page table's
+    /// columns. A plain missing column is not noted; labels and groups have none by design.</description></item>
     /// </list>
     /// </remarks>
     /// <param name="catalog">The rows <see cref="ReadCatalogAsync"/> returned, or synthetic rows of that shape.</param>
@@ -525,8 +527,11 @@ internal static class PhysicalSchema
     private static PhysicalColumn Resolved(CatalogColumn column) =>
         new(ColumnStatus.Resolved, column.Name, column.TypeName, CharacterCapacity(column.TypeName, column.MaxLength));
 
-    // The capacity in characters: sys.columns.max_length counts bytes, two per character for the national types;
-    // -1 marks an unbounded column (the (max) types, and ntext and text, which report a 16-byte pointer).
+    // Halve sys.columns.max_length for bounded nchar and nvarchar to get UTF-16 code units, which the
+    // length validator also counts (two per supplementary character). For bounded char and varchar,
+    // keep the byte count: it counts characters only when each uses one byte in the column's code page.
+    // Use -1 for unbounded nvarchar(max), varchar(max), ntext and text, regardless of the catalog length
+    // for ntext and text. Return null for non-character types.
     private static int? CharacterCapacity(string? typeName, short? maxLength)
     {
         if (IsType(typeName, "nchar") || IsType(typeName, "nvarchar"))
@@ -593,4 +598,3 @@ internal static class PhysicalSchema
         public IReadOnlyList<MetadataNote> ToReadOnly() => _notes.AsReadOnly();
     }
 }
-

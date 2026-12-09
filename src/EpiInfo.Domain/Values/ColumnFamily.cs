@@ -52,20 +52,21 @@ public enum ColumnFamily
 public static class ColumnFamilies
 {
     /// <summary>
-    /// Returns the family of a SQL Server type name, or null when the application never reads or writes a
-    /// column of that type.
+    /// Returns the default family of a SQL Server type name, or null when no family is inferred from that name.
     /// </summary>
     /// <remarks>
     /// The name is matched ignoring case and surrounding white space, and a length or precision suffix is
     /// ignored, so <c>nvarchar(20)</c>, <c>NVARCHAR</c> and <c>nvarchar(max)</c> are all
-    /// <see cref="ColumnFamily.Text"/>. <c>tinyint</c> has no family because the only fields stored in it,
-    /// Yes/No fields, are unsupported and never written; <c>uniqueidentifier</c>, the binary, XML, time and
-    /// offset types and <c>sql_variant</c> have none either.
+    /// <see cref="ColumnFamily.Text"/>. The seeded <c>tinyint</c> columns are unsupported Yes/No fields, so
+    /// <c>tinyint</c> has no default family, though a recognized number or option alias can use it.
+    /// <c>uniqueidentifier</c>, the binary, XML, time and offset types and <c>sql_variant</c> have none either.
     /// </remarks>
     /// <param name="sqlTypeName">A <c>sys.types</c> name, optionally followed by a parenthesised suffix.</param>
     /// <returns>The column family, or null for a type outside every family.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="sqlTypeName"/> is null.</exception>
-    public static ColumnFamily? FromSqlType(string sqlTypeName) => Normalise(sqlTypeName) switch
+    public static ColumnFamily? FromSqlType(string sqlTypeName) => FromNormalisedSqlType(Normalise(sqlTypeName));
+
+    private static ColumnFamily? FromNormalisedSqlType(string sqlTypeName) => sqlTypeName switch
     {
         "char" or "nchar" or "varchar" or "nvarchar" => ColumnFamily.Text,
         "ntext" or "text" => ColumnFamily.LongText,
@@ -113,9 +114,44 @@ public static class ColumnFamilies
         _ => throw new ArgumentOutOfRangeException(nameof(type)),
     };
 
+    // A compatible column's stored values must decode without error, and its range must hold every value
+    // admitted for writes. Number columns of another type instead rely on SQL Server conversion, which can
+    // overflow. Text width and encoding are separate from type compatibility.
+    internal static bool CanStore(FieldType type, string? sqlTypeName)
+    {
+        if (sqlTypeName is null || !Enum.IsDefined(type) || ForFieldType(type) is not { } fieldFamily)
+        {
+            return false;
+        }
+
+        var sqlType = Normalise(sqlTypeName);
+        var sqlFamily = FromNormalisedSqlType(sqlType);
+        return fieldFamily switch
+        {
+            ColumnFamily.LongText => sqlFamily is ColumnFamily.LongText or ColumnFamily.Text,
+            ColumnFamily.Number => sqlFamily is ColumnFamily.Number or ColumnFamily.Int16 || sqlType == "tinyint",
+            ColumnFamily.Int16 => OptionCapacityForNormalisedType(sqlType) is not null,
+            // Date writes can precede the smalldatetime range.
+            ColumnFamily.Date => sqlType is "datetime" or "datetime2" or "date",
+            _ => sqlFamily == fieldFamily,
+        };
+    }
+
+    internal static (int Count, string IndexType) OptionCapacity(string sqlTypeName) =>
+        OptionCapacityForNormalisedType(Normalise(sqlTypeName))
+        ?? throw new ArgumentException("The SQL type cannot store option indexes.", nameof(sqlTypeName));
+
+    // Reads must fit Int32; writes use Int16 and must also fit the column's nonnegative range.
+    private static (int Count, string IndexType)? OptionCapacityForNormalisedType(string sqlType) => sqlType switch
+    {
+        "tinyint" => (byte.MaxValue + 1, "tinyint"),
+        "smallint" or "int" => (short.MaxValue + 1, "smallint"),
+        _ => null,
+    };
+
     // Lower-cases with the invariant culture so that the ordinal switch arms above never depend on the
     // current culture (a Turkish culture would otherwise turn "INT" into a dotless-i spelling).
-    private static string Normalise(string sqlTypeName)
+    internal static string Normalise(string sqlTypeName)
     {
         ArgumentNullException.ThrowIfNull(sqlTypeName);
 

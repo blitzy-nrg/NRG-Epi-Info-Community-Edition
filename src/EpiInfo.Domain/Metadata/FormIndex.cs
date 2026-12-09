@@ -49,10 +49,9 @@ public sealed record FieldResolution(FieldClass Class, string StoredName, FieldD
 /// </para>
 /// <para>
 /// Pages and fields are walked in the order the definition gives them, which is page position, then tab
-/// index. When two fields share a name ignoring case, the first one walked is the one every name resolves to
-/// and the later one is unreachable by name; the definition builder records such a collision, so the index
-/// never throws for it. System names are checked before the definition, so a field named like one of them is
-/// unreachable by name as well.
+/// index. When two fields share a name ignoring case, the first one walked is the only one that can resolve.
+/// A blank name or one shadowed by a system name is also unreachable. The builder uses this same rule to
+/// keep unreachable rows visible without publishing them as data fields.
 /// </para>
 /// </remarks>
 public sealed class FormIndex
@@ -79,6 +78,7 @@ public sealed class FormIndex
         byName = new Dictionary<string, FieldResolution>(StringComparer.OrdinalIgnoreCase);
         holders = new Dictionary<FieldDef, PageDef>();
         var dataFields = new List<FieldDef>();
+        var names = new FieldNames();
 
         foreach (var page in definition.Pages)
         {
@@ -86,16 +86,15 @@ public sealed class FormIndex
             {
                 holders.TryAdd(field, page);
 
-                // A blank name can never be supplied as a match (Resolve treats blank text as unknown), and a
-                // name shadowed by a system name or by an earlier field is unreachable; neither is indexed.
-                if (string.IsNullOrWhiteSpace(field.Name) || SystemNameSet.Contains(field.Name))
+                if (names.Claim(field.Name) is not null)
                 {
                     continue;
                 }
 
                 var isData = FieldTypeMapper.IsDataType(field.FieldType);
                 var resolution = new FieldResolution(isData ? FieldClass.Data : FieldClass.NonData, field.Name, field, page);
-                if (byName.TryAdd(field.Name, resolution) && isData)
+                byName.Add(field.Name, resolution);
+                if (isData)
                 {
                     dataFields.Add(field);
                 }
@@ -179,5 +178,33 @@ public sealed class FormIndex
         }
 
         throw new ArgumentException("The field is not a field of this form definition.", nameof(field));
+    }
+
+    // A form walk claims names for all field types so a non-data row can still shadow a later row.
+    internal sealed class FieldNames
+    {
+        private readonly HashSet<string> claimed = new(StringComparer.OrdinalIgnoreCase);
+
+        // Returns why the name is unreachable, or null if this row claims it.
+        internal string? Claim(string name)
+        {
+            if (string.IsNullOrWhiteSpace(name))
+            {
+                return "has a blank name and cannot be addressed";
+            }
+
+            if (SystemNameSet.TryGetValue(name, out var systemName))
+            {
+                return $"is shadowed by system name '{systemName}'";
+            }
+
+            if (claimed.TryGetValue(name, out var first))
+            {
+                return $"is shadowed by earlier field '{first}'";
+            }
+
+            claimed.Add(name);
+            return null;
+        }
     }
 }

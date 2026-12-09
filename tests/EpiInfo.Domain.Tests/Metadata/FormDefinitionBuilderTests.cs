@@ -53,6 +53,21 @@ public sealed class FormDefinitionBuilderTests
     }
 
     [Fact]
+    public void NullTabIndexesComeLastAndEqualTabIndexesAreOrderedByFieldId()
+    {
+        var definition = Build(
+            Field("LaterUntabbed", tabIndex: null, fieldId: 2),
+            Field("LaterTabbed", tabIndex: int.MaxValue, fieldId: 5),
+            Field("EarlierUntabbed", tabIndex: null, fieldId: 1),
+            Field("FirstTab", tabIndex: 1, fieldId: 6),
+            Field("EarlierTabbed", tabIndex: int.MaxValue, fieldId: 4)).Definition;
+
+        Assert.Equal(
+            new[] { "FirstTab", "EarlierTabbed", "LaterTabbed", "EarlierUntabbed", "LaterUntabbed" },
+            definition.Pages[0].Fields.Select(field => field.Name));
+    }
+
+    [Fact]
     public void SystemRowsAreLeftOutOfEveryPage()
     {
         var fixture = OrderingFixture();
@@ -61,6 +76,23 @@ public sealed class FormDefinitionBuilderTests
         Assert.DoesNotContain(fields, field => SystemNames.Contains(field.Name, StringComparer.OrdinalIgnoreCase));
         Assert.Equal(fixture.Count(row => !SystemNames.Contains(row.Name, StringComparer.Ordinal)), fields.Count);
         Assert.Equal(15, fields.Count);
+    }
+
+    [Theory]
+    [InlineData(null, $"Field {Probe} of type Text has no page; it is left out of the definition.")]
+    [InlineData(99, $"Field {Probe} names page 99, which the form does not have; it is left out of the definition.")]
+    public void AnOrdinaryFieldWithoutAKnownPageIsLeftOutAndNotedUnlikeSystemRows(int? pageId, string message)
+    {
+        var result = Build(
+            SystemRow("UniqueKey"),
+            Field(Probe, pageId: pageId, column: PhysicalColumn.NotApplicable),
+            SystemRow("RecStatus"),
+            SystemRow("ForeignKey"),
+            SystemRow("GlobalRecordId"));
+
+        Assert.Empty(AllFields(result.Definition));
+        Assert.Empty(result.Definition.GridColumns);
+        Assert.Equal(new MetadataNote(MetadataNote.SeededSchema, FormName, Probe, message), Assert.Single(result.Notes));
     }
 
     [Fact]
@@ -81,6 +113,106 @@ public sealed class FormDefinitionBuilderTests
             Field("OnFirst", tabIndex: 2)).Definition;
 
         Assert.Equal(new[] { "OnFirst", "OnSecond" }, definition.GridColumns);
+    }
+
+    [Theory]
+    [InlineData("pROBE")]
+    [InlineData(Probe)]
+    public void ANameClaimedOnAnEarlierPageDemotesTheLaterDataField(string laterName)
+    {
+        var result = Build(
+            Field(laterName, tabIndex: 1, pageId: SecondPageId, isRequired: true, fieldId: 2),
+            Field(Probe, tabIndex: 2, fieldId: 1));
+        var definition = result.Definition;
+        var first = Assert.Single(definition.Pages[0].Fields);
+        var later = Assert.Single(definition.Pages[1].Fields);
+        var index = AssertGridAndIndexAgree(definition);
+
+        Assert.Equal(FieldType.Text, first.FieldType);
+        Assert.Equal(laterName, later.Name);
+        Assert.Equal(FieldType.Unsupported, later.FieldType);
+        Assert.True(later.Unsupported);
+        Assert.Equal("Text", later.UnsupportedType);
+        Assert.Equal(new FieldValidation(false, false, null, null, null, null), later.Validation);
+        Assert.Null(later.Options);
+        Assert.Same(first, index.Resolve(laterName).Field);
+        Assert.Equal(Probe, index.Resolve(laterName).StoredName);
+        Assert.Equal(Probe, Assert.Single(definition.GridColumns));
+        var note = Assert.Single(result.Notes, entry => entry.Section == MetadataNote.SeededSchema);
+        Assert.Equal(laterName, note.Field);
+        Assert.Contains($"earlier field '{Probe}'", note.Message, StringComparison.Ordinal);
+        Assert.Contains("unsupported", note.Message, StringComparison.Ordinal);
+        Assert.Contains(result.Notes, entry => entry.Section == MetadataNote.FieldTypes
+            && entry.Message == "Text \u2192 unsupported");
+    }
+
+    [Theory]
+    [InlineData("recstatus", FieldClass.System, "system name 'RecStatus'")]
+    [InlineData("uniquekey", FieldClass.System, "system name 'UniqueKey'")]
+    [InlineData("globalrecordid", FieldClass.System, "system name 'GlobalRecordId'")]
+    [InlineData("fkey", FieldClass.System, "system name 'FKEY'")]
+    [InlineData("", FieldClass.Unknown, "blank name")]
+    [InlineData(" \t ", FieldClass.Unknown, "blank name")]
+    public void ReservedAndBlankNamesDemoteOtherwiseSupportedDataFields(
+        string name, FieldClass expectedClass, string reason)
+    {
+        var result = Build(Field(name));
+        var definition = result.Definition;
+        var field = FieldNamed(definition, name);
+        var index = AssertGridAndIndexAgree(definition);
+
+        Assert.Equal(FieldType.Unsupported, field.FieldType);
+        Assert.True(field.Unsupported);
+        Assert.Equal("Text", field.UnsupportedType);
+        Assert.Equal(expectedClass, index.Resolve(name).Class);
+        Assert.Empty(definition.GridColumns);
+        var note = Assert.Single(result.Notes, entry => entry.Section == MetadataNote.SeededSchema);
+        Assert.Equal(name, note.Field);
+        Assert.Contains(reason, note.Message, StringComparison.Ordinal);
+        Assert.Contains("unsupported", note.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("Label/Title", FieldType.Label)]
+    [InlineData("Group", FieldType.Group)]
+    [InlineData("Grid", FieldType.Unsupported)]
+    public void EarlierNonDataFieldsShadowLaterFieldsWithoutChangingTheirNonDataTypes(
+        string typeName, FieldType nonDataType)
+    {
+        var result = Build(
+            Field("pROBE", tabIndex: 2, fieldId: 2),
+            Field("PROBE", typeName, tabIndex: 3, column: PhysicalColumn.NotApplicable, fieldId: 3),
+            Field(Probe, typeName, tabIndex: 1, column: PhysicalColumn.NotApplicable, fieldId: 1));
+        var definition = result.Definition;
+        var index = AssertGridAndIndexAgree(definition);
+
+        Assert.Equal(nonDataType, FieldNamed(definition, Probe).FieldType);
+        Assert.Equal(FieldType.Unsupported, FieldNamed(definition, "pROBE").FieldType);
+        Assert.Equal(nonDataType, FieldNamed(definition, "PROBE").FieldType);
+        Assert.Equal(FieldClass.NonData, index.Resolve("pROBE").Class);
+        Assert.Equal(Probe, index.Resolve("pROBE").StoredName);
+        Assert.Empty(definition.GridColumns);
+        Assert.Collection(
+            result.Notes.Where(note => note.Section == MetadataNote.SeededSchema),
+            note =>
+            {
+                Assert.Equal("pROBE", note.Field);
+                Assert.Contains($"earlier field '{Probe}'", note.Message, StringComparison.Ordinal);
+                Assert.Contains("unsupported", note.Message, StringComparison.Ordinal);
+            },
+            note =>
+            {
+                Assert.Equal("PROBE", note.Field);
+                Assert.Contains($"earlier field '{Probe}'", note.Message, StringComparison.Ordinal);
+            });
+    }
+
+    private static FormIndex AssertGridAndIndexAgree(FormDefinition definition)
+    {
+        var index = new FormIndex(definition);
+        Assert.Equal(AllFields(definition).Where(field => FieldTypeMapper.IsDataType(field.FieldType)), index.DataFields);
+        Assert.All(definition.GridColumns, name => Assert.Equal(FieldClass.Data, index.Resolve(name).Class));
+        return index;
     }
 
     [Fact]
@@ -133,6 +265,139 @@ public sealed class FormDefinitionBuilderTests
             fields.Where(field => field.Unsupported).Select(field => field.Name));
     }
 
+    [Theory]
+    [InlineData("Text", "int", "has SQL type int, which is incompatible with text")]
+    [InlineData("Checkbox", "tinyint", "has SQL type tinyint, which is incompatible with checkbox")]
+    [InlineData("Date", "smalldatetime", "has SQL type smalldatetime, which is incompatible with date")]
+    [InlineData("Option", "bigint", "has SQL type bigint, which is incompatible with option")]
+    [InlineData("Legal Values", "ntext", "has SQL type ntext, which is incompatible with legalValues")]
+    [InlineData("Number", null, "has no catalog SQL type to map to number")]
+    public void IncompatibleResolvedColumnIsNotedAndExcludedFromDataFields(
+        string typeName, string? sqlType, string reason)
+    {
+        var column = new PhysicalColumn(ColumnStatus.Resolved, "pROBE", sqlType, null);
+        var result = Build(Field(Probe, typeName, column: column));
+
+        var field = FieldNamed(result.Definition, Probe);
+        Assert.Equal(FieldType.Unsupported, field.FieldType);
+        Assert.True(field.Unsupported);
+        Assert.Equal(typeName, field.UnsupportedType);
+        Assert.Empty(result.Definition.GridColumns);
+        var index = new FormIndex(result.Definition);
+        Assert.Empty(index.DataFields);
+        Assert.Equal(FieldClass.NonData, index.Resolve(Probe).Class);
+        var note = Assert.Single(result.Notes, entry => entry.Field == Probe);
+        Assert.Equal(new MetadataNote(
+            MetadataNote.SeededSchema, FormName, Probe, $"Column pROBE for Probe {reason}; the field is unsupported."),
+            note);
+    }
+
+    [Theory]
+    [InlineData(ColumnStatus.Missing, $"No column for {Probe} in its page table; the field is unsupported.")]
+    [InlineData(ColumnStatus.Ambiguous, $"Column for {Probe} is ambiguous ignoring case; the field is unsupported.")]
+    public void MissingOrAmbiguousColumnIsNotedOnTheField(ColumnStatus status, string message)
+    {
+        var result = Build(Field(Probe, column: new PhysicalColumn(status, null, null, null)));
+
+        Assert.Equal(FieldType.Unsupported, FieldNamed(result.Definition, Probe).FieldType);
+        Assert.Equal(
+            new MetadataNote(MetadataNote.SeededSchema, FormName, Probe, message),
+            Assert.Single(result.Notes, note => note.Section == MetadataNote.SeededSchema));
+    }
+
+    [Fact]
+    public void APageWithoutATableIsNotedOnceRegardlessOfFieldCount()
+    {
+        var noPageTable = new PhysicalColumn(ColumnStatus.NoPageTable, null, null, null);
+        var result = Build(
+            Field("FirstField", column: noPageTable, fieldId: 1),
+            Field("SecondField", column: noPageTable, fieldId: 2),
+            Field("OtherPageField", pageId: SecondPageId, column: noPageTable, fieldId: 3));
+
+        Assert.All(AllFields(result.Definition), field => Assert.Equal(FieldType.Unsupported, field.FieldType));
+        Assert.Equal(
+            new[]
+            {
+                new MetadataNote(MetadataNote.SeededSchema, FormName, null,
+                    "Page table for page 11 (Synth11) not found; its data fields are unsupported."),
+                new MetadataNote(MetadataNote.SeededSchema, FormName, null,
+                    "Page table for page 12 (Synth12) not found; its data fields are unsupported."),
+            },
+            result.Notes.Where(note => note.Section == MetadataNote.SeededSchema));
+    }
+
+    [Theory]
+    [InlineData("Number", "int", FieldType.Number, "float")]
+    [InlineData("Text", "varchar", FieldType.Text, "nvarchar")]
+    [InlineData("Multiline", "nvarchar", FieldType.Multiline, "ntext")]
+    [InlineData("Date", "date", FieldType.Date, "datetime")]
+    [InlineData("Option", "int", FieldType.Option, "smallint")]
+    [InlineData("Legal Values", "char", FieldType.LegalValues, "nvarchar")]
+    [InlineData("Fancy Widget", "varchar", FieldType.Text, "nvarchar")]
+    [InlineData("Checkbox", "bit", FieldType.Checkbox, null)]
+    [InlineData("Text", " NVARCHAR (MAX) ", FieldType.Text, null)]
+    public void CompatibleColumnStaysSupportedAndIsNotedOnlyIfItDiffersFromLegacy(
+        string typeName, string sqlType, FieldType expectedType, string? legacyType)
+    {
+        var result = Build(Field(Probe, typeName, column: Col(sqlType, null), list: "First", sort: true, codeList: ["A"]));
+
+        Assert.Equal(expectedType, FieldNamed(result.Definition, Probe).FieldType);
+        Assert.Equal(Probe, Assert.Single(result.Definition.GridColumns));
+        if (legacyType is null)
+        {
+            Assert.DoesNotContain(result.Notes, entry => entry.Field == Probe);
+        }
+        else
+        {
+            var note = Assert.Single(result.Notes, entry => entry.Field == Probe);
+            Assert.Equal(new MetadataNote(
+                MetadataNote.SeededSchema, FormName, Probe,
+                $"Column for Probe has SQL type {sqlType}, not the legacy type {legacyType}; the catalog type is used."),
+                note);
+        }
+    }
+
+    [Theory]
+    [InlineData("PROBE", "is shadowed by earlier field 'pROBE'")]
+    [InlineData("recstatus", "is shadowed by system name 'RecStatus'")]
+    [InlineData("", "has a blank name and cannot be addressed")]
+    public void AlternateColumnNotesSayTheColumnIsNotUsedWhenTheFieldNameIsUnaddressable(
+        string name, string problem)
+    {
+        var result = Build(
+            Field("pROBE", fieldId: 1),
+            Field(name, pageId: SecondPageId, column: Col("varchar", 20), fieldId: 2));
+
+        Assert.Equal(FieldType.Unsupported, FieldNamed(result.Definition, name).FieldType);
+        MetadataNote[] expected =
+        [
+            new(MetadataNote.SeededSchema, FormName, name,
+                $"Column for {name} has SQL type varchar, not the legacy type nvarchar; "
+                + "the field is unsupported, so the column is not used."),
+            new(MetadataNote.SeededSchema, FormName, name, $"Field '{name}' {problem}. The field is unsupported."),
+        ];
+        Assert.Equal(expected, result.Notes.Where(note => note.Field == name));
+    }
+
+    [Fact]
+    public void ColumnRuleAndTypeInventoryNotesAreScopedToTheForm()
+    {
+        var result = Build(
+            Field("FirstCustom", "Custom Text", tabIndex: 1, fieldId: 1),
+            Field("SecondCustom", "Custom Text", tabIndex: 2, fieldId: 2),
+            Field("PlainText", tabIndex: 3, fieldId: 3),
+            Field("Count", "Number", tabIndex: 4, column: Col("float", null), fieldId: 4));
+
+        MetadataNote[] expected =
+        [
+            new(MetadataNote.FieldTypes, FormName, null, "Custom Text follows the column rule: text."),
+            new(MetadataNote.FieldTypes, FormName, null, "Custom Text \u2192 text"),
+            new(MetadataNote.FieldTypes, FormName, null, "Text \u2192 text"),
+            new(MetadataNote.FieldTypes, FormName, null, "Number \u2192 number"),
+        ];
+        Assert.Equal(expected, result.Notes);
+    }
+
     [Fact]
     public void NameTabIndexPageAndPromptAreCopiedFromTheRow()
     {
@@ -159,6 +424,29 @@ public sealed class FormDefinitionBuilderTests
         // C mirrors the seeded read-only CaseReport ReportedToCDCDate.
         Assert.Equal(new[] { "A" }, fields.Where(field => field.Validation.Required).Select(field => field.Name));
         Assert.Equal(new[] { "C" }, fields.Where(field => field.Validation.ReadOnly).Select(field => field.Name));
+    }
+
+    [Theory]
+    [InlineData("Label/Title", FieldType.Label)]
+    [InlineData("Group", FieldType.Group)]
+    [InlineData("Grid", FieldType.Unsupported)]
+    public void NonDataFieldsIgnoreValidationMetadataAndHaveNoOptions(string typeName, FieldType expectedType)
+    {
+        var field = BuildSingle(Field(
+            Probe,
+            typeName,
+            column: PhysicalColumn.NotApplicable,
+            isRequired: true,
+            isReadOnly: true,
+            maxLength: 12,
+            lower: "1",
+            upper: "9",
+            pattern: "###",
+            list: "Member"));
+
+        Assert.Equal(expectedType, field.FieldType);
+        Assert.Equal(new FieldValidation(false, false, null, null, null, null), field.Validation);
+        Assert.Null(field.Options);
     }
 
     /// <summary>
@@ -321,6 +609,34 @@ public sealed class FormDefinitionBuilderTests
     }
 
     [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    public void DateBoundsWithoutAPatternBecomeNullAndAreNoted(string? pattern)
+    {
+        const string lower = "2011-01-15";
+        const string upper = "2012-12-31";
+        var result = Build(
+            Field(Probe, "Date", column: ColumnFor("Date"), lower: lower, upper: upper, pattern: pattern));
+        var validation = FieldNamed(result.Definition, Probe).Validation;
+
+        Assert.Null(validation.Pattern);
+        Assert.Null(validation.Lower);
+        Assert.Null(validation.Upper);
+        Assert.Collection(
+            result.Notes.Where(note => note.Field == Probe),
+            note => AssertBoundNote(note, "Lower", lower),
+            note => AssertBoundNote(note, "Upper", upper));
+
+        static void AssertBoundNote(MetadataNote note, string which, string text)
+        {
+            Assert.Equal(MetadataNote.SeededSchema, note.Section);
+            Assert.Equal(FormName, note.Form);
+            Assert.Contains($"Bound {which} '{text}' of {Probe}", note.Message);
+            Assert.Contains("field has no date pattern", note.Message);
+        }
+    }
+
+    [Theory]
     [InlineData("Number", "0", "120", "###")]                        // seeded CaseReport Age
     [InlineData("Number", "80", "110", "###.#")]                     // seeded FoodHistory FeverTemp
     [InlineData("Number", null, null, "None")]
@@ -349,15 +665,97 @@ public sealed class FormDefinitionBuilderTests
     [Theory]
     [InlineData("Red,Green,Blue||x", new[] { "Red", "Green", "Blue" })]
     [InlineData("No,Yes", new[] { "No", "Yes" })]
-    public void OptionListIsSplitUpToTheDoubleBarWithZeroBasedIntegerValues(string list, string[] labels)
+    [InlineData(null, new[] { "" })]
+    [InlineData("", new[] { "" })]
+    [InlineData("||x", new[] { "" })]
+    [InlineData(",A", new[] { "", "A" })]
+    public void OptionListIsSplitUpToTheDoubleBarWithZeroBasedIntegerValues(string? list, string[] labels)
     {
-        var field = BuildSingle(Field(Probe, "Option", column: Col("smallint", null), list: list));
+        var result = Build(Field(Probe, "Option", column: Col("smallint", null), list: list));
+        var field = FieldNamed(result.Definition, Probe);
 
         Assert.Equal(FieldType.Option, field.FieldType);
         var options = field.Options;
         Assert.NotNull(options);
         Assert.Equal(labels, options.Select(option => option.Label));
         Assert.Equal(Enumerable.Range(0, labels.Length), options.Select(option => Assert.IsType<int>(option.Value)));
+
+        var schemaNotes = result.Notes.Where(note => note.Section == MetadataNote.SeededSchema);
+        if (labels is [""])
+        {
+            Assert.Equal(
+                new MetadataNote(MetadataNote.SeededSchema, FormName, Probe,
+                    $"Option list of {Probe} is empty; the field offers one blank choice."),
+                Assert.Single(schemaNotes));
+        }
+        else
+        {
+            Assert.Empty(schemaNotes);
+        }
+    }
+
+    [Theory]
+    [InlineData("smallint", "smallint", 32768, FieldType.Option, null)]
+    [InlineData("smallint", "smallint", 32769, FieldType.Unsupported, null)]
+    [InlineData("smallint", "smallint", 32769, FieldType.Unsupported, "pROBE")]
+    [InlineData("tinyint", "tinyint", 256, FieldType.Option, null)]
+    [InlineData("tinyint", "tinyint", 257, FieldType.Unsupported, null)]
+    [InlineData("int", "smallint", 32768, FieldType.Option, null)]
+    [InlineData("int", "smallint", 32769, FieldType.Unsupported, null)]
+    public void OptionFieldIsSupportedOnlyWhenEveryIndexFitsTheColumnAndWriteType(
+        string sqlType, string indexType, int count, FieldType expectedType, string? earlierName)
+    {
+        var list = string.Join(',', Enumerable.Repeat("Choice", count)) + "||ignored,also ignored";
+        var option = Field(
+            Probe, "Option", tabIndex: 2, column: Col(sqlType, null), isRequired: true, list: list, fieldId: 2);
+        var result = earlierName is null ? Build(option) : Build(option, Field(earlierName, fieldId: 1));
+        var definition = result.Definition;
+        var field = FieldNamed(definition, Probe);
+        var index = AssertGridAndIndexAgree(definition);
+        var expectedNotes = new List<MetadataNote>();
+        if (sqlType != "smallint")
+        {
+            var disposition = expectedType == FieldType.Option
+                ? "the catalog type is used."
+                : "the field is unsupported, so the column is not used.";
+            expectedNotes.Add(new MetadataNote(
+                MetadataNote.SeededSchema, FormName, Probe,
+                $"Column for {Probe} has SQL type {sqlType}, not the legacy type smallint; {disposition}"));
+        }
+
+        Assert.Equal(expectedType, field.FieldType);
+        if (expectedType == FieldType.Option)
+        {
+            Assert.False(field.Unsupported);
+            Assert.Null(field.UnsupportedType);
+            Assert.True(field.Validation.Required);
+            Assert.Equal(Probe, Assert.Single(definition.GridColumns));
+            Assert.Same(field, Assert.Single(index.DataFields));
+            var options = field.Options;
+            Assert.NotNull(options);
+            Assert.Equal(count, options.Count);
+            Assert.Equal(new FieldOption(count - 1, "Choice"), options[^1]);
+        }
+        else
+        {
+            Assert.True(field.Unsupported);
+            Assert.Equal("Option", field.UnsupportedType);
+            Assert.Equal(new FieldValidation(false, false, null, null, null, null), field.Validation);
+            Assert.Null(field.Options);
+            string[] expectedGrid = earlierName is null ? [] : [earlierName];
+            Assert.Equal(expectedGrid, definition.GridColumns);
+            Assert.Equal(expectedGrid, index.DataFields.Select(dataField => dataField.Name));
+
+            var nameProblem = earlierName is null ? "" : $"is shadowed by earlier field '{earlierName}' and ";
+            var rangeProblem = $"has {count} options, more than can be stored as {indexType} indexes";
+            expectedNotes.Add(new MetadataNote(
+                MetadataNote.SeededSchema, FormName, Probe,
+                $"Field '{Probe}' {nameProblem}{rangeProblem}. The field is unsupported."));
+            Assert.Contains(result.Notes, entry => entry.Section == MetadataNote.FieldTypes
+                && entry.Message == "Option \u2192 unsupported");
+        }
+
+        Assert.Equal(expectedNotes, result.Notes.Where(note => note.Field == Probe));
     }
 
     [Fact]
@@ -377,6 +775,61 @@ public sealed class FormDefinitionBuilderTests
         Assert.NotNull(options);
         Assert.Equal(texts, options.Select(option => option.Label));
         Assert.Equal(texts, options.Select(option => Assert.IsType<string>(option.Value)));
+    }
+
+    [Theory]
+    [InlineData(new[] { "Beta", "", "Alpha", "Beta", "beta", "", "ALPHA" }, new[] { "Beta", "", "Alpha", "beta", "ALPHA" })]
+    [InlineData(new string[] { null!, "" }, new[] { "" })]
+    [InlineData(new string[] { null! }, new[] { "" })]
+    public void LegalValuesKeepTheFirstOccurrenceOfEachExactText(string[] texts, string[] expected)
+    {
+        var result = Build(Field(
+            Probe,
+            "Legal Values",
+            column: Col("nvarchar", 255),
+            sourceTableName: "codeProbe",
+            textColumnName: "probe",
+            codeList: texts));
+
+        Assert.DoesNotContain(result.Notes, note =>
+            note.Section == MetadataNote.FieldTypes && note.Message.Contains("case", StringComparison.OrdinalIgnoreCase));
+        var options = FieldNamed(result.Definition, Probe).Options;
+        Assert.NotNull(options);
+        Assert.Equal(expected.Select(text => new FieldOption(text, text)), options);
+    }
+
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public void LegalValueNotesReflectCodeListAvailabilityAndSort(bool codeListRead, bool sort)
+    {
+        var result = Build(Field(
+            Probe,
+            "Legal Values",
+            column: Col("nvarchar", 255),
+            sourceTableName: "codeProbe",
+            textColumnName: "probe",
+            sort: sort,
+            codeList: codeListRead ? ["Alpha"] : null));
+
+        var expected = new List<MetadataNote>();
+        if (!codeListRead)
+        {
+            expected.Add(new MetadataNote(
+                MetadataNote.SeededSchema, FormName, Probe, $"Code table of {Probe} was not read."));
+        }
+
+        if (!sort)
+        {
+            expected.Add(new MetadataNote(MetadataNote.FieldTypes, FormName, Probe,
+                $"Legal values of {Probe} come from codeProbe.probe in query order; "
+                + "neither legacy nor this application guarantees an order when Sort = 0."));
+        }
+
+        expected.Add(new MetadataNote(MetadataNote.FieldTypes, FormName, null, "Legal Values \u2192 legalValues"));
+        Assert.Equal(expected, result.Notes);
     }
 
     [Fact]
@@ -422,6 +875,8 @@ public sealed class FormDefinitionBuilderTests
     [InlineData(FieldType.Date, null, PatternKind.None)]
     [InlineData(FieldType.Number, "#.#.#", PatternKind.Unenforced)]
     [InlineData(FieldType.Number, "##a#", PatternKind.Unenforced)]
+    [InlineData(FieldType.Date, "MM-DD", PatternKind.Unenforced)]
+    [InlineData(FieldType.Text, "999-9999", PatternKind.Unenforced)]
     public void ClassifyPatternDecidesHowAPatternIsEnforced(FieldType type, string? pattern, PatternKind expected)
     {
         Assert.Equal(expected, FormDefinitionBuilder.ClassifyPattern(type, pattern));
@@ -538,7 +993,8 @@ public sealed class FormDefinitionBuilderTests
             codeList);
     }
 
-    // A resolved column; capacity is in characters, -1 for an unbounded column and null for a non-character type.
+    // The column's CharacterCapacity is in UTF-16 code units for nchar/nvarchar and bytes for char/varchar.
+    // It is -1 for an unbounded column and null for a non-character type.
     private static PhysicalColumn Col(string sqlType, int? capacity) =>
         new(ColumnStatus.Resolved, null, sqlType, capacity);
 
@@ -566,4 +1022,3 @@ public sealed class FormDefinitionBuilderTests
     private static FieldDef FieldNamed(FormDefinition definition, string name) =>
         Assert.Single(AllFields(definition), field => field.Name == name);
 }
-

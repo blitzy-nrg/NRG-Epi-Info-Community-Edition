@@ -1,5 +1,6 @@
 using EpiInfo.Domain.Contracts;
 using EpiInfo.Domain.Metadata;
+using EpiInfo.Domain.Values;
 using Xunit;
 
 namespace EpiInfo.Domain.Tests.Metadata;
@@ -100,21 +101,36 @@ public sealed class FieldTypeMapperTests
         Assert.True(FieldTypeMapper.Map(Field(typeName)).IsSystem);
     }
 
-    [Fact]
-    public void RowWithoutAPageIsSystemRowWhateverItsType()
+    [Theory]
+    [InlineData("Text", false)]
+    [InlineData("RecStatus", true)]
+    [InlineData("UniqueKey", true)]
+    [InlineData("ForeignKey", true)]
+    [InlineData("GlobalRecordId", true)]
+    public void RowsWithoutAPageAreSystemRowsOnlyForSystemTypes(string typeName, bool isSystem)
     {
-        Assert.True(FieldTypeMapper.Map(Field("Text", pageId: null)).IsSystem);
+        var mapping = FieldTypeMapper.Map(Field(typeName, PhysicalColumn.NotApplicable, pageId: null));
+
+        Assert.Equal(isSystem, mapping.IsSystem);
+        if (!isSystem)
+        {
+            Assert.Equal(Mapping(FieldType.Unsupported, typeName, byColumnRule: false, demoted: true), mapping);
+        }
     }
 
     [Theory]
-    [InlineData("Text", "nvarchar", 4000)]
-    [InlineData("Number", "float", null)]
-    [InlineData("Comment Legal", "nvarchar", 255)]
-    public void EncryptedFieldIsUnsupportedWhateverItsType(string typeName, string sqlType, int? capacity)
+    [InlineData("Text", "nvarchar", 4000, ColumnStatus.Resolved)]
+    [InlineData("Number", "float", null, ColumnStatus.Resolved)]
+    [InlineData("Comment Legal", "nvarchar", 255, ColumnStatus.Resolved)]
+    [InlineData("Label/Title", null, null, ColumnStatus.NotApplicable)]
+    [InlineData("Label/Title", null, null, ColumnStatus.Missing)]
+    public void EncryptedFieldIsUnsupportedWhateverItsType(
+        string typeName, string? sqlType, int? capacity, ColumnStatus status)
     {
-        var mapping = FieldTypeMapper.Map(Field(typeName, Resolved(sqlType, capacity), encrypted: true));
+        var column = sqlType is null ? WithStatus(status) : Resolved(sqlType, capacity);
+        var mapping = FieldTypeMapper.Map(Field(typeName, column, encrypted: true));
 
-        Assert.Equal(Mapping(FieldType.Unsupported, typeName, byColumnRule: false), mapping);
+        Assert.Equal(Mapping(FieldType.Unsupported, typeName, byColumnRule: false, demoted: false), mapping);
     }
 
     // Each name would be text under the column rule, because its column is nvarchar.
@@ -187,6 +203,97 @@ public sealed class FieldTypeMapperTests
         Assert.False(mapping.ByColumnRule);
     }
 
+    [Theory]
+    [InlineData("Legal\tValues")]
+    [InlineData("Phone\nNumber")]
+    [InlineData("Text\t")]
+    [InlineData("Legal\u00A0Values")]
+    public void TypeNamesWithNonSpaceWhitespaceUseTheColumnRule(string typeName)
+    {
+        var mapping = FieldTypeMapper.Map(Field(typeName, Resolved("nvarchar", 255)));
+
+        Assert.Equal(Mapping(FieldType.Text, typeName, byColumnRule: true), mapping);
+    }
+
+    [Theory]
+    [InlineData(" tExT ", "int")]
+    [InlineData("Text", "ntext")]
+    [InlineData("Phone Number", "text")]
+    [InlineData("Legal Values", "ntext")]
+    [InlineData("Multiline", "xml")]
+    [InlineData("Checkbox", "tinyint")]
+    [InlineData("Date", "nvarchar")]
+    [InlineData("Date", "datetimeoffset")]
+    [InlineData("Date", "smalldatetime")]
+    [InlineData("Number", "bit")]
+    [InlineData("Option", "float")]
+    [InlineData("Option", "bigint")]
+    [InlineData("Number", null)]
+    public void ResolvedIncompatibleColumnDemotesDataAlias(string typeName, string? sqlType)
+    {
+        var column = new PhysicalColumn(ColumnStatus.Resolved, "F", sqlType, null);
+        var mapping = FieldTypeMapper.Map(Field(typeName, column));
+
+        Assert.False(mapping.IsSystem);
+        Assert.Equal(FieldType.Unsupported, mapping.Type);
+        Assert.Equal(typeName, mapping.UnsupportedType);
+        Assert.False(mapping.ByColumnRule);
+        Assert.True(mapping.DemotedForColumn);
+    }
+
+    // Compatible alias and SQL type pairs with provider values and their JSON scalars, including range
+    // boundaries for the option, date and alternate number columns. Spelling variants exercise normalisation.
+    public static TheoryData<string, string, FieldType, object, object> CompatibleAliasColumns => new()
+    {
+        { "Text", "char", FieldType.Text, "value", "value" },
+        { "Text", "nchar", FieldType.Text, "value", "value" },
+        { "Text", " VARCHAR (MAX) ", FieldType.Text, "value", "value" },
+        { "Text", "nvarchar", FieldType.Text, "value", "value" },
+        { "Legal Values", "char", FieldType.LegalValues, "value", "value" },
+        { "Legal Values", "nchar", FieldType.LegalValues, "value", "value" },
+        { "Legal Values", "varchar", FieldType.LegalValues, "value", "value" },
+        { "Legal Values", "nvarchar(max)", FieldType.LegalValues, "value", "value" },
+        { "Multiline", "char", FieldType.Multiline, "value", "value" },
+        { "Multiline", "nchar", FieldType.Multiline, "value", "value" },
+        { "Multiline", "varchar", FieldType.Multiline, "value", "value" },
+        { "Multiline", "nvarchar", FieldType.Multiline, "value", "value" },
+        { "Multiline", "ntext", FieldType.Multiline, "value", "value" },
+        { "Multiline", "text", FieldType.Multiline, "value", "value" },
+        { "Number", "float", FieldType.Number, 2.5d, 2.5d },
+        { "Number", "real", FieldType.Number, 2.5f, 2.5d },
+        { "Number", "decimal(29,0)", FieldType.Number, decimal.MaxValue, (double)decimal.MaxValue },
+        { "Number", "numeric", FieldType.Number, 2.5m, 2.5d },
+        { "Number", "money", FieldType.Number, 2.5m, 2.5d },
+        { "Number", "smallmoney", FieldType.Number, 2.5m, 2.5d },
+        { "Number", "int", FieldType.Number, 2, 2d },
+        { "Number", "bigint", FieldType.Number, long.MaxValue, (double)long.MaxValue },
+        { "Number", "smallint", FieldType.Number, (short)2, 2d },
+        { "Number", "tinyint", FieldType.Number, (byte)2, 2d },
+        { "Date", "datetime", FieldType.Date, new DateTime(2012, 3, 4, 12, 0, 0), "2012-03-04" },
+        { "Date", "datetime", FieldType.Date, new DateTime(1800, 1, 1), "1800-01-01" },
+        { "Date", "datetime", FieldType.Date, new DateTime(9999, 12, 31), "9999-12-31" },
+        { "Date", "datetime2", FieldType.Date, new DateTime(1800, 1, 1), "1800-01-01" },
+        { "Date", "datetime2", FieldType.Date, new DateTime(9999, 12, 31), "9999-12-31" },
+        { "Date", "date", FieldType.Date, new DateTime(1800, 1, 1), "1800-01-01" },
+        { "Date", "date", FieldType.Date, new DateTime(9999, 12, 31), "9999-12-31" },
+        { "Checkbox", "bit", FieldType.Checkbox, true, true },
+        { "Option", "smallint", FieldType.Option, short.MinValue, (int)short.MinValue },
+        { "Option", "smallint", FieldType.Option, short.MaxValue, (int)short.MaxValue },
+        { "Option", "tinyint", FieldType.Option, byte.MaxValue, (int)byte.MaxValue },
+        { "Option", "int", FieldType.Option, int.MaxValue, int.MaxValue },
+    };
+
+    [Theory]
+    [MemberData(nameof(CompatibleAliasColumns))]
+    public void CompatibleColumnKeepsAliasAndProjectsThroughCodec(
+        string typeName, string sqlType, FieldType expectedType, object providerValue, object expectedScalar)
+    {
+        var mapping = FieldTypeMapper.Map(Field(typeName, Resolved(sqlType, null)));
+
+        Assert.Equal(Mapping(expectedType, typeName, byColumnRule: false), mapping);
+        Assert.Equal(expectedScalar, FieldValueCodec.ToScalar(mapping.Type, providerValue));
+    }
+
     // Each row first maps with its resolved column, then with the unresolved status, so the demotion is shown to
     // come from the column alone.
     [Theory]
@@ -236,6 +343,14 @@ public sealed class FieldTypeMapperTests
     public void IsDataTypeHoldsExactlyForTypesWithAColumn(FieldType type, bool expected)
     {
         Assert.Equal(expected, FieldTypeMapper.IsDataType(type));
+    }
+
+    [Fact]
+    public void DataTypeClassificationAgreesWithStorageFamilies()
+    {
+        Assert.All(Enum.GetValues<FieldType>(), type =>
+            Assert.Equal(ColumnFamilies.ForFieldType(type) is not null, FieldTypeMapper.IsDataType(type)));
+        Assert.False(FieldTypeMapper.IsDataType((FieldType)99));
     }
 
     // A new FieldType member fails here until it is added to the IsDataType theory above and decided there.

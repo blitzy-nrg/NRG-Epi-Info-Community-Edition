@@ -177,8 +177,8 @@ public sealed class FieldValueCodecTests
     public void OptionDecodesAnIntegralJsonNumberToShort(string token, short expected) =>
         AssertDecodesTo(expected, FieldValueCodec.Decode(FieldType.Option, Json(token)));
 
-    // The codec documents NotAnOption for an integral index outside smallint, which no option list can hold;
-    // membership in the field's option list is the validator's check, not the codec's.
+    // The builder marks a field unsupported if its option list needs an index outside smallint, so no published
+    // option has such an index. Membership in the published list is the validator's check, not the codec's.
     [Theory]
     [InlineData("32768")]
     [InlineData("-32769")]

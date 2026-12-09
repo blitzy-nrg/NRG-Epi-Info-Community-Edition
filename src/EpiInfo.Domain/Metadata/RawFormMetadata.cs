@@ -49,9 +49,9 @@ public enum ColumnStatus
     NoPageTable,
 
     /// <summary>
-    /// The row needs no column: a system row, or a label or group row when the store marks it so.
-    /// The mapper ignores the column of those types whatever its status, so <see cref="Missing"/> is
-    /// equally acceptable for them.
+    /// A row without a page has no column to look up. The store may also mark a label or group row this way.
+    /// The mapper ignores column status for system rows, labels and groups, so <see cref="Missing"/> is
+    /// equally acceptable for those types.
     /// </summary>
     NotApplicable,
 }
@@ -71,9 +71,12 @@ public enum ColumnStatus
 /// <c>ntext</c>, <c>float</c>, <c>datetime</c>, <c>bit</c>, <c>smallint</c>, <c>tinyint</c>).
 /// </param>
 /// <param name="CharacterCapacity">
-/// The capacity in characters, not bytes: <c>sys.columns.max_length</c> halved for <c>nchar</c> and
-/// <c>nvarchar</c>; <c>-1</c> for <c>nvarchar(max)</c>, <c>varchar(max)</c>, <c>ntext</c> and
-/// <c>text</c>; null for a non-character type.
+/// For bounded <c>nchar</c> and <c>nvarchar</c>, <c>sys.columns.max_length</c> divided by two gives UTF-16
+/// code units, the units used by length validation. A supplementary character takes two code units.
+/// For bounded <c>char</c> and <c>varchar</c>, capacity is the catalog byte count. It matches the character
+/// count only when each character uses one byte in the column's code page.
+/// <c>-1</c> marks unbounded <c>nvarchar(max)</c>, <c>varchar(max)</c>, <c>ntext</c> and <c>text</c>,
+/// regardless of the catalog length for <c>ntext</c> and <c>text</c>. Non-character types have null capacity.
 /// </param>
 public sealed record PhysicalColumn(ColumnStatus Status, string? CatalogName, string? SqlTypeName, int? CharacterCapacity)
 {
@@ -97,7 +100,10 @@ public sealed record PhysicalColumn(ColumnStatus Status, string? CatalogName, st
 /// <param name="Name"><c>metaFields.Name</c>, in its stored casing.</param>
 /// <param name="PromptText"><c>metaFields.PromptText</c>, as stored; it may contain line breaks.</param>
 /// <param name="TabIndex"><c>metaFields.TabIndex</c>, a nullable <c>decimal</c>.</param>
-/// <param name="PageId"><c>metaFields.PageId</c>; null for the system rows, which belong to no page.</param>
+/// <param name="PageId">
+/// <c>metaFields.PageId</c>; null for rows that belong to no page, including the seeded system rows.
+/// The mapper uses only <paramref name="FieldTypeName"/> to identify system rows.
+/// </param>
 /// <param name="FieldTypeName">
 /// <c>metaFieldTypes.Name</c> of the row's <c>FieldTypeId</c>, as stored (for example <c>Comment Legal</c>
 /// or <c>Yes/No</c>).

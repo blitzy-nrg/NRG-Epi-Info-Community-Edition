@@ -143,20 +143,19 @@ public static class FormDefinitionBuilder
             var mapping = FieldTypeMapper.Map(field);
             if (mapping.IsSystem)
             {
-                if (field.PageId is null && !HasSystemTypeName(field))
-                {
-                    leftOut.Add((
-                        field.FieldId,
-                        field.Name,
-                        $"Field {field.Name} of type {field.FieldTypeName} has no page; "
-                        + "it is left out of the definition."));
-                }
-
                 continue;
             }
 
-            // A non-system mapping always has a page id: the mapper treats every row without one as a system row.
-            if (field.PageId is int pageId && rowsByPage.TryGetValue(pageId, out var rows))
+            // A non-system field still needs a page to appear in the definition.
+            if (field.PageId is not int pageId)
+            {
+                leftOut.Add((
+                    field.FieldId,
+                    field.Name,
+                    $"Field {field.Name} of type {field.FieldTypeName} has no page; "
+                    + "it is left out of the definition."));
+            }
+            else if (rowsByPage.TryGetValue(pageId, out var rows))
             {
                 rows.Add(new MappedRow(field, mapping));
             }
@@ -175,7 +174,7 @@ public static class FormDefinitionBuilder
         var pageDefs = new List<PageDef>(pages.Count);
         var gridColumns = new List<string>(GridColumnCount);
         var definitionRows = new List<MappedRow>();
-        var firstFieldByName = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var fieldNames = new FormIndex.FieldNames();
         var notedPageTables = new HashSet<int>();
 
         foreach (var page in pages)
@@ -190,9 +189,40 @@ public static class FormDefinitionBuilder
             for (var i = 0; i < ordered.Length; i++)
             {
                 var row = ordered[i];
-                NoteColumnProblem(row, page.PageId, view.Name, notedPageTables, notes);
-                fieldDefs[i] = BuildField(row, page.PageId, notes);
-                NoteNameCollision(row.Field.Name, firstFieldByName, notes);
+                var problem = fieldNames.Claim(row.Field.Name);
+                string[] optionLabels = [];
+                if (row.Mapping.Type == FieldType.Option)
+                {
+                    optionLabels = SplitOptionLabels(row.Field.List);
+                    // The mapper keeps an option supported only when its resolved SQL type is compatible.
+                    var (capacity, indexType) = ColumnFamilies.OptionCapacity(row.Field.Column.SqlTypeName!);
+                    if (optionLabels.Length > capacity)
+                    {
+                        var rangeProblem = string.Create(
+                            CultureInfo.InvariantCulture,
+                            $"has {optionLabels.Length} options, more than can be stored as {indexType} indexes");
+                        problem = problem is null ? rangeProblem : $"{problem} and {rangeProblem}";
+                    }
+                }
+
+                var demoted = problem is not null && FieldTypeMapper.IsDataType(row.Mapping.Type);
+                NoteColumnProblem(row, demoted, page.PageId, view.Name, notedPageTables, notes);
+                if (problem is not null)
+                {
+                    if (demoted)
+                    {
+                        row = row with
+                        {
+                            Mapping = new FieldTypeMapping(false, FieldType.Unsupported, row.Field.FieldTypeName, false),
+                        };
+                    }
+
+                    notes.SeededSchema(
+                        row.Field.Name,
+                        $"Field '{row.Field.Name}' {problem}." + (demoted ? " The field is unsupported." : ""));
+                }
+
+                fieldDefs[i] = BuildField(row, page.PageId, optionLabels, notes);
 
                 if (gridColumns.Count < GridColumnCount && FieldTypeMapper.IsDataType(row.Mapping.Type))
                 {
@@ -276,8 +306,8 @@ public static class FormDefinitionBuilder
     /// <remarks>
     /// The conversion is legacy's, in its order: each <c>-</c> becomes the quoted literal <c>'-'</c>, then
     /// <c>Y</c> becomes <c>y</c> and <c>D</c> becomes <c>d</c>, so <c>MM-DD-YYYY</c> becomes
-    /// <c>MM'-'dd'-'yyyy</c>, which formats 2011-01-15 as <c>01-15-2011</c>. Legacy fails on an empty pattern;
-    /// here a null or empty pattern gives the ISO format <c>yyyy-MM-dd</c>.
+    /// <c>MM'-'dd'-'yyyy</c>, which formats 2011-01-15 as <c>01-15-2011</c>. For a null or empty pattern, the
+    /// ISO fallback <c>yyyy-MM-dd</c> is used only for formatting range messages, not for parsing bounds.
     /// </remarks>
     /// <param name="pattern">The field's pattern, for example <c>MM-DD-YYYY</c>.</param>
     /// <returns>A custom date format for the invariant culture.</returns>
@@ -315,13 +345,7 @@ public static class FormDefinitionBuilder
         return pages.OrderBy(page => page.Position).ThenBy(page => page.PageId).ToArray();
     }
 
-    // The mapper treats every row without a page as a system row, so asking it again with a page id tells a
-    // system type (whose name alone makes it a system row) from an ordinary field that lost its page, without
-    // repeating the mapper's list of system type names here.
-    private static bool HasSystemTypeName(RawField field) =>
-        FieldTypeMapper.Map(field with { PageId = 0, Column = field.Column ?? PhysicalColumn.NotApplicable }).IsSystem;
-
-    private static FieldDef BuildField(MappedRow row, int pageId, NoteSink notes)
+    private static FieldDef BuildField(MappedRow row, int pageId, string[] optionLabels, NoteSink notes)
     {
         var (field, mapping) = row;
         var type = mapping.Type;
@@ -351,7 +375,7 @@ public static class FormDefinitionBuilder
 
         var options = type switch
         {
-            FieldType.Option => OptionList(field, notes),
+            FieldType.Option => OptionList(field.Name, optionLabels, notes),
             FieldType.LegalValues => LegalValueList(field, notes),
             _ => null,
         };
@@ -390,7 +414,15 @@ public static class FormDefinitionBuilder
                 return null;
 
             case FieldType.Date:
-                // Exact parsing with the field's pattern and no ISO fallback, as legacy DateField.GetRange parses.
+                // Legacy DateField.GetRange parses bounds only with the configured pattern, not a display fallback.
+                if (pattern is null)
+                {
+                    notes.SeededSchema(
+                        fieldName,
+                        $"Bound {which} '{value}' of {fieldName} is ignored because the field has no date pattern.");
+                    return null;
+                }
+
                 if (TryParseLegacyDate(value, LegacyDateFormat(pattern), out var date))
                 {
                     return FieldValueCodec.FormatIsoDate(date);
@@ -399,7 +431,7 @@ public static class FormDefinitionBuilder
                 notes.SeededSchema(
                     fieldName,
                     $"Bound {which} '{value}' of {fieldName} does not parse as a date with the pattern "
-                    + $"{pattern ?? IsoDateFormat}; ignored.");
+                    + $"{pattern}; ignored.");
                 return null;
 
             default:
@@ -441,25 +473,22 @@ public static class FormDefinitionBuilder
         };
     }
 
-    // Legacy OptionField keeps metaFields.List up to the first "||" and splits it on ',' with no trimming; the
-    // stored value is the 0-based index. An empty or missing List gives no options here, where legacy would show
-    // one blank choice.
-    private static IReadOnlyList<FieldOption> OptionList(RawField field, NoteSink notes)
+    // Legacy OptionField treats a missing list as empty text, keeps the prefix before the first "||", and
+    // splits on ',' without trimming or dropping blanks. Each choice keeps its 0-based index.
+    private static string[] SplitOptionLabels(string? list)
     {
-        var list = field.List;
-        if (string.IsNullOrEmpty(list))
-        {
-            notes.SeededSchema(field.Name, $"Option list of {field.Name} is empty; the field has no options.");
-            return ReadOnlyCollection<FieldOption>.Empty;
-        }
-
+        list ??= string.Empty;
         var end = list.IndexOf("||", StringComparison.Ordinal);
-        if (end >= 0)
+        return (end < 0 ? list : list[..end]).Split(',');
+    }
+
+    private static IReadOnlyList<FieldOption> OptionList(string name, string[] labels, NoteSink notes)
+    {
+        if (labels is [""])
         {
-            list = list[..end];
+            notes.SeededSchema(name, $"Option list of {name} is empty; the field offers one blank choice.");
         }
 
-        var labels = list.Split(',');
         var options = new FieldOption[labels.Length];
         for (var index = 0; index < labels.Length; index++)
         {
@@ -469,8 +498,7 @@ public static class FormDefinitionBuilder
         return Array.AsReadOnly(options);
     }
 
-    // Legacy shows the code-table texts with DataView.ToTable(true, ...), keeping the first occurrence of each.
-    // Its DataTable comparison ignores case, so case variants that this ordinal de-duplication keeps are noted.
+    // Like legacy DataView.ToTable(true, ...), keep the first occurrence of each exact text; case variants remain.
     private static IReadOnlyList<FieldOption> LegalValueList(RawField field, NoteSink notes)
     {
         IReadOnlyList<FieldOption> options;
@@ -483,25 +511,14 @@ public static class FormDefinitionBuilder
         {
             var seen = new HashSet<string>(StringComparer.Ordinal);
             var kept = new List<string>();
-            foreach (var text in field.CodeList)
+            foreach (var entry in field.CodeList)
             {
-                // The select offers its own empty choice, and an empty value is stored as NULL.
-                if (!string.IsNullOrEmpty(text) && seen.Add(text))
+                // Keep a blank code-table entry: selecting it is the empty value, stored as NULL.
+                var text = entry ?? string.Empty;
+                if (seen.Add(text))
                 {
                     kept.Add(text);
                 }
-            }
-
-            var caseVariants = kept
-                .GroupBy(text => text, StringComparer.OrdinalIgnoreCase)
-                .Where(group => group.Count() > 1);
-            foreach (var variants in caseVariants)
-            {
-                var listed = string.Join(", ", variants.Select(text => $"'{text}'"));
-                notes.FieldTypes(
-                    field.Name,
-                    $"Legal values of {field.Name} hold values that differ only in case ({listed}); "
-                    + "legacy lists only the first of them.");
             }
 
             options = Array.AsReadOnly(kept.Select(text => new FieldOption(text, text)).ToArray());
@@ -519,16 +536,47 @@ public static class FormDefinitionBuilder
     }
 
     private static void NoteColumnProblem(
-        MappedRow row, int pageId, string formName, HashSet<int> notedPageTables, NoteSink notes)
+        MappedRow row, bool demoted, int pageId, string formName, HashSet<int> notedPageTables, NoteSink notes)
     {
+        var name = row.Field.Name;
+        var column = row.Field.Column;
         if (!row.Mapping.DemotedForColumn)
         {
+            var legacyType = row.Mapping.Type switch
+            {
+                FieldType.Text or FieldType.LegalValues => "nvarchar",
+                FieldType.Multiline => "ntext",
+                FieldType.Number => "float",
+                FieldType.Date => "datetime",
+                FieldType.Checkbox => "bit",
+                FieldType.Option => "smallint",
+                _ => null,
+            };
+            if (legacyType is not null && column is { Status: ColumnStatus.Resolved, SqlTypeName: { } actualType }
+                && ColumnFamilies.Normalise(actualType) != legacyType)
+            {
+                var disposition = demoted
+                    ? "the field is unsupported, so the column is not used."
+                    : "the catalog type is used.";
+                notes.SeededSchema(
+                    name, $"Column for {name} has SQL type {actualType}, not the legacy type {legacyType}; {disposition}");
+            }
+
             return;
         }
 
-        var name = row.Field.Name;
-        switch (row.Field.Column.Status)
+        switch (column.Status)
         {
+            case ColumnStatus.Resolved when row.Mapping.IncompatibleAlias is { } alias:
+                var columnName = column.CatalogName is { } catalogName
+                    ? $"Column {catalogName}"
+                    : "A catalog column with no reported name";
+                var typeProblem = !string.IsNullOrWhiteSpace(column.SqlTypeName)
+                    ? $"has SQL type {column.SqlTypeName}, which is incompatible with {WireName(alias)}"
+                    : $"has no catalog SQL type to map to {WireName(alias)}";
+                notes.SeededSchema(name, $"{columnName} for {name} {typeProblem}; the field is unsupported.");
+                break;
+
             case ColumnStatus.NoPageTable:
                 if (notedPageTables.Add(pageId))
                 {
@@ -548,30 +596,6 @@ public static class FormDefinitionBuilder
                 // Missing, and a column the store left unresolved for a field that needs one.
                 notes.SeededSchema(name, $"No column for {name} in its page table; the field is unsupported.");
                 break;
-        }
-    }
-
-    private static void NoteNameCollision(string name, Dictionary<string, string> firstFieldByName, NoteSink notes)
-    {
-        // FormIndex owns the system names and resolves a name to them before any field, and to the first of
-        // several fields that share a name ignoring case; these notes record each field that rule shadows.
-        var systemName = FormIndex.SystemNames.FirstOrDefault(
-            system => string.Equals(system, name, StringComparison.OrdinalIgnoreCase));
-        if (systemName is not null)
-        {
-            notes.SeededSchema(
-                name,
-                $"Field {name} matches the system name {systemName} ignoring case; the system name takes precedence.");
-        }
-        else if (firstFieldByName.TryGetValue(name, out var first))
-        {
-            notes.SeededSchema(
-                name,
-                $"Field {name} matches the field {first} ignoring case; the first of them takes precedence.");
-        }
-        else
-        {
-            firstFieldByName.Add(name, name);
         }
     }
 
