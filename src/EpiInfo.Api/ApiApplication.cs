@@ -8,6 +8,7 @@ using EpiInfo.Api.OpenApi;
 using EpiInfo.Api.Services;
 using EpiInfo.CheckCode;
 using EpiInfo.Data;
+using EpiInfo.Domain;
 using Microsoft.OpenApi;
 
 namespace EpiInfo.Api;
@@ -43,10 +44,12 @@ public static class ApiApplication
         {
             options.OpenApiVersion = OpenApiSpecVersion.OpenApi3_1;
             options.AddDocumentTransformer<StableDocumentTransformer>();
+            options.AddOperationTransformer<ContractOperationTransformer>();
             options.AddSchemaTransformer<ContractSchemaTransformer>();
         });
 
         builder.Services.AddSingleton<DataStoreOptions>(CreateDataStoreOptions);
+        builder.Services.AddSingleton<IDataStore>(services => new SqlServerDataStore(services.GetRequiredService<DataStoreOptions>()));
         builder.Services.AddSingleton<CheckCodeInterpreter>();
         builder.Services.AddSingleton<ICheckCodeInterpreter>(services => services.GetRequiredService<CheckCodeInterpreter>());
 
