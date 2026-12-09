@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using EpiInfo.Domain.Contracts;
 
@@ -112,11 +113,14 @@ public readonly record struct JsonInput(JsonInputKind Kind, string? Text, double
 /// <summary>The outcome of decoding one JSON value for a field.</summary>
 public enum DecodeStatus
 {
+    /// <summary>
+    /// The value is empty: null, or <c>""</c> for the text family and date fields. It is the zero value, so a
+    /// <c>default</c> <see cref="DecodeResult"/> is empty.
+    /// </summary>
+    Empty,
+
     /// <summary>The value has the field's type; <see cref="DecodeResult.Value"/> holds it.</summary>
     Value,
-
-    /// <summary>The value is empty: null, or <c>""</c> for the text family and date fields.</summary>
-    Empty,
 
     /// <summary>The JSON type or text does not fit the field's type.</summary>
     TypeMismatch,
@@ -128,16 +132,25 @@ public enum DecodeStatus
 /// <summary>The result of <see cref="FieldValueCodec.Decode"/>.</summary>
 /// <remarks>
 /// <see cref="Value"/> is non-null exactly when <see cref="Status"/> is <see cref="DecodeStatus.Value"/>, for
-/// every result the codec and the static members return. The <c>default</c> value of this struct breaks that
-/// rule and is not a result.
+/// every instance, including the <c>default</c> result, whose status is <see cref="DecodeStatus.Empty"/>.
 /// </remarks>
-/// <param name="Status">The outcome.</param>
-/// <param name="Value">
-/// The typed value, the CLR type of the field's column family: <see cref="string"/>, <see cref="double"/>,
-/// <see cref="bool"/>, <see cref="short"/> or <see cref="DateTime"/>; null for every other status.
-/// </param>
-public readonly record struct DecodeResult(DecodeStatus Status, object? Value)
+public readonly record struct DecodeResult
 {
+    private DecodeResult(DecodeStatus status, object? value)
+    {
+        Status = status;
+        Value = value;
+    }
+
+    /// <summary>The outcome.</summary>
+    public DecodeStatus Status { get; }
+
+    /// <summary>
+    /// The typed value, the CLR type of the field's column family: <see cref="string"/>, <see cref="double"/>,
+    /// <see cref="bool"/>, <see cref="short"/> or <see cref="DateTime"/>; null for every other status.
+    /// </summary>
+    public object? Value { get; }
+
     /// <summary>An empty value, stored as NULL.</summary>
     public static DecodeResult Empty { get; } = new(DecodeStatus.Empty, null);
 
@@ -147,8 +160,9 @@ public readonly record struct DecodeResult(DecodeStatus Status, object? Value)
     /// <summary>An integral option value that can be no option's index.</summary>
     public static DecodeResult NotAnOption { get; } = new(DecodeStatus.NotAnOption, null);
 
-    /// <summary>True when <see cref="Status"/> is <see cref="DecodeStatus.Value"/>.</summary>
-    public bool HasValue => Status == DecodeStatus.Value;
+    /// <summary>True when <see cref="Status"/> is <see cref="DecodeStatus.Value"/> and the payload is non-null.</summary>
+    [MemberNotNullWhen(true, nameof(Value))]
+    public bool HasValue => Status == DecodeStatus.Value && Value is not null;
 
     /// <summary>A decoded value.</summary>
     /// <param name="value">
@@ -369,7 +383,10 @@ public static class FieldValueCodec
     /// <c>5E-324</c>), and the expansion makes both agree. Number patterns count the digits of this text, and
     /// range messages format their bounds with it.
     /// </para>
-    /// <para>The vectors below are shared with the client's tests:</para>
+    /// <para>
+    /// Examples follow. The vectors shared with the client's tests are in
+    /// <c>FieldValueCodecTests.CanonicalDecimalVectors</c>.
+    /// </para>
     /// <list type="table">
     /// <listheader><term>Input literal</term><description>Canonical</description></listheader>
     /// <item><term><c>0</c></term><description><c>0</c></description></item>
@@ -420,13 +437,15 @@ public static class FieldValueCodec
     /// double, a boolean, a <c>YYYY-MM-DD</c> string or an integer.
     /// </summary>
     /// <remarks>
-    /// Reads never recompute values: this only changes the CLR type of the stored value. Text-family values
-    /// are returned unchanged, numbers of any numeric CLR type become <see cref="double"/>, dates lose their
-    /// time of day (date columns are written at 00:00:00), and option indexes become <see cref="int"/>.
+    /// Reads never recompute values: this only converts the stored value to its response representation.
+    /// A zero-length text-family string returns null, matching <see cref="Decode"/> treating <c>""</c> as empty.
+    /// Other strings are unchanged, including whitespace. Numbers of a type <see cref="TryWidenToDouble"/>
+    /// accepts become <see cref="double"/>, dates lose their time of day (date columns are written at 00:00:00),
+    /// and option indexes become <see cref="int"/>.
     /// </remarks>
     /// <param name="type">The field's type.</param>
     /// <param name="clrValue">The provider value; null or <see cref="DBNull.Value"/> for SQL NULL.</param>
-    /// <returns>The scalar, or null for SQL NULL.</returns>
+    /// <returns>The scalar, or null for SQL NULL or a zero-length text-family string.</returns>
     /// <exception cref="ArgumentException"><paramref name="type"/> has no value.</exception>
     /// <exception cref="InvalidOperationException">
     /// The value's CLR type does not belong to the field type, a number is not finite, or an option index is
@@ -446,7 +465,7 @@ public static class FieldValueCodec
             case ColumnFamily.LongText:
                 if (clrValue is string text)
                 {
-                    return text;
+                    return text.Length == 0 ? null : text;
                 }
 
                 break;
@@ -507,8 +526,10 @@ public static class FieldValueCodec
     /// </summary>
     /// <remarks>
     /// A false return makes the caller drop the assignment and report an error diagnostic. Text-family fields
-    /// take only strings. Number fields take any finite numeric value. Option fields take an integral numeric
-    /// value within the <c>smallint</c> range, returned as <see cref="int"/>. Checkbox fields take booleans.
+    /// take strings: a zero-length string succeeds with a null scalar, matching <see cref="Decode"/> treating
+    /// <c>""</c> as empty. Other strings are unchanged, including whitespace. Number fields take a finite
+    /// value of a type <see cref="TryWidenToDouble"/> accepts. Option fields take an integral value of such a
+    /// type within the <c>smallint</c> range, returned as <see cref="int"/>. Checkbox fields take booleans.
     /// Date fields take a <see cref="DateTime"/>, or a <c>YYYY-MM-DD</c> string, whose date is not before
     /// <see cref="MinimumDate"/>, so the client never receives an assigned value that <see cref="Decode"/>
     /// would reject when it is saved.
@@ -540,7 +561,7 @@ public static class FieldValueCodec
             case ColumnFamily.LongText:
                 if (value is string text)
                 {
-                    scalar = text;
+                    scalar = text.Length == 0 ? null : text;
                     return true;
                 }
 
@@ -592,9 +613,28 @@ public static class FieldValueCodec
         ColumnFamilies.ForFieldType(type)
         ?? throw new ArgumentException($"Field type {type} has no column and no value.", nameof(type));
 
-    // Every numeric CLR type, never bool or string. Each conversion is a widening or the decimal-to-double
-    // conversion, so the value is re-typed, not re-parsed.
-    private static bool TryWidenToDouble(object value, out double number)
+    /// <summary>
+    /// Re-types a value as a <see cref="double"/> without parsing text. The supported input types are
+    /// <see cref="double"/>, <see cref="float"/>, <see cref="decimal"/>, <see cref="byte"/>, <see cref="sbyte"/>,
+    /// <see cref="short"/>, <see cref="ushort"/>, <see cref="int"/>, <see cref="uint"/>, <see cref="long"/> and
+    /// <see cref="ulong"/>.
+    /// </summary>
+    /// <remarks>
+    /// A <see cref="double"/> is unchanged; other supported types are widened or use the decimal-to-double
+    /// conversion. The result may be non-finite; callers that require a finite number must check
+    /// <see cref="double.IsFinite(double)"/>.
+    /// This is the one numeric conversion shared by <see cref="ToScalar"/>, <see cref="TryToScalar"/> and
+    /// <c>ValidationMessages.FormatBound</c>, so a number range check that converts its bounds with it
+    /// compares against the same bounds the range message displays.
+    /// </remarks>
+    /// <param name="value">The value to re-type.</param>
+    /// <param name="number">The converted number on success, or zero on failure.</param>
+    /// <returns>
+    /// True for a supported input type; false for every other input, including <c>null</c>, a boolean, a character,
+    /// a string, or other numeric types such as <c>nint</c>, <c>nuint</c>, <c>Half</c>, <c>Int128</c>,
+    /// <c>UInt128</c> and <c>BigInteger</c>.
+    /// </returns>
+    public static bool TryWidenToDouble(object? value, out double number)
     {
         switch (value)
         {

@@ -940,8 +940,9 @@ public sealed class FakeDataStore : IDataStore
             gridFields.Any(field => TextForm(Scalar(field, record)) is { } text
                 && text.Contains(q, StringComparison.OrdinalIgnoreCase));
 
-        // Every criterion must hold: an empty value matches a null value, any other value the value's text
-        // form ignoring case. Criteria arrive validated, so a name that is no data field is a caller defect.
+        // Every criterion must hold: an empty value matches a stored NULL, never a stored empty string, as
+        // with SQL IS NULL. Any other value matches the value's text form ignoring case. Criteria arrive
+        // validated, so a name that is no data field is a caller defect.
         public bool Matches(StoredRecord record, IReadOnlyList<SearchCriterion> criteria) =>
             criteria.All(criterion =>
             {
@@ -950,10 +951,10 @@ public sealed class FakeDataStore : IDataStore
                     throw new ArgumentException("A search criterion names no data field of the form.", nameof(criteria));
                 }
 
-                var scalar = Scalar(field, record);
                 return string.IsNullOrEmpty(criterion.Value)
-                    ? scalar is null
-                    : TextForm(scalar) is { } text && string.Equals(text, criterion.Value, StringComparison.OrdinalIgnoreCase);
+                    ? record.Values.GetValueOrDefault(field.Name) is null
+                    : TextForm(Scalar(field, record)) is { } text
+                        && string.Equals(text, criterion.Value, StringComparison.OrdinalIgnoreCase);
             });
 
         private static object? Scalar(FieldDef field, StoredRecord record) =>

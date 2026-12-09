@@ -307,12 +307,21 @@ public sealed class FieldValueCodecTests
     public void DecodeResultCarriesAValueExactlyWhenItsStatusIsValue()
     {
         var value = DecodeResult.Of((short)3);
-        Assert.Equal(new DecodeResult(DecodeStatus.Value, (short)3), value);
-        Assert.True(value.HasValue);
+        AssertDecodesTo((short)3, value);
+        Assert.Equal(value, DecodeResult.Of((short)3));
 
         AssertStatus(DecodeStatus.Empty, DecodeResult.Empty);
         AssertStatus(DecodeStatus.TypeMismatch, DecodeResult.TypeMismatch);
         AssertStatus(DecodeStatus.NotAnOption, DecodeResult.NotAnOption);
+
+        var defaultResult = default(DecodeResult);
+        var newResult = new DecodeResult();
+        AssertStatus(DecodeStatus.Empty, defaultResult);
+        AssertStatus(DecodeStatus.Empty, newResult);
+        Assert.Equal(DecodeResult.Empty, defaultResult);
+        Assert.Equal(DecodeResult.Empty, newResult);
+        Assert.DoesNotContain(
+            typeof(DecodeResult).GetConstructors(), constructor => constructor.GetParameters().Length > 0);
 
         Assert.Throws<ArgumentNullException>(() => DecodeResult.Of(null!));
         // An int is no column family's CLR type; option indexes are short.
@@ -321,14 +330,29 @@ public sealed class FieldValueCodecTests
 
     // ---- ToScalar: stored values read back as DTO scalars ------------------------------------------------------
 
+    [Theory]
+    [InlineData(FieldType.Text)]
+    [InlineData(FieldType.Multiline)]
+    [InlineData(FieldType.LegalValues)]
+    public void EmptyTextIsNullForStoredAndAssignedValues(FieldType type)
+    {
+        Assert.Null(FieldValueCodec.ToScalar(type, string.Empty));
+
+        Assert.True(FieldValueCodec.TryToScalar(type, string.Empty, out var scalar));
+        Assert.Null(scalar);
+    }
+
     // Reads only re-type the stored value: numbers widen to double, dates drop their time of day and option
     // indexes become int.
     public static TheoryData<FieldType, object, object> StoredValuesAndTheirScalars => new()
     {
         { FieldType.Text, "x", "x" },
         { FieldType.Text, " padded ", " padded " },
+        { FieldType.Text, " ", " " },
         { FieldType.Multiline, "line one\r\nline two", "line one\r\nline two" },
+        { FieldType.Multiline, " ", " " },
         { FieldType.LegalValues, "Yes", "Yes" },
+        { FieldType.LegalValues, " ", " " },
         { FieldType.Number, 98.25, 98.25 },
         { FieldType.Number, 1.5f, 1.5 },
         { FieldType.Number, 2.5m, 2.5 },
@@ -399,8 +423,11 @@ public sealed class FieldValueCodecTests
     public static TheoryData<FieldType, object, object> AssignedValuesThatFit => new()
     {
         { FieldType.Text, "x", "x" },
+        { FieldType.Text, " ", " " },
         { FieldType.LegalValues, "Yes", "Yes" },
+        { FieldType.LegalValues, " ", " " },
         { FieldType.Multiline, " padded ", " padded " },
+        { FieldType.Multiline, " ", " " },
         { FieldType.Number, 98.25, 98.25 },
         { FieldType.Number, 3, 3.0 },
         { FieldType.Number, 2.5m, 2.5 },
@@ -466,6 +493,48 @@ public sealed class FieldValueCodecTests
         Assert.Null(scalar);
     }
 
+    // ---- Numeric CLR conversion ------------------------------------------------------------------------------
+
+    public static TheoryData<object, double> NumericValuesAndTheirDoubles => new()
+    {
+        { 98.25, 98.25 },
+        { 1.5f, 1.5 },
+        { 2.5m, 2.5 },
+        { (byte)3, 3.0 },
+        { (sbyte)-4, -4.0 },
+        { (short)-5, -5.0 },
+        { (ushort)6, 6.0 },
+        { -7, -7.0 },
+        { 8U, 8.0 },
+        { -9L, -9.0 },
+        { 10UL, 10.0 },
+    };
+
+    [Theory]
+    [MemberData(nameof(NumericValuesAndTheirDoubles))]
+    public void TryWidenToDoubleConvertsNumericClrValues(object value, double expected)
+    {
+        Assert.True(FieldValueCodec.TryWidenToDouble(value, out var number));
+        Assert.Equal(expected, number);
+    }
+
+    public static TheoryData<object?> NonNumericValues => new()
+    {
+        null,
+        true,
+        'c',
+        "5",
+        "98.25",
+        new DateTime(2012, 3, 4),
+    };
+
+    [Theory]
+    [MemberData(nameof(NonNumericValues))]
+    public void TryWidenToDoubleRefusesNonNumericClrValues(object? value)
+    {
+        Assert.False(FieldValueCodec.TryWidenToDouble(value, out var number));
+        Assert.Equal(0.0, number);
+    }
 
     // ---- ISO dates --------------------------------------------------------------------------------------------
 
@@ -663,4 +732,3 @@ public sealed class FieldValueCodecTests
         Assert.Null(result.Value);
     }
 }
-

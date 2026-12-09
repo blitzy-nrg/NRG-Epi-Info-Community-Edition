@@ -22,8 +22,6 @@ public sealed class SpaFallbackConstraint : IRouteConstraint
     /// </summary>
     public const string Name = "spaFallback";
 
-    private static readonly string[] ReservedSegments = ["api", "openapi", "health"];
-
     // Both separators, and every leading separator, are honoured because PhysicalFileProvider
     // strips all leading '/' (and '\' on Windows) before resolving a file: "//api/x.txt" or
     // "/\api\x.txt" would otherwise reach a dist file under api/. A single-slash trim on '/' only
@@ -36,7 +34,15 @@ public sealed class SpaFallbackConstraint : IRouteConstraint
     /// <c>/HEALTH</c> are reserved, <c>/</c>, <c>/apix</c> and <c>/forms/2</c> are not.
     /// </summary>
     /// <param name="path">A request path, as in <c>HttpRequest.Path</c>.</param>
-    public static bool IsReserved(PathString path) => HasReservedFirstSegment(path.Value);
+    public static bool IsReserved(PathString path) => ClassifyFirstSegment(path) != ReservedPathSegment.None;
+
+    /// <summary>
+    /// Classifies the first segment ignoring case. All leading slashes and backslashes are skipped,
+    /// and either separator ends the segment.
+    /// </summary>
+    /// <param name="path">A request path, as in <c>HttpRequest.Path</c>.</param>
+    /// <returns>The reserved segment or <see cref="ReservedPathSegment.None"/>.</returns>
+    public static ReservedPathSegment ClassifyFirstSegment(PathString path) => ClassifyFirstSegment(path.Value.AsSpan());
 
     /// <inheritdoc />
     public bool Match(
@@ -49,9 +55,8 @@ public sealed class SpaFallbackConstraint : IRouteConstraint
         ArgumentNullException.ThrowIfNull(routeKey);
         ArgumentNullException.ThrowIfNull(values);
 
-        // The fallback is a GET/HEAD candidate at the lowest order for every path, reserved ones
-        // included; rejecting it here is what leaves "/api/nope" to the status branch's 404 instead
-        // of index.html.
+        // The matcher policy keeps the fallback out of reserved requests' candidates. This check
+        // also enforces the reserved-path rule when the constraint is evaluated on its own.
         if (httpContext is not null && IsReserved(httpContext.Request.Path))
         {
             return false;
@@ -72,7 +77,7 @@ public sealed class SpaFallbackConstraint : IRouteConstraint
 
         // The route value is checked as well as the request path, so URL generation and a match
         // without an HttpContext follow the same rule.
-        if (HasReservedFirstSegment(value))
+        if (ClassifyFirstSegment(value.AsSpan()) != ReservedPathSegment.None)
         {
             return false;
         }
@@ -80,21 +85,28 @@ public sealed class SpaFallbackConstraint : IRouteConstraint
         return !LastSegmentHasExtension(value);
     }
 
-    private static bool HasReservedFirstSegment(ReadOnlySpan<char> path)
+    private static ReservedPathSegment ClassifyFirstSegment(ReadOnlySpan<char> path)
     {
         var rest = path.TrimStart(Separators);
         var end = rest.IndexOfAny(Separators);
         var first = end < 0 ? rest : rest[..end];
 
-        foreach (var reserved in ReservedSegments)
+        if (first.Equals("api", StringComparison.OrdinalIgnoreCase))
         {
-            if (first.Equals(reserved, StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
+            return ReservedPathSegment.Api;
         }
 
-        return false;
+        if (first.Equals("openapi", StringComparison.OrdinalIgnoreCase))
+        {
+            return ReservedPathSegment.OpenApi;
+        }
+
+        if (first.Equals("health", StringComparison.OrdinalIgnoreCase))
+        {
+            return ReservedPathSegment.Health;
+        }
+
+        return ReservedPathSegment.None;
     }
 
     private static bool LastSegmentHasExtension(ReadOnlySpan<char> value)
@@ -103,4 +115,20 @@ public sealed class SpaFallbackConstraint : IRouteConstraint
         var lastSegment = lastSeparator < 0 ? value : value[(lastSeparator + 1)..];
         return Path.HasExtension(lastSegment);
     }
+}
+
+/// <summary>The reserved server segment, if any, at the start of a request path.</summary>
+public enum ReservedPathSegment
+{
+    /// <summary>No reserved first segment.</summary>
+    None,
+
+    /// <summary>The <c>api</c> segment.</summary>
+    Api,
+
+    /// <summary>The <c>openapi</c> segment.</summary>
+    OpenApi,
+
+    /// <summary>The <c>health</c> segment.</summary>
+    Health,
 }

@@ -1,4 +1,5 @@
 using System.Text;
+using EpiInfo.Api.Hosting;
 using EpiInfo.Domain.Exceptions;
 using Microsoft.Data.SqlClient;
 
@@ -47,13 +48,13 @@ namespace EpiInfo.Api.Errors;
 /// </item>
 /// </list>
 /// <para>
-/// Body-less statuses, when the response has not started, has no <c>Content-Length</c> and no
-/// <c>Content-Type</c>, and the path is not <c>/health</c>:
+/// Body-less statuses, when the response has not started, its <c>Content-Length</c> is unset or zero,
+/// it has no <c>Content-Type</c>, and the path is not <c>/health</c>:
 /// </para>
 /// <list type="table">
 /// <listheader><term>Status</term><description>Response</description></listheader>
 /// <item>
-/// <term>404 on a path whose first segment is <c>api</c> or <c>openapi</c></term>
+/// <term>404 on a path classified as <c>api</c> or <c>openapi</c> by the shared reserved-path rule</term>
 /// <description>404 <c>not_found</c>; any other 404, such as a client route, is left untouched.</description>
 /// </item>
 /// <item>
@@ -68,11 +69,13 @@ namespace EpiInfo.Api.Errors;
 /// </item>
 /// </list>
 /// <para>
-/// No exception escapes, so the developer exception page that <c>WebApplication</c> adds in Development never
-/// renders. No log entry or body carries an exception message, SQL text, connection-string content, a request
-/// value or the raw path (which holds record ids): entries hold exception type names, stack frames, SQL Server's
-/// error number and class, the request method and the matched route template. Provider messages can quote
-/// statement text, object names and values, which is why legacy, copying them into its own exception, leaked.
+/// Failure-path logging is best-effort and never changes the response. The middleware contains secondary
+/// failures: it writes a fixed 500 problem before the response starts, or aborts the connection if it has
+/// started or the problem cannot be written. The Development exception page never renders. No log entry or
+/// body carries an exception message, SQL text, connection-string content, a request value or the raw path
+/// (which holds record ids): entries hold exception type names, stack frames, SQL Server's error number and
+/// class, the request method and the matched route template. Provider messages can quote statement text, object
+/// names and values, which is why legacy, copying them into its own exception, leaked.
 /// </para>
 /// <para>
 /// <c>/health</c> gets no special case in the exception branch: its endpoint catches every failure itself and
@@ -112,23 +115,47 @@ public sealed partial class ExceptionMappingMiddleware(RequestDelegate next, ILo
     {
         ArgumentNullException.ThrowIfNull(context);
 
-        Exception? failure = null;
         try
         {
-            await next(context);
-        }
-        catch (Exception ex)
-        {
-            failure = ex;
-        }
+            try
+            {
+                await next(context);
+            }
+            catch (Exception failure)
+            {
+                await HandleExceptionAsync(context, failure);
+                return;
+            }
 
-        if (failure is not null)
-        {
-            await HandleExceptionAsync(context, failure);
-            return;
+            await MapEmptyStatusAsync(context);
         }
+        catch (Exception)
+        {
+            await HandleSecondaryFailureAsync(context);
+        }
+    }
 
-        await MapEmptyStatusAsync(context);
+    private async Task HandleSecondaryFailureAsync(HttpContext context)
+    {
+        try
+        {
+            if (context.Response.HasStarted)
+            {
+                AbortSafely(context);
+                return;
+            }
+
+            await WriteProblemAsync(
+                context,
+                ApiProblem.Create(StatusCodes.Status500InternalServerError, ProblemCodes.InternalError),
+                outcomeUnknown: false,
+                clearFirst: true);
+        }
+        catch (Exception)
+        {
+            // The fallback itself could not be prepared. Never forward the failure to the host.
+            AbortSafely(context);
+        }
     }
 
     private async Task HandleExceptionAsync(HttpContext context, Exception ex)
@@ -138,18 +165,18 @@ public sealed partial class ExceptionMappingMiddleware(RequestDelegate next, ILo
 
         if (IsClientGone(context, ex))
         {
-            LogClientAborted(logger, method, route, TypeNameOf(ex));
+            TryLog(() => LogClientAborted(logger, method, route, TypeNameOf(ex)));
             return;
         }
 
         (ApiProblem problem, FailureKind kind, bool outcomeUnknown) = Map(ex);
-        LogFailure(method, route, ex, problem, kind, outcomeUnknown);
+        TryLog(() => LogFailure(method, route, ex, problem, kind, outcomeUnknown));
 
         if (context.Response.HasStarted)
         {
             // Status and headers are already on the wire, so no problem body can follow them.
-            LogResponseStarted(logger, method, route, problem.Status, problem.Code);
-            context.Abort();
+            TryLog(() => LogResponseStarted(logger, method, route, problem.Status, problem.Code));
+            AbortSafely(context);
             return;
         }
 
@@ -162,7 +189,7 @@ public sealed partial class ExceptionMappingMiddleware(RequestDelegate next, ILo
     {
         HttpResponse response = context.Response;
         if (response.HasStarted
-            || response.ContentLength is not null
+            || response.ContentLength > 0
             || !string.IsNullOrEmpty(response.ContentType)
             || IsHealthPath(context.Request.Path))
         {
@@ -207,16 +234,45 @@ public sealed partial class ExceptionMappingMiddleware(RequestDelegate next, ILo
         }
         catch (Exception writeFailure)
         {
-            // A client that left mid-write is routine; any other write failure is a defect worth an Error.
-            LogLevel level = context.RequestAborted.IsCancellationRequested ? LogLevel.Debug : LogLevel.Error;
-            LogWriteFailed(
-                logger,
-                level,
-                problem.Status,
-                context.Request.Method,
-                RouteTemplateOf(context),
-                TypeNameOf(writeFailure));
+            TryLog(() =>
+            {
+                // A client that left mid-write is routine; any other write failure is a defect worth an Error.
+                LogLevel level = context.RequestAborted.IsCancellationRequested ? LogLevel.Debug : LogLevel.Error;
+                LogWriteFailed(
+                    logger,
+                    level,
+                    problem.Status,
+                    context.Request.Method,
+                    RouteTemplateOf(context),
+                    TypeNameOf(writeFailure));
+            });
+            AbortSafely(context);
+        }
+    }
+
+    private static void TryLog(Action log)
+    {
+        try
+        {
+            log();
+        }
+        catch (Exception)
+        {
+            // Provider failures can contain request data and must not interfere with handling the original error.
+            return;
+        }
+    }
+
+    private static void AbortSafely(HttpContext context)
+    {
+        try
+        {
             context.Abort();
+        }
+        catch (Exception)
+        {
+            // There is no response left to write, and a transport failure must not reach the host's logger.
+            return;
         }
     }
 
@@ -344,24 +400,11 @@ public sealed partial class ExceptionMappingMiddleware(RequestDelegate next, ILo
     }
 
     /// <summary>
-    /// True when the first segment of <paramref name="path"/> is <c>api</c> or <c>openapi</c>, ignoring case:
-    /// the paths whose every error answer is a problem body. <c>health</c> is deliberately not among them.
+    /// True when hosting classifies the first segment of <paramref name="path"/> as <c>api</c> or
+    /// <c>openapi</c>. A <c>health</c> segment is reserved for hosting but is not a problem segment.
     /// </summary>
-    private static bool HasProblemSegment(PathString path)
-    {
-        ReadOnlySpan<char> value = path.Value;
-        if (value.IsEmpty || value[0] != '/')
-        {
-            return false;
-        }
-
-        value = value[1..];
-        int slash = value.IndexOf('/');
-        ReadOnlySpan<char> first = slash < 0 ? value : value[..slash];
-
-        return first.Equals("api", StringComparison.OrdinalIgnoreCase)
-            || first.Equals("openapi", StringComparison.OrdinalIgnoreCase);
-    }
+    private static bool HasProblemSegment(PathString path) =>
+        SpaFallbackConstraint.ClassifyFirstSegment(path) is ReservedPathSegment.Api or ReservedPathSegment.OpenApi;
 
     private static string TypeNameOf(Exception ex)
     {
@@ -507,4 +550,3 @@ public sealed partial class ExceptionMappingMiddleware(RequestDelegate next, ILo
         string? route,
         string exceptionType);
 }
-

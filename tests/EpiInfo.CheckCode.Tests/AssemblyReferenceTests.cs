@@ -65,8 +65,8 @@ public sealed class AssemblyReferenceTests
         AssertReports(
             violations,
             ReferenceViolationKind.Namespace,
-            name => IsSameOrChildNamespace(name, "System.Net"),
-            "a type reference in System.Net or one of its sub-namespaces");
+            name => string.Equals(name, "System.Net", StringComparison.Ordinal),
+            "a type reference in the System.Net namespace");
     }
 
     [Fact]
@@ -85,12 +85,13 @@ public sealed class AssemblyReferenceTests
         AssertReports(
             violations,
             ReferenceViolationKind.Namespace,
-            name => IsSameOrChildNamespace(name, "Xunit"),
-            "a type reference in Xunit or one of its sub-namespaces");
+            name => string.Equals(name, "Xunit", StringComparison.Ordinal),
+            "a type reference in the Xunit namespace");
     }
 
     private static string CheckCodeAssemblyPath()
     {
+        // ReferenceScanner uses Coverlet's MVID-verified original backup when this assembly is instrumented.
         string path = typeof(ICheckCodeInterpreter).Assembly.Location;
         AssertAssemblyFileExists(path, "EpiInfo.CheckCode");
         return path;

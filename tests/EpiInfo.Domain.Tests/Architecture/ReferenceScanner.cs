@@ -42,7 +42,8 @@ internal static class ReferenceScanner
 {
     private const string AssemblyReason = "not in Microsoft.NETCore.App";
 
-    private static readonly Lazy<IReadOnlyCollection<string>> RuntimeAssemblies = new(LoadRuntimeAssemblyNames);
+    private static readonly Lazy<IReadOnlyCollection<string>> RuntimeAssemblies =
+        new(() => LoadRuntimeAssemblyNames(RuntimeEnvironment.GetRuntimeDirectory()));
 
     /// <summary>Namespaces a scanned assembly may reference types from, matched exactly and ordinally.</summary>
     public static IReadOnlyList<string> AllowedNamespaces { get; } =
@@ -97,9 +98,10 @@ internal static class ReferenceScanner
     ];
 
     /// <summary>
-    /// File names, without extension, of every assembly in the running <c>Microsoft.NETCore.App</c> directory,
-    /// compared ignoring case. ASP.NET Core, <c>Microsoft.Extensions</c>, xunit and NuGet assemblies are not in it.
+    /// File names, without extension, of the DLLs in the directory returned by
+    /// <see cref="RuntimeEnvironment.GetRuntimeDirectory"/>, compared ignoring case.
     /// </summary>
+    /// <exception cref="InvalidOperationException">The runtime directory has no usable assembly inventory.</exception>
     public static IReadOnlyCollection<string> RuntimeAssemblyNames => RuntimeAssemblies.Value;
 
     /// <summary>True when <paramref name="ns"/> starts, ordinally, with a barred namespace family.</summary>
@@ -295,32 +297,34 @@ internal static class ReferenceScanner
         return (ns, ns.Length == 0 ? fullName : ns + "." + fullName);
     }
 
-    private static IReadOnlyCollection<string> LoadRuntimeAssemblyNames()
+    /// <summary>Loads assembly names only from the top-level DLLs in the specified runtime directory.</summary>
+    /// <exception cref="InvalidOperationException">The directory cannot supply a runtime assembly inventory.</exception>
+    internal static IReadOnlyCollection<string> LoadRuntimeAssemblyNames(string? runtimeDirectory)
     {
-        string runtimeDirectory = RuntimeEnvironment.GetRuntimeDirectory();
-        string[] assemblies = ListAssemblies(runtimeDirectory);
-        string? fallbackDirectory = null;
-        if (assemblies.Length == 0)
+        string message = "No Microsoft.NETCore.App assembly inventory containing System.Private.CoreLib.dll "
+            + $"was found in '{runtimeDirectory ?? "<null>"}'; assembly references cannot be judged.";
+        if (string.IsNullOrWhiteSpace(runtimeDirectory))
         {
-            fallbackDirectory = Path.GetDirectoryName(typeof(object).Assembly.Location);
-            assemblies = ListAssemblies(fallbackDirectory);
+            throw new InvalidOperationException(message);
         }
 
-        // An empty set would report every reference; failing here names the real cause instead.
-        if (assemblies.Length == 0)
+        HashSet<string> assemblyNames;
+        try
         {
-            throw new InvalidOperationException(
-                $"No Microsoft.NETCore.App assemblies were found in '{runtimeDirectory}' " +
-                $"or '{fallbackDirectory ?? "(no location)"}'.");
+            assemblyNames = Directory.EnumerateFiles(runtimeDirectory, "*.dll", SearchOption.TopDirectoryOnly)
+                .Select(path => Path.GetFileNameWithoutExtension(path))
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            throw new InvalidOperationException(message, exception);
         }
 
-        return new HashSet<string>(
-            assemblies.Select(path => Path.GetFileNameWithoutExtension(path)),
-            StringComparer.OrdinalIgnoreCase);
+        if (!assemblyNames.Contains("System.Private.CoreLib"))
+        {
+            throw new InvalidOperationException(message);
+        }
+
+        return assemblyNames;
     }
-
-    private static string[] ListAssemblies(string? directory) =>
-        string.IsNullOrEmpty(directory) || !Directory.Exists(directory)
-            ? []
-            : Directory.GetFiles(directory, "*.dll", SearchOption.TopDirectoryOnly);
 }

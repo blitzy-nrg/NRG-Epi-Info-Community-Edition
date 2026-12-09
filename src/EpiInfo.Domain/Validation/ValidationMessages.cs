@@ -224,8 +224,10 @@ public static class ValidationMessages
     /// <list type="bullet">
     /// <item><description>A null bound gives an empty string.</description></item>
     /// <item><description>
-    /// A number field's bound is written as its canonical decimal, with a leading <c>-</c> for a negative bound
-    /// because the canonical decimal carries no sign: <c>0</c>, <c>120</c>, <c>80</c>, <c>110</c>.
+    /// A number bound of a type accepted by <see cref="FieldValueCodec.TryWidenToDouble"/> (the definition carries
+    /// a boxed <see cref="double"/>) is written as its canonical decimal, with a leading <c>-</c> for a negative
+    /// bound because the canonical decimal carries no sign: <c>0</c>, <c>120</c>, <c>80</c>, <c>110</c>. A string,
+    /// boolean or character bound on a number field is not a number and gives an empty string.
     /// </description></item>
     /// <item><description>
     /// A date field's bound, a <c>YYYY-MM-DD</c> string or a <see cref="DateTime"/>, is written with the field's
@@ -263,32 +265,12 @@ public static class ValidationMessages
 
     private static string FormatNumberBound(object bound)
     {
-        if (!TryToDouble(bound, out var number) || !double.IsFinite(number))
+        if (!FieldValueCodec.TryWidenToDouble(bound, out var number) || !double.IsFinite(number))
         {
             return string.Empty;
         }
 
         return (number < 0 ? "-" : string.Empty) + FieldValueCodec.CanonicalDecimal(Math.Abs(number));
-    }
-
-    // Only numeric CLR types and numeric text convert: a boolean or a character is IConvertible as well, but is
-    // not a number bound.
-    private static bool TryToDouble(object bound, out double number)
-    {
-        switch (bound)
-        {
-            case double value:
-                number = value;
-                return true;
-            case float or decimal or byte or sbyte or short or ushort or int or uint or long or ulong:
-                number = Convert.ToDouble(bound, CultureInfo.InvariantCulture);
-                return true;
-            case string text:
-                return double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out number);
-            default:
-                number = 0;
-                return false;
-        }
     }
 
     private static string FormatDateBound(object bound, string? pattern)

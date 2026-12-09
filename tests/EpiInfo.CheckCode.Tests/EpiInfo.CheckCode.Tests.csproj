@@ -18,8 +18,8 @@
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
       <PrivateAssets>all</PrivateAssets>
     </PackageReference>
-    <!-- Report-only line coverage. A coverage run instruments bin/EpiInfo.CheckCode.dll in place and injects
-         a tracker that references System.IO, so a compiled-reference scan of that copy sees those references. -->
+    <!-- Report-only line coverage. ReferenceScanner uses Coverlet's MVID-verified original backup,
+         so the guard scans uninstrumented metadata with or without coverage. -->
     <PackageReference Include="coverlet.collector">
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
       <PrivateAssets>all</PrivateAssets>

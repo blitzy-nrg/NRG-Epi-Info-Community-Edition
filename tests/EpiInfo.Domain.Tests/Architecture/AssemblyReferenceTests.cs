@@ -31,6 +31,7 @@ public sealed class AssemblyReferenceTests
     public void DomainReferencesOnlyTheCoreRuntimeAndAllowedNamespaces()
     {
         // global:: keeps the enclosing EpiInfo.Domain.Tests namespace from shadowing the domain assembly's type.
+        // ReferenceScanner uses Coverlet's MVID-verified original backup when this assembly is instrumented.
         string path = typeof(global::EpiInfo.Domain.IDataStore).Assembly.Location;
         AssertAssemblyFileExists(path, "EpiInfo.Domain");
 
@@ -56,8 +57,8 @@ public sealed class AssemblyReferenceTests
         AssertReports(
             violations,
             ReferenceViolationKind.Namespace,
-            name => name.StartsWith("System.Net", StringComparison.Ordinal),
-            "a type reference in a System.Net namespace");
+            name => string.Equals(name, "System.Net", StringComparison.Ordinal),
+            "a type reference in the System.Net namespace");
     }
 
     [Fact]
@@ -103,6 +104,40 @@ public sealed class AssemblyReferenceTests
             "These namespaces must be barred by the families ("
             + string.Join(", ", ReferenceScanner.BarredNamespaceFamilies) + "), but are not: "
             + string.Join(", ", notBarred));
+    }
+
+    [Fact]
+    public void RuntimeAssemblyNamesMatchTheRuntimeDirectory()
+    {
+        string runtimeDirectory = System.Runtime.InteropServices.RuntimeEnvironment.GetRuntimeDirectory();
+        var expected = Directory.GetFiles(runtimeDirectory, "*.dll", SearchOption.TopDirectoryOnly)
+            .Select(path => Path.GetFileNameWithoutExtension(path))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var runtimeAssemblyNames = ReferenceScanner.RuntimeAssemblyNames;
+
+        Assert.Equal(expected, runtimeAssemblyNames.ToHashSet(StringComparer.OrdinalIgnoreCase));
+        Assert.Contains("System.Private.CoreLib", runtimeAssemblyNames, StringComparer.OrdinalIgnoreCase);
+        Assert.Contains("System.Runtime", runtimeAssemblyNames, StringComparer.OrdinalIgnoreCase);
+    }
+
+    public static TheoryData<string?> InvalidRuntimeDirectories => new()
+    {
+        null,
+        "",
+        " ",
+        Path.Combine(AppContext.BaseDirectory, ".__missing_runtime_inventory__"),
+        AppContext.BaseDirectory,
+    };
+
+    [Theory]
+    [MemberData(nameof(InvalidRuntimeDirectories))]
+    public void RuntimeInventoryCannotBeJudgedWithoutCoreLib(string? runtimeDirectory)
+    {
+        var exception = Assert.Throws<InvalidOperationException>(
+            () => ReferenceScanner.LoadRuntimeAssemblyNames(runtimeDirectory));
+
+        Assert.Contains($"'{runtimeDirectory ?? "<null>"}'", exception.Message, StringComparison.Ordinal);
+        Assert.Contains("assembly references cannot be judged", exception.Message, StringComparison.Ordinal);
     }
 
     private static void AssertAssemblyFileExists(string path, string assemblyName) =>

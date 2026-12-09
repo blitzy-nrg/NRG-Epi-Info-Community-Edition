@@ -3,6 +3,7 @@ using System.Collections.ObjectModel;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using EpiInfo.Api.Http;
+using EpiInfo.Domain.Exceptions;
 using EpiInfo.Domain.Validation;
 using Microsoft.AspNetCore.WebUtilities;
 
@@ -13,8 +14,8 @@ namespace EpiInfo.Api.Errors;
 /// <c>detail</c> sentence each one carries.
 /// </summary>
 /// <remarks>
-/// The catalog is the only source of a problem's <c>detail</c>. Each sentence is fixed text chosen by code, in
-/// every environment, so no detail can carry SQL text, connection-string content, a stack trace, an object
+/// The catalog is the only source of a problem's default <c>detail</c>. Each sentence is fixed text chosen by
+/// code in every environment, so no detail can carry SQL text, connection-string content, a stack trace, an object
 /// name, a field name or a field value. The validation codes alias <see cref="OutcomeCodes"/>, so the Domain
 /// validators and the API share one spelling.
 /// </remarks>
@@ -74,11 +75,12 @@ public static class ProblemCodes
     public const string PermissionDenied = "permission_denied";
 
     /// <summary>
-    /// The <c>detail</c> of a <see cref="DatabaseUnavailable"/> problem whose commit was not confirmed, so the
-    /// save may or may not have been applied. It replaces the catalog detail only in that case.
+    /// Replaces the default <c>detail</c> of a <see cref="DatabaseUnavailable"/> problem only for an unconfirmed
+    /// commit. The response uses the Domain exception's fixed
+    /// <see cref="DataStoreUnavailableException.OutcomeUnknownMessage"/> constant, never an exception instance's
+    /// <see cref="Exception.Message"/>.
     /// </summary>
-    public const string OutcomeUnknownDetail =
-        "The database did not confirm the save; reload the record before saving again.";
+    public const string OutcomeUnknownDetail = DataStoreUnavailableException.OutcomeUnknownMessage;
 
     private static readonly FrozenDictionary<string, (int Status, string Detail)> Catalog =
         new Dictionary<string, (int Status, string Detail)>(StringComparer.Ordinal)

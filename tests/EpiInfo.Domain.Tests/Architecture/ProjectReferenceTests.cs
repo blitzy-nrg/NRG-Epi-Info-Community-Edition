@@ -1,8 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Xml.Linq;
 using Xunit;
@@ -101,6 +103,17 @@ internal static class ProjectFileChecker
     private static readonly string[] BarredPrefixes = ["System.Windows.Forms", "System.Drawing", "Epi."];
     private static readonly string[] BarredNames = ["EpiInfo.Plugin", "GoldParserEngine", "CalithaLib"];
     private static readonly string[] StrippedExtensions = [".dll", ".exe", ".csproj", ".vbproj", ".nupkg"];
+    private static readonly string[] GuardedProperties =
+        ["TargetFramework", "Nullable", "WarningsAsErrors", "ImplicitUsings", "WarningsNotAsErrors", "NoWarn", "WarningLevel"];
+
+    // The C# compiler's nullable warning group for the pinned SDK.
+    private static readonly HashSet<int> NullableWarningIds =
+    [
+        8597, 8600, 8601, 8602, 8603, 8604, 8605, 8607, 8608, 8609, 8610, 8611, 8612, 8613,
+        8614, 8615, 8616, 8617, 8618, 8619, 8620, 8621, 8622, 8624, 8625, 8629, 8631, 8633,
+        8634, 8643, 8644, 8645, 8655, 8667, 8670, 8714, 8762, 8763, 8764, 8765, 8766, 8767,
+        8768, 8769, 8770, 8774, 8775, 8776, 8777, 8819, 8824, 8825, 8847, 9158, 9159, 9264,
+    ];
 
     /// <summary>Returns every violation as <c>"&lt;relativePath&gt;: &lt;description&gt;"</c>, or an empty list.</summary>
     public static IReadOnlyList<string> Check(string relativePath, XDocument project, ProjectRule rule, string repositoryRoot)
@@ -175,7 +188,7 @@ internal static class ProjectFileChecker
                     {
                         descriptions.Add($"ProjectReference '{value}' cannot be resolved (it uses an MSBuild property)");
                     }
-                    else if (!allowedProjects.Contains(Resolve(projectDirectory, value), StringComparer.OrdinalIgnoreCase))
+                    else if (!allowedProjects.Contains(Resolve(projectDirectory, value), StringComparer.Ordinal))
                     {
                         descriptions.Add($"ProjectReference '{value}' is outside the allowed row");
                     }
@@ -218,70 +231,150 @@ internal static class ProjectFileChecker
 
     private static void CheckProperties(XElement root, List<string> descriptions)
     {
-        var properties = root.Descendants()
-            .Where(element => element.Parent is { } parent && Is(parent, "PropertyGroup"))
-            .Select(element => (Element: element, Value: element.Value.Trim()))
-            .ToList();
-
-        foreach (var (element, value) in properties)
+        var effective = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var element in root.Descendants())
         {
-            if ((Is(element, "UseWindowsForms") || Is(element, "UseWPF"))
-                && !string.Equals(value, "false", StringComparison.OrdinalIgnoreCase))
+            if (Is(element, "Import"))
             {
-                descriptions.Add($"{element.Name.LocalName} is '{value}' (Windows desktop UI frameworks are not allowed)");
+                if (element.Attribute("Sdk") is null)
+                {
+                    descriptions.Add($"Import '{element.Attribute("Project")?.Value}' is not an SDK import; its properties cannot be checked");
+                }
+
+                continue;
+            }
+
+            if (element.Parent is not { } parent || !Is(parent, "PropertyGroup"))
+            {
+                continue;
+            }
+
+            var name = element.Name.LocalName;
+            var value = element.Value.Trim();
+            if (Is(element, "UseWindowsForms") || Is(element, "UseWPF"))
+            {
+                descriptions.Add($"{name} is declared ('{value}'); Windows desktop UI frameworks are not allowed");
             }
             else if (Is(element, "TargetFrameworks"))
             {
                 descriptions.Add($"TargetFrameworks '{value}' is not allowed (set TargetFramework to {AllowedTargetFramework})");
             }
+            else if (GuardedProperties.Contains(name, StringComparer.OrdinalIgnoreCase))
+            {
+                if (HasConditionalScope(element))
+                {
+                    descriptions.Add($"{name} is set under a condition or in a Target; set it unconditionally");
+                    continue;
+                }
+
+                // Assignments replace the previous value unless they explicitly refer to it.
+                var previous = effective.GetValueOrDefault(name) ?? string.Empty;
+                var expanded = value.Replace($"$({name})", previous, StringComparison.OrdinalIgnoreCase).Trim();
+                if (expanded.Contains("$(", StringComparison.Ordinal))
+                {
+                    descriptions.Add($"{name} '{value}' cannot be resolved (it uses another MSBuild property or expression)");
+                    continue;
+                }
+
+                effective[name] = expanded;
+            }
         }
 
-        var targetFrameworks = ValuesOf(properties, "TargetFramework");
-        if (targetFrameworks.Count == 0)
-        {
-            descriptions.Add($"declares no TargetFramework (expected {AllowedTargetFramework})");
-        }
+        CheckPropertyValue(effective, "TargetFramework", AllowedTargetFramework, descriptions);
+        CheckPropertyValue(effective, "Nullable", "enable", descriptions);
+        CheckPropertyValue(effective, "ImplicitUsings", "enable", descriptions);
 
-        foreach (var value in targetFrameworks.Where(
-            value => !string.Equals(value, AllowedTargetFramework, StringComparison.OrdinalIgnoreCase)))
-        {
-            descriptions.Add($"TargetFramework '{value}' is not allowed (expected {AllowedTargetFramework})");
-        }
-
-        var nullable = ValuesOf(properties, "Nullable");
-        if (nullable.Count == 0)
-        {
-            descriptions.Add("declares no Nullable (expected enable)");
-        }
-
-        foreach (var value in nullable.Where(value => !string.Equals(value, "enable", StringComparison.OrdinalIgnoreCase)))
-        {
-            descriptions.Add($"Nullable '{value}' is not allowed (expected enable)");
-        }
-
-        var nullableWarningsFail = ValuesOf(properties, "WarningsAsErrors")
-            .SelectMany(SplitList)
-            .Contains("nullable", StringComparer.OrdinalIgnoreCase);
-        if (!nullableWarningsFail)
+        if (!effective.TryGetValue("WarningsAsErrors", out var warningsAsErrors))
         {
             descriptions.Add("declares no WarningsAsErrors that includes nullable");
         }
+        else if (!SplitWarningList(warningsAsErrors).Any(IsNullableWarningGroup))
+        {
+            descriptions.Add($"WarningsAsErrors '{warningsAsErrors}' does not include nullable");
+        }
+
+        CheckWarningOverrides(effective, "WarningsNotAsErrors", "demotes", descriptions);
+        CheckWarningOverrides(effective, "NoWarn", "suppresses", descriptions);
+
+        if (effective.TryGetValue("WarningLevel", out var warningLevel)
+            && int.TryParse(warningLevel, NumberStyles.Integer, CultureInfo.InvariantCulture, out var level)
+            && level == 0)
+        {
+            descriptions.Add($"WarningLevel '{warningLevel}' disables compiler warnings; nullable warnings must be errors");
+        }
     }
 
-    private static List<string> ValuesOf(IEnumerable<(XElement Element, string Value)> properties, string name) =>
-        properties.Where(property => Is(property.Element, name)).Select(property => property.Value).ToList();
+    private static bool HasConditionalScope(XElement element) =>
+        element.AncestorsAndSelf().Any(ancestor => ancestor.Attribute("Condition") is not null
+            || Is(ancestor, "Choose") || Is(ancestor, "When") || Is(ancestor, "Otherwise") || Is(ancestor, "Target"));
+
+    private static void CheckPropertyValue(
+        IReadOnlyDictionary<string, string> effective, string name, string expected, List<string> descriptions)
+    {
+        if (!effective.TryGetValue(name, out var value))
+        {
+            descriptions.Add($"declares no {name} (expected {expected})");
+        }
+        else if (!string.Equals(value, expected, StringComparison.OrdinalIgnoreCase))
+        {
+            descriptions.Add($"{name} '{value}' is not allowed (expected {expected})");
+        }
+    }
+
+    private static void CheckWarningOverrides(
+        IReadOnlyDictionary<string, string> effective, string name, string action, List<string> descriptions)
+    {
+        if (!effective.TryGetValue(name, out var value))
+        {
+            return;
+        }
+
+        foreach (var token in SplitWarningList(value))
+        {
+            if (IsNullableWarningGroup(token))
+            {
+                descriptions.Add($"{name} '{value}' includes {token}; nullable warnings must be errors");
+                continue;
+            }
+
+            var hasPrefix = token.StartsWith("CS", StringComparison.OrdinalIgnoreCase);
+            var digits = token.AsSpan(hasPrefix ? 2 : 0);
+            var numberStyle = hasPrefix ? NumberStyles.None : NumberStyles.AllowLeadingSign;
+            if (int.TryParse(digits, numberStyle, CultureInfo.InvariantCulture, out var id) && NullableWarningIds.Contains(id))
+            {
+                var code = "CS" + id.ToString(CultureInfo.InvariantCulture);
+                var warning = string.Equals(token, code, StringComparison.Ordinal) ? code : $"{code} (token '{token}')";
+                descriptions.Add($"{name} '{value}' {action} nullable warning {warning}; nullable warnings must be errors");
+            }
+        }
+    }
+
+    private static string[] SplitWarningList(string value) =>
+        value.Split([';', ','], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
+    private static bool IsNullableWarningGroup(string token) =>
+        string.Equals(token, "nullable", StringComparison.OrdinalIgnoreCase);
 
     private static string? FindBarredComponent(string value)
     {
+        // A grammar filename may contain commas; check the path before parsing an assembly display name.
+        value = value.Trim();
+        if (value.EndsWith(".cgt", StringComparison.OrdinalIgnoreCase))
+        {
+            return value;
+        }
+
+        var grammarSegment = value.Split(PathSeparators, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .FirstOrDefault(segment => segment.EndsWith(".cgt", StringComparison.OrdinalIgnoreCase));
+        if (grammarSegment is not null)
+        {
+            return grammarSegment;
+        }
+
         // The assembly name is the text before the first ',' of "CalithaLib, Version=1.13..., PublicKeyToken=...".
         var assemblyName = value.Split(',', 2)[0];
         foreach (var segment in assemblyName.Split(PathSeparators, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
-            if (segment.EndsWith(".cgt", StringComparison.OrdinalIgnoreCase))
-            {
-                return segment;
-            }
-
             var extension = StrippedExtensions.FirstOrDefault(
                 candidate => segment.Length > candidate.Length && segment.EndsWith(candidate, StringComparison.OrdinalIgnoreCase));
             var stem = extension is null ? segment : segment[..^extension.Length];
@@ -355,6 +448,76 @@ internal static class AssetsChecker
     }
 }
 
+/// <summary>Checks the project declarations of a solution against its expected project paths.</summary>
+internal static class SolutionChecker
+{
+    private const string FolderType = "{2150E333-8FDC-42A3-9474-1A3956D46DE8}";
+    private const string GuidPattern = @"\{[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}\}";
+
+    // The quoted fields may contain commas; only commas outside the quotes separate fields.
+    private static readonly Regex ProjectDeclaration = new(
+        $$"""\AProject\("(?<type>{{GuidPattern}})"\)\s*=\s*"(?<name>[^"]+)"\s*,\s*"(?<path>[^"]+)"\s*,\s*"{{GuidPattern}}"\s*\z""",
+        RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
+
+    /// <summary>Returns every invalid, unexpected, duplicate or missing declaration, or an empty list.</summary>
+    /// <param name="solutionLines">The lines of the solution, supplied without reading a file.</param>
+    /// <param name="expectedPaths">The expected project paths, repository-relative with <c>/</c> separators.</param>
+    public static IReadOnlyList<string> Check(IEnumerable<string> solutionLines, IReadOnlyList<string> expectedPaths)
+    {
+        var expected = expectedPaths.ToHashSet(StringComparer.Ordinal);
+        var listed = new Dictionary<string, int>(StringComparer.Ordinal);
+        var messages = new List<string>();
+        foreach (var line in solutionLines)
+        {
+            var declaration = line.TrimStart();
+            if (!declaration.StartsWith("Project(", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            var match = ProjectDeclaration.Match(declaration);
+            if (!match.Success)
+            {
+                messages.Add($"Malformed project declaration: {declaration}");
+                continue;
+            }
+
+            var type = match.Groups["type"].Value;
+            if (string.Equals(type, FolderType, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            var path = match.Groups["path"].Value.Replace('\\', '/');
+            listed.TryGetValue(path, out var count);
+            listed[path] = count + 1;
+            if (!expected.Contains(path))
+            {
+                var name = match.Groups["name"].Value;
+                messages.Add($"Unexpected project '{name}' at '{path}' (type {type}).");
+            }
+        }
+
+        foreach (var (path, count) in listed)
+        {
+            if (count > 1)
+            {
+                messages.Add($"Project '{path}' is listed more than once.");
+            }
+        }
+
+        foreach (var path in expectedPaths)
+        {
+            if (!listed.ContainsKey(path))
+            {
+                messages.Add($"Missing project '{path}'.");
+            }
+        }
+
+        return messages;
+    }
+}
+
 /// <summary>
 /// The project-file guard: every project of EpiInfo.Web.sln declares exactly the references of its row, targets
 /// net10.0 with nullable warnings as errors, and restores no ORM package; legacy projects stay out of the solution.
@@ -370,6 +533,41 @@ public sealed class ProjectReferenceTests
 
     // The inline projects are checked against this root in memory only; nothing is read or written there.
     private static readonly string DetachedRoot = Path.Combine(Path.GetTempPath(), "guard-root");
+
+    private const string DomainSolutionEntry = """
+        Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "EpiInfo.Domain", "src\EpiInfo.Domain\EpiInfo.Domain.csproj", "{00000000-0000-0000-0000-000000000002}"
+        """;
+    private const string InstallerSolutionEntry = """
+        Project("{54435603-DBB4-11D2-8724-00A0C9A8B90C}") = "Legacy Installer", "LegacyInstaller\LegacyInstaller.vdproj", "{00000000-0000-0000-0000-000000000011}"
+        """;
+    private const string LegacyCSharpSolutionEntry = """
+        Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Epi.Core", "Epi.Core\Epi.Core.csproj", "{00000000-0000-0000-0000-000000000012}"
+        """;
+    private const string CleanSolution = $$"""
+        Microsoft Visual Studio Solution File, Format Version 12.00
+        Project("{2150e333-8fdc-42a3-9474-1a3956d46de8}") = "src", "src", "{00000000-0000-0000-0000-000000000001}"
+        EndProject
+        {{DomainSolutionEntry}}
+        EndProject
+        Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "EpiInfo.CheckCode", "src\EpiInfo.CheckCode\EpiInfo.CheckCode.csproj", "{00000000-0000-0000-0000-000000000003}"
+        EndProject
+        Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "EpiInfo.Data", "src\EpiInfo.Data\EpiInfo.Data.csproj", "{00000000-0000-0000-0000-000000000004}"
+        EndProject
+        Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "EpiInfo.Api", "src/EpiInfo.Api/EpiInfo.Api.csproj", "{00000000-0000-0000-0000-000000000005}"
+        EndProject
+        Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "tests", "tests", "{00000000-0000-0000-0000-000000000006}"
+        EndProject
+        Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "EpiInfo.Domain.Tests", "tests\EpiInfo.Domain.Tests\EpiInfo.Domain.Tests.csproj", "{00000000-0000-0000-0000-000000000007}"
+        EndProject
+        Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "EpiInfo.CheckCode.Tests", "tests\EpiInfo.CheckCode.Tests\EpiInfo.CheckCode.Tests.csproj", "{00000000-0000-0000-0000-000000000008}"
+        EndProject
+        Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "EpiInfo.Data.Tests", "tests\EpiInfo.Data.Tests\EpiInfo.Data.Tests.csproj", "{00000000-0000-0000-0000-000000000009}"
+        EndProject
+        Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "EpiInfo.Api.Tests", "tests\EpiInfo.Api.Tests\EpiInfo.Api.Tests.csproj", "{00000000-0000-0000-0000-000000000010}"
+        EndProject
+        """;
+
+    private static readonly string[] ExpectedSolutionPaths = ProjectRules.All.Select(rule => rule.RelativePath).ToArray();
 
     public static IEnumerable<object[]> Projects => ProjectRules.All.Select(r => new object[] { r.RelativePath });
 
@@ -410,25 +608,46 @@ public sealed class ProjectReferenceTests
     public void SolutionListsExactlyTheEightProjects()
     {
         var solution = Path.Combine(RepositoryRoot.Find(), RepositoryRoot.SolutionFileName);
+        var messages = SolutionChecker.Check(File.ReadLines(solution), ExpectedSolutionPaths);
 
-        // A project line reads: Project("{type}") = "Name", "relative\path.csproj", "{guid}". Solution folders
-        // (src, tests) repeat their name as the path and so never end in .csproj.
-        var listed = File.ReadLines(solution)
-            .Select(line => line.TrimStart())
-            .Where(line => line.StartsWith("Project(", StringComparison.Ordinal))
-            .Select(line => line[(line.IndexOf('=', StringComparison.Ordinal) + 1)..].Split('"'))
-            .Where(parts => parts.Length > 3)
-            .Select(parts => parts[3].Trim().Replace('\\', '/'))
-            .Where(path => path.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase))
-            .ToList();
-        var expected = ProjectRules.All.Select(rule => rule.RelativePath).ToList();
+        Assert.True(messages.Count == 0, string.Join(Environment.NewLine, messages));
+    }
 
-        var missing = expected.Except(listed, StringComparer.OrdinalIgnoreCase).ToList();
-        var unexpected = listed.Except(expected, StringComparer.OrdinalIgnoreCase).ToList();
-        Assert.True(
-            missing.Count == 0 && unexpected.Count == 0,
-            $"{RepositoryRoot.SolutionFileName} must list exactly the eight projects. "
-            + $"Missing: [{string.Join(", ", missing)}]. Not allowed: [{string.Join(", ", unexpected)}].");
+    [Fact]
+    public void CleanSolutionReportsNothing()
+    {
+        Assert.Empty(SolutionChecker.Check(InlineSolutionLines(), ExpectedSolutionPaths));
+    }
+
+    [Theory]
+    [InlineData(null, InstallerSolutionEntry,
+        "Unexpected project 'Legacy Installer' at 'LegacyInstaller/LegacyInstaller.vdproj' (type {54435603-DBB4-11D2-8724-00A0C9A8B90C}).")]
+    [InlineData(null, DomainSolutionEntry, "Project 'src/EpiInfo.Domain/EpiInfo.Domain.csproj' is listed more than once.")]
+    [InlineData(DomainSolutionEntry, null, "Missing project 'src/EpiInfo.Domain/EpiInfo.Domain.csproj'.")]
+    [InlineData(null, LegacyCSharpSolutionEntry,
+        "Unexpected project 'Epi.Core' at 'Epi.Core/Epi.Core.csproj' (type {FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}).")]
+    [InlineData(null, "  Project(incomplete", "Malformed project declaration: Project(incomplete")]
+    public void SolutionViolationIsReported(string? removedEntry, string? addedEntry, string expectedMessage)
+    {
+        var messages = SolutionChecker.Check(InlineSolutionLines(removedEntry, addedEntry), ExpectedSolutionPaths);
+
+        Assert.Equal(expectedMessage, Assert.Single(messages));
+    }
+
+    private static string[] InlineSolutionLines(string? removedEntry = null, string? addedEntry = null)
+    {
+        var solution = CleanSolution.ReplaceLineEndings("\n");
+        if (removedEntry is not null)
+        {
+            solution = solution.Replace($"{removedEntry}\nEndProject\n", string.Empty, StringComparison.Ordinal);
+        }
+
+        if (addedEntry is not null)
+        {
+            solution += $"\n{addedEntry}\nEndProject";
+        }
+
+        return solution.Split('\n');
     }
 
     [Fact]
@@ -441,15 +660,40 @@ public sealed class ProjectReferenceTests
     [InlineData("FrameworkReference", "Microsoft.AspNetCore.App")]
     [InlineData("WindowsFormsReference", "System.Windows.Forms")]
     [InlineData("UseWindowsForms", "UseWindowsForms")]
+    [InlineData("UseWindowsFormsDisabled", "UseWindowsForms is declared ('false')")]
     [InlineData("WebSdk", "Microsoft.NET.Sdk.Web")]
     [InlineData("GoldParserReference", "GoldParserEngine")]
     [InlineData("GrammarTables", ".cgt")]
+    [InlineData("GrammarTablesWithComma", ".cgt")]
+    [InlineData("GrammarPathSegmentWithComma", ".cgt")]
+    [InlineData("GrammarHintPathWithComma", "HintPath 'grammar\\EpiInfo,Enter.Grammar.cgt' names a barred component")]
     [InlineData("LegacyProjectReference", "Epi.Core")]
     [InlineData("UnlistedPackage", "Newtonsoft.Json")]
     [InlineData("NetFrameworkTarget", "TargetFramework")]
     [InlineData("NullableRemoved", "Nullable")]
     [InlineData("WarningsAsErrorsWithoutNullable", "WarningsAsErrors")]
+    [InlineData("WarningsAsErrorsOverwritten", "WarningsAsErrors 'CS0168' does not include nullable")]
+    [InlineData("WarningsAsErrorsConditional", "WarningsAsErrors is set under a condition")]
+    [InlineData("WarningsAsErrorsInConditionalGroup", "WarningsAsErrors is set under a condition")]
+    [InlineData("WarningsAsErrorsInOtherwise", "WarningsAsErrors is set under a condition")]
+    [InlineData("WarningsAsErrorsInTarget", "WarningsAsErrors is set under a condition or in a Target")]
+    [InlineData("WarningsAsErrorsUnresolved", "WarningsAsErrors '$(OtherWarnings);nullable' cannot be resolved")]
+    [InlineData("ImplicitUsingsRemoved", "declares no ImplicitUsings")]
+    [InlineData("ImplicitUsingsDisabled", "ImplicitUsings 'disable' is not allowed")]
+    [InlineData("WarningsNotAsErrorsNullable", "WarningsNotAsErrors 'nullable' includes nullable")]
+    [InlineData("WarningsNotAsErrorsId", "WarningsNotAsErrors 'CS8603' demotes nullable warning CS8603")]
+    [InlineData("WarningsNotAsErrorsLowerCaseId", "WarningsNotAsErrors 'cs8618' demotes nullable warning CS8618 (token 'cs8618')")]
+    [InlineData("NoWarnSelfReference", "NoWarn 'CS1591;CS8603' suppresses nullable warning CS8603")]
+    [InlineData("NoWarnNumericId", "NoWarn '8602' suppresses nullable warning CS8602 (token '8602')")]
+    [InlineData("NoWarnNullable", "NoWarn 'nullable' includes nullable")]
+    [InlineData("NoWarnDelimitedIds", "NoWarn 'CS1591; CS9264 , CS0168' suppresses nullable warning CS9264")]
+    [InlineData("NoWarnUnresolved", "NoWarn '$(OtherWarnings)' cannot be resolved")]
+    [InlineData("NoWarnInConditionalGroup", "NoWarn is set under a condition or in a Target")]
+    [InlineData("WarningLevelZero", "WarningLevel '0' disables compiler warnings")]
+    [InlineData("WarningLevelInTarget", "WarningLevel is set under a condition or in a Target")]
+    [InlineData("NonSdkImport", "Import 'shared.props' is not an SDK import")]
     [InlineData("UseWpf", "UseWPF")]
+    [InlineData("UseWpfDisabled", "UseWPF is declared ('false')")]
     [InlineData("OldStyleProject", "SDK")]
     public void DomainLikeProjectViolationIsReported(string variant, string expectedFragment)
     {
@@ -459,6 +703,21 @@ public sealed class ProjectReferenceTests
         Assert.True(
             messages.Any(message => message.Contains(expectedFragment, StringComparison.OrdinalIgnoreCase)),
             $"No message names '{expectedFragment}'. Reported: [{string.Join(" | ", messages)}]");
+    }
+
+    [Theory]
+    [InlineData("..\\epiinfo.domain\\EpiInfo.Domain.csproj")]
+    [InlineData("..\\EpiInfo.Domain\\epiinfo.domain.csproj")]
+    public void ProjectReferenceWithWrongCaseIsReported(string reference)
+    {
+        var messages = ProjectFileChecker.Check(
+            CheckCodeProject,
+            XDocument.Parse(InlineProject(items: $"<ProjectReference Include=\"{reference}\" />")),
+            ProjectRules.For(CheckCodeProject),
+            DetachedRoot);
+
+        var message = Assert.Single(messages);
+        Assert.Contains($"ProjectReference '{reference}' is outside the allowed row", message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -474,6 +733,24 @@ public sealed class ProjectReferenceTests
             ProjectRules.For(CheckCodeProject),
             DetachedRoot);
         Assert.Empty(checkCode);
+    }
+
+    [Theory]
+    [InlineData("$(WarningsAsErrors);nullable", "")]
+    [InlineData("CS0168,nullable", "")]
+    [InlineData("nullable", "<WarningsAsErrors>$(WarningsAsErrors);CS0168</WarningsAsErrors>")]
+    [InlineData("nullable", "<WarningsNotAsErrors>nullable</WarningsNotAsErrors><WarningsNotAsErrors>CS0168</WarningsNotAsErrors>")]
+    [InlineData("nullable", "<NoWarn>$(NoWarn);CS1591</NoWarn>")]
+    [InlineData("nullable", "<WarningsNotAsErrors>CS0168</WarningsNotAsErrors>")]
+    [InlineData("nullable", "<WarningLevel>4</WarningLevel>")]
+    public void CleanWarningSettingsReportNothing(string warningsAsErrors, string appendedProperties)
+    {
+        var properties = CleanProperties.Replace(">nullable<", $">{warningsAsErrors}<", StringComparison.Ordinal)
+            + appendedProperties;
+        var messages = ProjectFileChecker.Check(
+            DomainProject, XDocument.Parse(InlineProject(properties)), ProjectRules.For(DomainProject), DetachedRoot);
+
+        Assert.Empty(messages);
     }
 
     [Fact]
@@ -501,25 +778,67 @@ public sealed class ProjectReferenceTests
         "FrameworkReference" => InlineProject(items: "<FrameworkReference Include=\"Microsoft.AspNetCore.App\" />"),
         "WindowsFormsReference" => InlineProject(items: "<Reference Include=\"System.Windows.Forms\" />"),
         "UseWindowsForms" => InlineProject(CleanProperties + "<UseWindowsForms>true</UseWindowsForms>"),
+        "UseWindowsFormsDisabled" => InlineProject(CleanProperties + "<UseWindowsForms>false</UseWindowsForms>"),
         "WebSdk" => InlineProject(sdkAttribute: " Sdk=\"Microsoft.NET.Sdk.Web\""),
         "GoldParserReference" => InlineProject(items:
             "<Reference Include=\"GoldParserEngine, Version=1.13.2403.14266\">"
             + "<HintPath>..\\Epi.Core\\GoldParserEngine.dll</HintPath></Reference>"),
         "GrammarTables" => InlineProject(items: "<None Include=\"grammar\\EpiInfo.Enter.Grammar.cgt\" />"),
+        "GrammarTablesWithComma" => InlineProject(items: "<None Include=\"grammar\\EpiInfo,Enter.Grammar.cgt\" />"),
+        "GrammarPathSegmentWithComma" => InlineProject(items:
+            "<None Include=\"grammar/EpiInfo,Enter.Grammar.CGT\\readme.txt\" />"),
+        "GrammarHintPathWithComma" => InlineProject(items:
+            "<None Include=\"readme.txt\"><HintPath>grammar\\EpiInfo,Enter.Grammar.cgt</HintPath></None>"),
         "LegacyProjectReference" => InlineProject(items: "<ProjectReference Include=\"..\\..\\Epi.Core\\Epi.Core.csproj\" />"),
         "UnlistedPackage" => InlineProject(items: "<PackageReference Include=\"Newtonsoft.Json\" />"),
         "NetFrameworkTarget" => InlineProject(CleanProperties.Replace(">net10.0<", ">net48<", StringComparison.Ordinal)),
         "NullableRemoved" => InlineProject(CleanProperties.Replace("<Nullable>enable</Nullable>", string.Empty, StringComparison.Ordinal)),
         "WarningsAsErrorsWithoutNullable" => InlineProject(
             CleanProperties.Replace(">nullable<", ">CS0168<", StringComparison.Ordinal)),
+        "WarningsAsErrorsOverwritten" => InlineProject(projectChildren:
+            "<PropertyGroup><WarningsAsErrors>CS0168</WarningsAsErrors></PropertyGroup>"),
+        "WarningsAsErrorsConditional" => InlineProject(CleanProperties.Replace(
+            "<WarningsAsErrors>", "<WarningsAsErrors Condition=\"'$(Configuration)' == 'Debug'\">", StringComparison.Ordinal)),
+        "WarningsAsErrorsInConditionalGroup" => InlineProject(projectChildren:
+            "<PropertyGroup Condition=\"'$(Configuration)' == 'Debug'\">"
+            + "<WarningsAsErrors>CS0168</WarningsAsErrors></PropertyGroup>"),
+        "WarningsAsErrorsInOtherwise" => InlineProject(projectChildren:
+            "<Choose><When Condition=\"'$(Configuration)' == 'Debug'\">"
+            + "<PropertyGroup><GenerateDocumentationFile>true</GenerateDocumentationFile></PropertyGroup></When>"
+            + "<Otherwise><PropertyGroup><WarningsAsErrors>CS0168</WarningsAsErrors></PropertyGroup></Otherwise></Choose>"),
+        "WarningsAsErrorsInTarget" => InlineProject(projectChildren:
+            "<Target Name=\"SetWarnings\"><PropertyGroup><WarningsAsErrors>CS0168</WarningsAsErrors></PropertyGroup></Target>"),
+        "WarningsAsErrorsUnresolved" => InlineProject(
+            CleanProperties.Replace(">nullable<", ">$(OtherWarnings);nullable<", StringComparison.Ordinal)),
+        "ImplicitUsingsRemoved" => InlineProject(
+            CleanProperties.Replace("<ImplicitUsings>enable</ImplicitUsings>", string.Empty, StringComparison.Ordinal)),
+        "ImplicitUsingsDisabled" => InlineProject(CleanProperties.Replace(
+            "<ImplicitUsings>enable</ImplicitUsings>", "<ImplicitUsings>disable</ImplicitUsings>", StringComparison.Ordinal)),
+        "WarningsNotAsErrorsNullable" => InlineProject(CleanProperties + "<WarningsNotAsErrors>nullable</WarningsNotAsErrors>"),
+        "WarningsNotAsErrorsId" => InlineProject(CleanProperties + "<WarningsNotAsErrors>CS8603</WarningsNotAsErrors>"),
+        "WarningsNotAsErrorsLowerCaseId" => InlineProject(CleanProperties + "<WarningsNotAsErrors>cs8618</WarningsNotAsErrors>"),
+        "NoWarnSelfReference" => InlineProject(CleanProperties
+            + "<NoWarn>CS1591</NoWarn><NoWarn>$(NoWarn);CS8603</NoWarn>"),
+        "NoWarnNumericId" => InlineProject(CleanProperties + "<NoWarn>8602</NoWarn>"),
+        "NoWarnNullable" => InlineProject(CleanProperties + "<NoWarn>nullable</NoWarn>"),
+        "NoWarnDelimitedIds" => InlineProject(CleanProperties + "<NoWarn>CS1591; CS9264 , CS0168</NoWarn>"),
+        "NoWarnUnresolved" => InlineProject(CleanProperties + "<NoWarn>$(OtherWarnings)</NoWarn>"),
+        "NoWarnInConditionalGroup" => InlineProject(projectChildren:
+            "<PropertyGroup Condition=\"'$(Configuration)' == 'Debug'\"><NoWarn>CS8603</NoWarn></PropertyGroup>"),
+        "WarningLevelZero" => InlineProject(CleanProperties + "<WarningLevel>0</WarningLevel>"),
+        "WarningLevelInTarget" => InlineProject(projectChildren:
+            "<Target Name=\"SetWarnings\"><PropertyGroup><WarningLevel>0</WarningLevel></PropertyGroup></Target>"),
+        "NonSdkImport" => InlineProject(projectChildren: "<Import Project=\"shared.props\" />"),
         "UseWpf" => InlineProject(CleanProperties + "<UseWPF>true</UseWPF>"),
+        "UseWpfDisabled" => InlineProject(CleanProperties + "<UseWPF>false</UseWPF>"),
         "OldStyleProject" => InlineProject(sdkAttribute: " xmlns=\"http://schemas.microsoft.com/developer/msbuild/2003\""),
         _ => throw new ArgumentOutOfRangeException(nameof(variant), variant, "Unknown inline project variant."),
     };
 
     // With the defaults this is the clean Domain-like template; each variant changes one part of it.
-    private static string InlineProject(string properties = CleanProperties, string items = "", string sdkAttribute = SdkAttribute) =>
+    private static string InlineProject(
+        string properties = CleanProperties, string items = "", string sdkAttribute = SdkAttribute, string projectChildren = "") =>
         $"<Project{sdkAttribute}><PropertyGroup>{properties}</PropertyGroup>"
         + (items.Length == 0 ? string.Empty : $"<ItemGroup>{items}</ItemGroup>")
-        + "</Project>";
+        + projectChildren + "</Project>";
 }
