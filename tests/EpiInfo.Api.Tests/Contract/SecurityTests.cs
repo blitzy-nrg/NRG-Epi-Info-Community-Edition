@@ -53,8 +53,6 @@ public sealed class SecurityTests
         "DOTNET_HTTPS_PORTS",
     ];
 
-    // ---------------------------------------------------------------- listen address, checked before binding
-
     [Theory]
     [InlineData(LoopbackUrl, LoopbackPort)]
     [InlineData("http://127.0.0.1:0", 0)]
@@ -227,8 +225,6 @@ public sealed class SecurityTests
         Assert.Null(Record.Exception(() => LoopbackGuard.VerifyListening(new[] { "http://127.0.0.1:1234" })));
     }
 
-    // ---------------------------------------------------------------- inbound HTTP authority
-
     [Theory]
     [InlineData(LoopbackAddress, true)]
     [InlineData("localhost", true)]
@@ -353,8 +349,6 @@ public sealed class SecurityTests
         Assert.False(LoopbackGuard.IsAllowedRequestAuthority(new HostString(authority)));
     }
 
-    // ---------------------------------------------------------------- CORS: the client is served from the same origin
-
     [Fact]
     public async Task A_cross_origin_request_is_answered_without_cors_headers()
     {
@@ -412,8 +406,6 @@ public sealed class SecurityTests
                 $"The response carries the CORS header {name}.");
         }
     }
-
-    // ---------------------------------------------------------------- redaction: no credential, SQL text or value leaks
 
     /// <summary>Proves the leak scan sees structured property names as well as every other part it checks.</summary>
     [Fact]
@@ -695,8 +687,6 @@ public sealed class SecurityTests
             ["values"] = new() { [field] = value },
         });
 
-    // ---------------------------------------------------------------- redaction: method labels on failed problem writes
-
     [Theory]
     [InlineData(null, "OTHER", StatusCodes.Status400BadRequest)]
     [InlineData(null, "OTHER", StatusCodes.Status500InternalServerError)]
@@ -763,8 +753,6 @@ public sealed class SecurityTests
             ValueTask.FromException(new IOException("The response stream failed."));
     }
 
-    // ---------------------------------------------------------------- configuration: logging and no committed connection string
-
     [Fact]
     public void Api_settings_enable_timestamped_json_logging_and_hold_no_connection_string_section()
     {
@@ -800,8 +788,6 @@ public sealed class SecurityTests
             }
         }
     }
-
-    // ---------------------------------------------------------------- shared helpers
 
     private static IConfiguration Configuration(params (string Key, string? Value)[] settings) =>
         new ConfigurationBuilder()

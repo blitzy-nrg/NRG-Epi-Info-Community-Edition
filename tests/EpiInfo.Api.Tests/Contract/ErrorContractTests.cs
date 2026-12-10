@@ -36,8 +36,6 @@ public sealed class ErrorContractTests
 
     private static readonly int[] AllViewIds = [.. FakeForms.All().Select(form => form.Definition.ViewId)];
 
-    // ---------------------------------------------------------------- production code constants
-
     // A suite that names its expected code through a production constant is only as strict as that constant, so each
     // one must carry the contract's spelling and be answered with the contract's status.
     [Theory]
@@ -65,8 +63,6 @@ public sealed class ErrorContractTests
         Assert.True(ProblemCodes.IsKnown(constant), $"The production catalog does not know '{constant}'.");
         Assert.Equal(status, ProblemCodes.StatusOf(constant));
     }
-
-    // ---------------------------------------------------------------- viewId: anything that names no form is 404
 
     public static TheoryData<string, string> ViewIdCases()
     {
@@ -112,8 +108,6 @@ public sealed class ErrorContractTests
         // Kestrel rejects %00 in a path before the route binder sees it.
         Assert.Throws<FormNotFoundException>(() => QueryParameters.ViewId("1\0"));
     }
-
-    // ---------------------------------------------------------------- includeDeleted and paging query values
 
     public static TheoryData<string, string> MalformedIncludeDeletedCases()
     {
@@ -291,8 +285,6 @@ public sealed class ErrorContractTests
         Assert.Equal(nameof(IDataStore.GetRecordAtAsync), Assert.Single(store.Calls).Method);
     }
 
-    // ---------------------------------------------------------------- q length limit
-
     // The LIKE pattern is '%' + q, with '\', '%', '_' and '[' each escaped by '\', + '%'; at most 4,000 UTF-16 units.
     [Theory]
     [InlineData('a')]
@@ -408,8 +400,6 @@ public sealed class ErrorContractTests
         Assert.Equal(expectedKeys.Count(), page.Total);
         Assert.Equal(expectedKeys, page.Items.Select(item => item.UniqueKey));
     }
-
-    // ---------------------------------------------------------------- body shape
 
     public static TheoryData<string, string> BodyCases() => new()
     {
@@ -576,8 +566,6 @@ public sealed class ErrorContractTests
         Assert.DoesNotContain(store.Calls, call => call.Method == nameof(IDataStore.SearchAsync));
     }
 
-    // ---------------------------------------------------------------- rejected read shapes do not write
-
     public static TheoryData<string, string?, string, string> RejectedReadShapeCases()
     {
         var field = TextFieldOf(FakeForms.Typed());
@@ -615,8 +603,6 @@ public sealed class ErrorContractTests
         ProblemAssert.AssertErrors(problem, (key, [message]));
         AssertNoWrite(store, before);
     }
-
-    // ---------------------------------------------------------------- field-event member shape
 
     public static TheoryData<string, string[]> FieldEventShapeCases()
     {
@@ -667,8 +653,6 @@ public sealed class ErrorContractTests
         AssertFieldEventNotRun(store, interpreter);
         AssertNoWrite(store, before);
     }
-
-    // ---------------------------------------------------------------- field-event values
 
     [Fact]
     public async Task Mistyped_field_event_values_report_one_bad_request_message_per_field_in_stored_casing()
@@ -758,8 +742,6 @@ public sealed class ErrorContractTests
         Assert.DoesNotContain(store.Calls, call => call.Method == nameof(IDataStore.GetCheckCodeAsync));
         Assert.Empty(interpreter.Calls);
     }
-
-    // ---------------------------------------------------------------- field and record codes
 
     private const string UnknownName = "NoSuchFIELD";
 
@@ -1017,8 +999,6 @@ public sealed class ErrorContractTests
         Assert.Equal(before, SnapshotAll(store));
     }
 
-    // ---------------------------------------------------------------- denied record writes
-
     [Theory]
     [InlineData("create")]
     [InlineData("update")]
@@ -1042,8 +1022,6 @@ public sealed class ErrorContractTests
 
     private static Task<ApiHost> StartAsync(FakeDataStore store, FakeFormPermissions permissions) =>
         ApiHost.StartAsync(new ApiHostOptions { DataStore = store, Permissions = permissions });
-
-    // ---------------------------------------------------------------- 415 and 413 on the four body endpoints
 
     // The contract's byte counts, written independently of the server's configured limit.
     private const int OneMegabyte = 1_048_576;
@@ -1547,8 +1525,6 @@ public sealed class ErrorContractTests
         }
     }
 
-    // ---------------------------------------------------------------- unmatched routes and methods
-
     [Theory]
     [InlineData("/api/nope", null)]
     [InlineData("/openapi/nope", null)]
@@ -1596,8 +1572,6 @@ public sealed class ErrorContractTests
             response, StatusCodes.Status405MethodNotAllowed, "method_not_allowed");
         AssertNoWrite(store, before);
     }
-
-    // ---------------------------------------------------------------- store failures: 500, 503 and the unconfirmed commit
 
     public static TheoryData<string, string> UnexpectedFailureCases() => new()
     {
@@ -1700,7 +1674,7 @@ public sealed class ErrorContractTests
 
         using var response = await SendValidAsync(host, store, kind);
 
-        // ProblemAssert requires Save-Outcome and Retry-After to be absent unless the outcome is unknown.
+        // ProblemAssert always rejects Retry-After; it expects Save-Outcome: unknown only for unconfirmed commits.
         await ProblemAssert.AssertProblemAsync(
             response, StatusCodes.Status503ServiceUnavailable, "database_unavailable");
         AssertFailedCallWroteNothing(store, member, before);
@@ -1881,8 +1855,6 @@ public sealed class ErrorContractTests
         }
     }
 
-    // ---------------------------------------------------------------- health: the plain JSON exception
-
     [Theory]
     [InlineData(false, HttpStatusCode.OK, """{"status":"healthy"}""")]
     [InlineData(true, HttpStatusCode.ServiceUnavailable, """{"status":"unhealthy"}""")]
@@ -1919,8 +1891,6 @@ public sealed class ErrorContractTests
         await ProblemAssert.AssertMethodNotAllowedAsync(response, method, "GET");
         Assert.Empty(store.Calls);
     }
-
-    // ---------------------------------------------------------------- the empty form
 
     [Fact]
     public async Task Any_position_on_an_empty_form_is_position_out_of_range()
@@ -1975,8 +1945,6 @@ public sealed class ErrorContractTests
         Assert.Equal(0, json.GetProperty("total").GetInt32());
         Assert.False(json.GetProperty("truncated").GetBoolean());
     }
-
-    // ---------------------------------------------------------------- shared helpers
 
     private static Task<ApiHost> StartAsync(FakeDataStore store) =>
         ApiHost.StartAsync(new ApiHostOptions { DataStore = store });

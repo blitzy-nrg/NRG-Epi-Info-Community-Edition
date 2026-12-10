@@ -41,8 +41,6 @@ public sealed class PermissionContractTests
 
     private static readonly string ValidValues = $$$"""{"values":{"{{{FakeForms.Name}}}":"{{{WrittenName}}}"}}""";
 
-    // ---------------------------------------------------------------- denied writes: 403, nothing written
-
     [Fact]
     public async Task A_create_without_insert_permission_is_permission_denied_and_writes_nothing()
     {
@@ -111,8 +109,6 @@ public sealed class PermissionContractTests
 
         await AssertDeniedAsync(fixture, response, before);
     }
-
-    // ---------------------------------------------------------------- order: request shape, then form, then permission
 
     public static TheoryData<string, string, string, string> MalformedBodyCases()
     {
@@ -190,8 +186,6 @@ public sealed class PermissionContractTests
         }
     }
 
-    // ---------------------------------------------------------------- the two permissions are independent
-
     [Fact]
     public async Task Update_permission_alone_allows_update_and_delete()
     {
@@ -244,8 +238,6 @@ public sealed class PermissionContractTests
         Assert.Equal(nameof(IDataStore.CreateRecordAsync), write.Method);
         Assert.Equal(ViewId, Assert.Single(fixture.Permissions.Calls));
     }
-
-    // ---------------------------------------------------------------- the form definition reports both permissions
 
     public static TheoryData<bool, bool> PermissionPairs() => new()
     {
@@ -334,8 +326,6 @@ public sealed class PermissionContractTests
         Assert.Equal(UnknownViewId, call.ViewId);
         Assert.Empty(fixture.Permissions.Calls);
     }
-
-    // ---------------------------------------------------------------- shared helpers
 
     private static string RecordsPath(int viewId) => $"/api/forms/{viewId}/records";
 

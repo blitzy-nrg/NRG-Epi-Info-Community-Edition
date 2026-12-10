@@ -79,8 +79,6 @@ public sealed class ValidationContractTests
         FieldType.LegalValues,
     ];
 
-    // ---------------------------------------------------------------- POST: every missing required field
-
     public static TheoryData<string> MissingKeyForms() => new() { AbsentKeys, NullKeys, EmptyStringKeys };
 
     [Theory]
@@ -152,8 +150,6 @@ public sealed class ValidationContractTests
 
         AssertNothingWritten(store, before);
     }
-
-    // ---------------------------------------------------------------- PUT: omitted keeps, empty fails
 
     public static TheoryData<string> RequiredFieldNames()
     {
@@ -244,8 +240,6 @@ public sealed class ValidationContractTests
         AssertNothingWritten(store, before);
     }
 
-    // ---------------------------------------------------------------- read-only values and the required gate
-
     [Fact]
     public async Task A_new_record_cannot_satisfy_a_read_only_required_field_by_supplying_it()
     {
@@ -323,8 +317,6 @@ public sealed class ValidationContractTests
         ProblemAssert.AssertErrors(problem, [.. expected]);
         AssertNothingWritten(store, before);
     }
-
-    // ---------------------------------------------------------------- values that are dropped, not errors
 
     [Fact]
     public async Task A_new_record_drops_read_only_and_system_values_and_assigns_its_own_identity()
@@ -427,8 +419,6 @@ public sealed class ValidationContractTests
         AssertNothingWritten(store, before);
     }
 
-    // ---------------------------------------------------------------- empty_record before the required gate
-
     public static TheoryData<string> EmptyRequiredFormBodies()
     {
         var dataFields = DataFields(FakeForms.Required().Definition);
@@ -456,8 +446,6 @@ public sealed class ValidationContractTests
         AssertNothingWritten(store, before);
     }
 
-    // ---------------------------------------------------------------- expected messages, built here
-
     // The required messages for the fields of missing, in page position, then tab index, order. An empty required
     // field gets no further checks, so each carries exactly one message.
     private static IReadOnlyList<(string Key, string[] Messages)> ExpectedRequired(
@@ -476,8 +464,6 @@ public sealed class ValidationContractTests
                 }))
             .ToArray();
     }
-
-    // ---------------------------------------------------------------- definition walks, independent of the API
 
     private static IEnumerable<(PageDef Page, FieldDef Field)> InOrder(FormDefinition definition) =>
         definition.Pages
@@ -540,8 +526,6 @@ public sealed class ValidationContractTests
         FieldType.LegalValues when field.Options is [var first, ..] => first.Value,
         _ => throw new InvalidOperationException($"No stored value is known for the {field.FieldType} field {field.Name}."),
     };
-
-    // ---------------------------------------------------------------- store, host and requests
 
     private static (FakeForm Form, FieldDef ReadOnly) RequiredReadOnlyForm()
     {

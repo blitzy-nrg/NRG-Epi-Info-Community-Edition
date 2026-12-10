@@ -236,8 +236,6 @@ public sealed class OpenApiDocumentTests : IClassFixture<OpenApiDocumentFixture>
         return data;
     }
 
-    // ---------------------------------------------------------------- document
-
     [Fact]
     public void The_document_is_OpenAPI_3_1_with_the_fixed_title_and_version_and_no_servers()
     {
@@ -286,8 +284,6 @@ public sealed class OpenApiDocumentTests : IClassFixture<OpenApiDocumentFixture>
         Assert.True(dangling.Count == 0, $"the document has dangling references: {string.Join("; ", dangling)}.");
     }
 
-    // ---------------------------------------------------------------- operations
-
     [Theory]
     [MemberData(nameof(OperationKeys))]
     public void Each_operation_declares_exactly_its_contract_parameters(string key)
@@ -310,7 +306,8 @@ public sealed class OpenApiDocumentTests : IClassFixture<OpenApiDocumentFixture>
                 required == parameter.Required,
                 $"{context}: required is {required.ToString().ToLowerInvariant()}, expected {parameter.Required.ToString().ToLowerInvariant()}.");
 
-            // A string, never a union: with numbers read from strings the generator writes ["integer", "string"].
+            // The schema's "type" is the one expected name, not a type array.
+            // When numbers are read from strings, the generator emits ["integer", "string"].
             AssertExactType(Resolve(Member(declared, "schema", context), context), parameter.Type, $"{context} schema");
         }
     }
@@ -462,9 +459,6 @@ public sealed class OpenApiDocumentTests : IClassFixture<OpenApiDocumentFixture>
         }
     }
 
-
-    // ---------------------------------------------------------------- schemas
-
     [Fact]
     public void The_components_hold_only_the_contract_schemas()
     {
@@ -494,8 +488,6 @@ public sealed class OpenApiDocumentTests : IClassFixture<OpenApiDocumentFixture>
         Assert.True(ComponentSchemas.TryGetProperty(name, out var schema), $"{context}: components.schemas has no such schema.");
         AssertShape(schema, expected.Shape, context);
     }
-
-    // ---------------------------------------------------------------- 415 on the four body operations
 
     [Fact]
     public async Task Every_body_operation_answers_a_non_JSON_body_with_the_same_unsupported_media_type_problem()
@@ -589,9 +581,6 @@ public sealed class OpenApiDocumentTests : IClassFixture<OpenApiDocumentFixture>
     // The request content with a body and a Content-Length but no Content-Type header.
     private static ByteArrayContent Untyped(string body) => new(Encoding.UTF8.GetBytes(body));
 
-
-    // ---------------------------------------------------------------- the contract table
-
     private static ExpectedResponse Json(int status, string schema, params ExpectedHeader[] headers) =>
         new(StatusText(status), JsonMedia, schema, IsArray: false, headers);
 
@@ -639,8 +628,6 @@ public sealed class OpenApiDocumentTests : IClassFixture<OpenApiDocumentFixture>
     private static ExpectedOperation ExpectedOf(string key) =>
         Operations.SingleOrDefault(operation => operation.Key == key)
         ?? throw new ArgumentOutOfRangeException(nameof(key), key, "The operation is not in the contract table.");
-
-    // ---------------------------------------------------------------- reading the document
 
     private JsonElement OperationOf(ExpectedOperation expected)
     {
@@ -806,9 +793,6 @@ public sealed class OpenApiDocumentTests : IClassFixture<OpenApiDocumentFixture>
             $"{context}: missing [{string.Join(", ", missing)}]; unexpected [{string.Join(", ", unexpected)}]; "
             + $"duplicated [{string.Join(", ", duplicated)}].");
     }
-
-
-    // ---------------------------------------------------------------- judging schemas
 
     private void AssertRef(JsonElement schema, string name, string context)
     {
@@ -1052,8 +1036,6 @@ public sealed class OpenApiDocumentTests : IClassFixture<OpenApiDocumentFixture>
             })
             .ToArray();
     }
-
-    // ---------------------------------------------------------------- expectation types
 
     private sealed record ExpectedOperation(
         string Method,

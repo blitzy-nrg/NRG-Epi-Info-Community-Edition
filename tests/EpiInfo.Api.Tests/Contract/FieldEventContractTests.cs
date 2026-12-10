@@ -59,8 +59,6 @@ public sealed class FieldEventContractTests
 
     private static readonly string[] EmptyArrayMembers = ["enabled", "disabled", "cleared", "dialogs", "diagnostics"];
 
-    // ---------------------------------------------------------------- request shape: event, fieldName, values
-
     // A few rows repeat ErrorContractTests' field-event rows on purpose: this class owns the field-event request
     // contract, so its member rules stand complete here.
     public static TheoryData<string, string, string> MalformedMemberCases()
@@ -105,8 +103,6 @@ public sealed class FieldEventContractTests
         ProblemAssert.AssertErrors(problem, (key, [message]));
         Assert.Empty(interpreter.Calls);
     }
-
-    // ---------------------------------------------------------------- value typing
 
     [Fact]
     public async Task Every_mistyped_value_is_one_bad_request_message_prefixed_with_its_stored_name()
@@ -161,8 +157,6 @@ public sealed class FieldEventContractTests
         ProblemAssert.AssertErrors(problem, ("values", [TypeMessage(field)]));
         Assert.Empty(interpreter.Calls);
     }
-
-    // ---------------------------------------------------------------- field resolution
 
     public static TheoryData<string, string> UnknownNameCases()
     {
@@ -251,8 +245,6 @@ public sealed class FieldEventContractTests
         ProblemAssert.AssertErrors(problem, (UnknownName, [UnknownFieldMessage]));
         Assert.Empty(interpreter.Calls);
     }
-
-    // ---------------------------------------------------------------- the record handed to the interpreter
 
     [Fact]
     public async Task Values_of_label_group_unsupported_and_system_fields_are_dropped_without_a_type_check()
@@ -362,8 +354,6 @@ public sealed class FieldEventContractTests
         }
     }
 
-    // ---------------------------------------------------------------- a form with no program
-
     public static TheoryData<string, FieldType> NoProgramCases() => new()
     {
         { FieldAfter, FieldType.Text },
@@ -400,8 +390,6 @@ public sealed class FieldEventContractTests
         Assert.Equal(JsonValueKind.Object, assigned.ValueKind);
         Assert.Empty(assigned.EnumerateObject());
     }
-
-    // ---------------------------------------------------------------- program loading
 
     public static TheoryData<string?, string?> StoredProgramCases()
     {
@@ -445,8 +433,6 @@ public sealed class FieldEventContractTests
 
         Assert.Equal(FakeForms.EmptyViewId, exception.ViewId);
     }
-
-    // ---------------------------------------------------------------- DATA-01: record loads are read-only
 
     [Fact]
     public async Task Record_reads_by_ordinal_and_id_return_stored_values_without_check_code_or_writes()
@@ -563,8 +549,6 @@ public sealed class FieldEventContractTests
         }
     }
 
-    // ---------------------------------------------------------------- assignment conversion
-
     [Theory]
     [InlineData(FieldType.Number, 1d, true)]
     [InlineData(FieldType.Number, "text", false)]
@@ -641,8 +625,6 @@ public sealed class FieldEventContractTests
             IReadOnlyDictionary<string, object?> values) => FieldEventResponse.Empty with { Assigned = assignments };
     }
 
-    // ---------------------------------------------------------------- form definition when analysis throws
-
     public static TheoryData<bool, bool> FailingAnalysisCases() => new()
     {
         { true, false },
@@ -692,8 +674,6 @@ public sealed class FieldEventContractTests
             diagnostic => diagnostic.GetProperty("message").GetString() == AnalysisFailedMessage);
         AssertDefinitionStructure(root, form.Definition);
     }
-
-    // ---------------------------------------------------------------- helpers
 
     private static Task<ApiHost> StartAsync(CheckCodeInterpreter? interpreter = null, FakeDataStore? store = null) =>
         ApiHost.StartAsync(new ApiHostOptions
