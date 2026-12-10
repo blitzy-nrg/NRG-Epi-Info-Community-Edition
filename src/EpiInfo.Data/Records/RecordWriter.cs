@@ -52,7 +52,8 @@ internal sealed record PageWrite(SchemaPage Page, IReadOnlyList<FieldWrite> Fiel
 /// <see cref="DataStoreOptions.AuditSink"/> receives the event decided under the record's lock,
 /// once the transaction has ended: <see cref="WriteAudit.Create"/>, <see cref="WriteAudit.Update"/> and
 /// <see cref="WriteAudit.Delete"/> after a commit, <see cref="WriteAudit.DeleteUnchanged"/> after the rollback of a
-/// delete that found the record already deleted. Nothing else is logged here, and no event carries a value.
+/// delete that found the record already deleted. Both delete audit events carry the stored id, obtained under the
+/// base row lock. Nothing else is logged here, and no event carries a field value.
 /// </para>
 /// <para>
 /// Identifiers come only from the form's <see cref="FormSchema"/>, in catalog spelling and bracket-quoted by
@@ -129,6 +130,8 @@ internal static class RecordWriter
     private const string UpdatedRecordUnreadable = "The updated record could not be read back in its transaction.";
 
     private const string DeletedRecordIdMissing = "The delete did not return the stored record id.";
+
+    private const string StoredRecordIdMissing = "The stored id of the already-deleted record could not be read.";
 
     /// <summary>
     /// Builds the base-row insert of a create: the record id, <c>RecStatus</c>, a NULL <c>FKEY</c> and every
@@ -293,6 +296,18 @@ internal static class RecordWriter
             + " WHERE " + SqlIdentifier.Quote(schema.GlobalRecordId.CatalogName) + " = @" + IdParameter;
     }
 
+    /// <summary>Builds the read of the stored id of the already-locked base row.</summary>
+    /// <param name="schema">The form's schema.</param>
+    /// <returns>The statement text, with parameter <c>@id</c>.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="schema"/> is null.</exception>
+    internal static string BuildStoredIdSelect(FormSchema schema)
+    {
+        ArgumentNullException.ThrowIfNull(schema);
+
+        var recordIdColumn = SqlIdentifier.Quote(schema.GlobalRecordId.CatalogName);
+        return "SELECT " + recordIdColumn + " FROM " + schema.BaseRef + " WHERE " + recordIdColumn + " = @" + IdParameter;
+    }
+
     /// <summary>
     /// Builds the soft delete: <c>RecStatus</c> set to <c>@rs</c> (0) and the present last-save stamp columns, on
     /// the base row only. Page rows are not rewritten.
@@ -330,7 +345,10 @@ internal static class RecordWriter
         return new DbParameters().AddText(ResourceParameter, AppLockResourcePrefix + schema.BaseTable, AppLockResourceSize);
     }
 
-    /// <summary>Binds <c>@id</c> of <see cref="BuildLockedStatusSelect"/>, unbounded so a long caller-supplied id is never truncated into a match.</summary>
+    /// <summary>
+    /// Binds <c>@id</c> of <see cref="BuildLockedStatusSelect"/> and <see cref="BuildStoredIdSelect"/>, unbounded so a
+    /// long caller-supplied id is never truncated to a match.
+    /// </summary>
     /// <param name="globalRecordId">The record id as supplied.</param>
     /// <returns>The parameters.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="globalRecordId"/> is null.</exception>
@@ -496,7 +514,10 @@ internal static class RecordWriter
     /// follows the commit.
     /// </remarks>
     /// <param name="runner">The call's runner, outside any transaction.</param>
-    /// <param name="loaded">The form's metadata, read earlier in the same call.</param>
+    /// <param name="loaded">
+    /// The form's metadata, resolved before the write transaction began. It was read on this call's connection or
+    /// reused from an earlier store or permission call in the same request.
+    /// </param>
     /// <param name="values">Validated, typed values keyed by data-field name.</param>
     /// <param name="options">The store settings, for the write observer and the audit sink.</param>
     /// <returns>The created record, with its own-status position and count.</returns>
@@ -573,7 +594,10 @@ internal static class RecordWriter
     /// </para>
     /// </remarks>
     /// <param name="runner">The call's runner, outside any transaction.</param>
-    /// <param name="loaded">The form's metadata, read earlier in the same call.</param>
+    /// <param name="loaded">
+    /// The form's metadata, resolved before the write transaction began. It was read on this call's connection or
+    /// reused from an earlier store or permission call in the same request.
+    /// </param>
     /// <param name="globalRecordId">The caller-supplied record id.</param>
     /// <param name="values">Validated, typed values keyed by data-field name.</param>
     /// <param name="options">The store settings, for the write observer and the audit sink.</param>
@@ -662,19 +686,23 @@ internal static class RecordWriter
     /// <remarks>
     /// The delete statement binds the caller's id once the locked read matches it to exactly one base row. The
     /// write observer receives the supplied id; the <see cref="WriteAudit.Delete"/> event follows the commit and
-    /// carries the stored id returned by the delete statement. A record that is already deleted is left exactly
-    /// as stored, stamps included: nothing is written, so <see cref="WriteAudit.DeleteUnchanged"/> carries the
-    /// supplied id after rollback. Page rows are never rewritten.
+    /// carries the stored id returned by the delete statement. If the row is already deleted, the writer reads
+    /// its stored id while the base row lock is held, rolls back without writing or stamping anything, and reports
+    /// <see cref="WriteAudit.DeleteUnchanged"/> with that id. Page rows are never rewritten.
     /// </remarks>
     /// <param name="runner">The call's runner, outside any transaction.</param>
-    /// <param name="loaded">The form's metadata, read earlier in the same call.</param>
+    /// <param name="loaded">
+    /// The form's metadata, resolved before the write transaction began. It was read on this call's connection or
+    /// reused from an earlier store or permission call in the same request.
+    /// </param>
     /// <param name="globalRecordId">The caller-supplied record id.</param>
     /// <param name="options">The store settings, for the write observer and the audit sink.</param>
     /// <returns>True when the record exists, whether it was active or already deleted; false when no base row has the id.</returns>
     /// <exception cref="ArgumentNullException">An argument is null.</exception>
     /// <exception cref="DataStoreUnavailableException">The application lock was refused (after rollback).</exception>
     /// <exception cref="InvalidOperationException">
-    /// More than one base row matches the id, or the delete statement does not return the stored id (after rollback).
+    /// More than one base row matches the id, or the delete statement or already-deleted read does not return the
+    /// stored id (after rollback).
     /// </exception>
     internal static async Task<bool> SoftDeleteAsync(
         SqlCommandRunner runner,
@@ -702,7 +730,10 @@ internal static class RecordWriter
 
                 if (status == DeletedStatus)
                 {
-                    return TransactionResult.Rollback(new DeleteResult(DeleteOutcome.Unchanged, globalRecordId));
+                    var unchangedId = await transaction.ExecuteScalarAsync<string>(
+                        BuildStoredIdSelect(schema), BindRecordId(globalRecordId))
+                        ?? throw new InvalidOperationException(StoredRecordIdMissing);
+                    return TransactionResult.Rollback(new DeleteResult(DeleteOutcome.Unchanged, unchangedId));
                 }
 
                 var stamp = SaveStamp.Now();

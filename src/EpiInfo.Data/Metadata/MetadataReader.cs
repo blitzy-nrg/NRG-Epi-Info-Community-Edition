@@ -96,7 +96,8 @@ public sealed class FormLoadScope : IDisposable
 /// The form id is caller-supplied and always bound as an <see cref="DbType.Int32"/> parameter. The metadata
 /// tables keep their fixed, quoted names. A code-table or column name reaches statement text only in the catalog
 /// spelling <see cref="PhysicalSchema.Resolve"/> chose, written through <see cref="SqlIdentifier"/>. No form or
-/// field is named in code: every rule reads the rows of the requested form.
+/// field is named in code: form loads read the rows of the requested form, plus the other forms' names and
+/// page ids to check table ownership.
 /// </para>
 /// <para>
 /// The builder owns page and field ordering, normalisation, effective maximum length and grid columns.
@@ -159,6 +160,15 @@ internal static class MetadataReader
         ORDER BY f.[FieldId]
         """;
 
+    private const string OtherFormTableNamesQuery =
+        """
+        SELECT v.[ViewId], v.[Name], p.[PageId]
+        FROM [dbo].[metaViews] AS v
+        LEFT JOIN [dbo].[metaPages] AS p ON p.[ViewId] = v.[ViewId]
+        WHERE v.[ViewId] <> @viewId
+        ORDER BY v.[ViewId], p.[PageId]
+        """;
+
     // These types cannot be ordered directly, but a sorted code list can order by their text.
     private static readonly HashSet<string> TextOrderTypes = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -216,8 +226,10 @@ internal static class MetadataReader
     /// <item><description>The <c>metaPages</c> rows of the view, by <c>Position</c>, then <c>PageId</c>.</description></item>
     /// <item><description>Every <c>metaFields</c> row of the view joined to its <c>metaFieldTypes</c> name, system rows
     /// included, by <c>FieldId</c>. A NULL flag is false.</description></item>
-    /// <item><description>The catalog of schema <c>dbo</c>, against which <see cref="PhysicalSchema.Resolve"/> finds the
-    /// base table, the page tables, every field's column and every code table.</description></item>
+    /// <item><description>The other forms' <c>metaViews.Name</c> and <c>metaPages.PageId</c> values, including
+    /// forms with no pages, for the table ownership check.</description></item>
+    /// <item><description>The catalog of schema <c>dbo</c>, against which <see cref="PhysicalSchema.Resolve"/> checks
+    /// table ownership and finds the base table, the page tables, every field's column and every code table.</description></item>
     /// <item><description>The code list of each legal-values field (see
     /// <see cref="ReadCodeListsAsync"/>).</description></item>
     /// <item><description>The definition, from <see cref="FormDefinitionBuilder.Build"/>, and the schema, from
@@ -230,8 +242,8 @@ internal static class MetadataReader
     /// <exception cref="ArgumentNullException"><paramref name="runner"/> is null.</exception>
     /// <exception cref="FormNotFoundException"><paramref name="viewId"/> is not in <c>metaViews</c>.</exception>
     /// <exception cref="InvalidOperationException">
-    /// The base table, or one of its <c>UniqueKey</c>, <c>RecStatus</c>, <c>GlobalRecordId</c> and <c>FKEY</c>
-    /// columns, was not found; the API answers 500.
+    /// The base table did not resolve, another form claims it as its base, or one of its <c>UniqueKey</c>,
+    /// <c>RecStatus</c>, <c>GlobalRecordId</c> and <c>FKEY</c> columns did not resolve; the API answers 500.
     /// </exception>
     internal static Task<LoadedForm> LoadAsync(SqlCommandRunner runner, int viewId) =>
         LoadCoreAsync(runner, viewId, readOptions: true);
@@ -268,8 +280,16 @@ internal static class MetadataReader
 
         var raw = new RawFormMetadata(view, Array.AsReadOnly(pages), Array.AsReadOnly(fields));
 
+        var otherFormRows = await runner.QueryAsync<FormTableNameRow>(OtherFormTableNamesQuery, ViewIdParameters(viewId));
+        var otherForms = otherFormRows.GroupBy(row => row.ViewId)
+            .Select(group => new FormTableNames(
+                group.Key,
+                group.First().Name ?? string.Empty,
+                group.Where(row => row.PageId.HasValue).Select(row => row.PageId.GetValueOrDefault()).ToArray()))
+            .ToArray();
+
         var catalog = await PhysicalSchema.ReadCatalogAsync(runner);
-        var resolution = PhysicalSchema.Resolve(catalog, raw);
+        var resolution = PhysicalSchema.Resolve(catalog, raw, otherForms);
         if (resolution.BaseTable is null)
         {
             throw new InvalidOperationException(BaseTableMissing);
@@ -525,6 +545,15 @@ internal static class MetadataReader
         public string? Name { get; set; }
 
         public short Position { get; set; }
+    }
+
+    private sealed class FormTableNameRow
+    {
+        public int ViewId { get; set; }
+
+        public string? Name { get; set; }
+
+        public int? PageId { get; set; }
     }
 
     private sealed class FieldRow

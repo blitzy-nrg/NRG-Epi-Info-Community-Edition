@@ -76,6 +76,7 @@ public sealed class StatementBuilderTests
     [
         "AppLock",
         "LockedStatusSelect",
+        "StoredIdSelect",
         "BaseInsert",
         "PageInsert.Synth12",
         "PageInsert.Synth11",
@@ -232,7 +233,7 @@ public sealed class StatementBuilderTests
     {
         var raw = Raw() with { Fields = [Field(129, name, 1, 12, "Text")] };
         CatalogRow[] catalog = [.. Catalog(), new("Synth12", name, "nvarchar", 20)];
-        var resolution = PhysicalSchema.Resolve(catalog, raw);
+        var resolution = PhysicalSchema.Resolve(catalog, raw, []);
 
         Assert.Equal(ColumnStatus.Missing, Assert.Single(resolution.Raw.Fields).Column.Status);
     }
@@ -336,6 +337,154 @@ public sealed class StatementBuilderTests
         Assert.Equal("LastSaveLogonName", schema.LastSaveLogonName?.CatalogName);
         Assert.Equal("LastSaveTime", schema.LastSaveTime?.CatalogName);
     }
+
+    [Theory]
+    [InlineData("Ghost7")]
+    [InlineData("GHOST7")]
+    public void A_page_claimed_as_another_forms_base_is_excluded_from_reads_and_writes(string claimant)
+    {
+        var raw = new RawFormMetadata(new RawView(1, "Ghost"), [new(7, "Conflicting", 1), new(8, "Usable", 2)],
+            [Field(1, "Notes", 1, 7, "Text"), Field(2, "Answer", 1, 8, "Text")]);
+        CatalogRow[] catalog = [.. OwnershipBaseCatalog("Ghost"), .. OwnershipBaseCatalog("Ghost7"),
+            new("Ghost7", "Notes", "nvarchar", 40),
+            new("Ghost8", "GlobalRecordId", "nvarchar", 510), new("Ghost8", "Answer", "nvarchar", 40)];
+
+        var resolution = PhysicalSchema.Resolve(catalog, raw, [new(2, claimant, [])]);
+
+        Assert.Equal(new ResolvedPage(7, 1, null, null), resolution.Pages[0]);
+        Assert.Equal(ColumnStatus.NoPageTable, resolution.Raw.Fields[0].Column.Status);
+        Assert.Equal(new MetadataNote(MetadataNote.SeededSchema, "Ghost", null,
+            $"Page table Ghost7 for page 7 is also the base table of form {claimant}; the page is left out of reads and writes."),
+            Assert.Single(resolution.Notes));
+
+        var definition = FormDefinitionBuilder.Build(resolution.Raw).Definition;
+        Assert.Equal(FieldType.Unsupported, Assert.Single(definition.Pages[0].Fields).FieldType);
+        var schema = FormSchema.Create(definition, resolution);
+        Assert.Equal(8, Assert.Single(schema.Pages).PageId);
+        Assert.Equal(7, Assert.Single(schema.UnresolvedPageIds));
+        Assert.False(schema.TryGetField("Notes", out _));
+        Assert.DoesNotContain("[Ghost7]", RecordReader.BuildPageRows(schema), StringComparison.Ordinal);
+
+        var writes = RecordWriter.GroupValues(schema, new Dictionary<string, object?>(), everyPage: true);
+        Assert.Equal(8, Assert.Single(writes).Page.PageId);
+        var inserts = writes.Select(write => RecordWriter.BuildPageInsert(write.Page, FieldsOf(write)))
+            .Prepend(RecordWriter.BuildBaseInsert(schema));
+        Assert.All(inserts, sql => Assert.DoesNotContain("[Ghost7]", sql, StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("A", 12, "A1", 2, false)]
+    [InlineData("A1", 2, "A", 12, false)]
+    [InlineData("A", 12, "A1", 2, true)]
+    public void A_shared_page_is_refused_and_names_the_first_claimant(
+        string form, int pageId, string otherForm, int otherPageId, bool laterBaseClaim)
+    {
+        var raw = new RawFormMetadata(new RawView(1, form), [new(pageId, "Shared", 1)], []);
+        CatalogRow[] sharedTable = laterBaseClaim
+            ? [.. OwnershipBaseCatalog("A12")]
+            : [new("A12", "GlobalRecordId", "nvarchar", 510)];
+        CatalogRow[] catalog = [.. OwnershipBaseCatalog(form), .. OwnershipBaseCatalog(otherForm), .. sharedTable];
+        FormTableNames[] otherForms = laterBaseClaim
+            ? [new(3, "A12", []), new(2, otherForm, [otherPageId])]
+            : [new(2, otherForm, [otherPageId])];
+
+        var resolution = PhysicalSchema.Resolve(catalog, raw, otherForms);
+
+        Assert.Equal(new ResolvedPage(pageId, 1, null, null), Assert.Single(resolution.Pages));
+        Assert.Equal(new MetadataNote(MetadataNote.SeededSchema, form, null,
+            $"Page table A12 for page {pageId} is also the page table for page {otherPageId} of form {otherForm}; "
+            + "the page is left out of reads and writes."), Assert.Single(resolution.Notes));
+    }
+
+    [Fact]
+    public void A_page_with_the_base_role_is_refused_even_without_an_ownership_claim()
+    {
+        var raw = new RawFormMetadata(new RawView(1, "Survey"), [new(1, "Orphaned base", 1)], []);
+        CatalogRow[] catalog = [.. OwnershipBaseCatalog("Survey"), .. OwnershipBaseCatalog("Survey1")];
+
+        var resolution = PhysicalSchema.Resolve(catalog, raw, []);
+
+        Assert.Equal(new ResolvedPage(1, 1, null, null), Assert.Single(resolution.Pages));
+        Assert.Equal(new MetadataNote(MetadataNote.SeededSchema, "Survey", null,
+            "Page table Survey1 for page 1 has the base-table columns UniqueKey, RecStatus, GlobalRecordId and FKEY; "
+            + "the page is left out of reads and writes."), Assert.Single(resolution.Notes));
+    }
+
+    [Theory]
+    [InlineData("Survey1")]
+    [InlineData("SURVEY1")]
+    public void A_duplicate_base_claim_refuses_the_base_even_when_a_page_claim_is_earlier(string claimant)
+    {
+        var raw = new RawFormMetadata(new RawView(1, "Survey1"), [], []);
+        CatalogRow[] catalog = [.. OwnershipBaseCatalog("Survey1"), .. OwnershipBaseCatalog("Survey")];
+
+        var resolution = PhysicalSchema.Resolve(catalog, raw, [new(2, "Survey", [1]), new(3, claimant, [])]);
+
+        Assert.Null(resolution.BaseTable);
+        Assert.Empty(resolution.BaseColumns);
+        Assert.Equal(new MetadataNote(MetadataNote.SeededSchema, "Survey1", null,
+            $"Base table Survey1 is also the base table of form {claimant}; the form cannot be read."),
+            Assert.Single(resolution.Notes));
+    }
+
+    [Fact]
+    public void Another_forms_page_claim_does_not_displace_the_base_owner()
+    {
+        var raw = new RawFormMetadata(new RawView(1, "Survey1"), [], []);
+        CatalogRow[] catalog = [.. OwnershipBaseCatalog("Survey1"), .. OwnershipBaseCatalog("Survey")];
+
+        var resolution = PhysicalSchema.Resolve(catalog, raw, [new(2, "Survey", [1])]);
+
+        Assert.Equal("Survey1", resolution.BaseTable);
+        Assert.Empty(resolution.Notes);
+    }
+
+    [Theory]
+    [InlineData("Other")]
+    [InlineData("SURVEY1")]
+    [InlineData("SuRvEy1")]
+    public void Noncolliding_or_ambiguous_claims_leave_pages_and_missing_page_notes_unchanged(string otherForm)
+    {
+        var raw = new RawFormMetadata(new RawView(1, "Survey"), [new(1, "Usable", 1), new(2, "Missing", 2)],
+            [Field(1, "Answer", 1, 1, "Text")]);
+        CatalogRow[] catalog = [.. OwnershipBaseCatalog("Survey"), .. OwnershipBaseCatalog("Other"),
+            .. OwnershipBaseCatalog("SURVEY1"), new("Other9", "GlobalRecordId", "nvarchar", 510),
+            new("Survey1", "GlobalRecordId", "nvarchar", 510), new("Survey1", "Answer", "nvarchar", 40)];
+        var baseline = PhysicalSchema.Resolve(catalog, raw, []);
+
+        var resolution = PhysicalSchema.Resolve(catalog, raw, [new(1, "Survey", [1, 2]), new(2, otherForm, [9])]);
+
+        Assert.Equal(baseline.BaseTable, resolution.BaseTable);
+        Assert.Equal(baseline.BaseColumns.ToArray(), resolution.BaseColumns.ToArray());
+        Assert.Equal(baseline.Pages.ToArray(), resolution.Pages.ToArray());
+        Assert.Equal(baseline.Raw.Fields.ToArray(), resolution.Raw.Fields.ToArray());
+        Assert.Equal(new ResolvedPage(1, 1, "Survey1", "GlobalRecordId"), resolution.Pages[0]);
+        Assert.Equal(new ResolvedPage(2, 2, null, null), resolution.Pages[1]);
+        Assert.Equal(new MetadataNote(MetadataNote.SeededSchema, "Survey", null,
+            "Page table Survey2 for page 2 was not found in schema dbo; the page is left out of reads and writes."),
+            Assert.Single(resolution.Notes));
+    }
+
+    [Theory]
+    [InlineData(null, typeof(ArgumentNullException))]
+    [InlineData(false, typeof(ArgumentException))]
+    [InlineData(true, typeof(ArgumentException))]
+    public void Resolve_rejects_a_null_claim_list_null_claim_entry_or_missing_page_list(bool? hasForm, Type exceptionType)
+    {
+        FormTableNames[]? otherForms = hasForm switch
+        {
+            true => [new(2, "Other", null!)],
+            false => [null!],
+            null => null,
+        };
+
+        var error = Assert.Throws(exceptionType, () => PhysicalSchema.Resolve(Catalog(), Raw(), otherForms!));
+
+        Assert.Equal("otherForms", Assert.IsAssignableFrom<ArgumentException>(error).ParamName);
+    }
+
+    private static IEnumerable<CatalogRow> OwnershipBaseCatalog(string table) =>
+        Catalog().Where(row => row.TableName == FormName).Select(row => row with { TableName = table });
 
     // ---------------------------------------------------------------------------------------------------------
     // Legal-values code lists
@@ -504,7 +653,7 @@ public sealed class StatementBuilderTests
         var resolution = PhysicalSchema.Resolve(
             [new(table, "UniqueKey", "int", 4), new(table, "RecStatus", "smallint", 2),
                 new(table, "FKEY", "nvarchar", 510), new(table, "GlobalRecordId", "nvarchar", 510)],
-            raw);
+            raw, []);
         var built = FormDefinitionBuilder.Build(resolution.Raw);
         return new LoadedForm(built.Definition, FormSchema.Create(built.Definition, resolution), built.Notes, optionsRead);
     }
@@ -539,6 +688,25 @@ public sealed class StatementBuilderTests
 
         var id = Assert.Single(RecordWriter.BindRecordId(RecordId).Entries);
         Assert.Equal(new DbParameterEntry("id", RecordId, DbType.String, -1), id);
+    }
+
+    [Fact]
+    public void The_stored_id_read_for_an_already_deleted_record_uses_catalog_spelling_and_binds_only_the_id()
+    {
+        var schema = Build(catalog => catalog.Select(row => row.TableName != FormName
+            ? row
+            : row with
+            {
+                TableName = "SYNTH",
+                ColumnName = row.ColumnName == "GlobalRecordId" ? "GLOBALRECORDID" : row.ColumnName,
+            })).Schema;
+
+        Assert.Equal("SELECT [GLOBALRECORDID] FROM [dbo].[SYNTH] WHERE [GLOBALRECORDID] = @id",
+            RecordWriter.BuildStoredIdSelect(schema));
+
+        var variantId = RecordId + " ";
+        var id = Assert.Single(RecordWriter.BindRecordId(variantId).Entries);
+        Assert.Equal(new DbParameterEntry("id", variantId, DbType.String, -1), id);
     }
 
     [Fact]
@@ -1267,7 +1435,7 @@ public sealed class StatementBuilderTests
         PhysicalSchema.Resolve(
             [new(PermissionCatalogBase, "UniqueKey", "int", 4), new(PermissionCatalogBase, "RecStatus", "smallint", 2),
                 new(PermissionCatalogBase, "FKEY", "nvarchar", 510), PermissionTableKey(PermissionCatalogBase), .. pageTables],
-            new RawFormMetadata(new RawView(1, PermissionFormName), pages, []));
+            new RawFormMetadata(new RawView(1, PermissionFormName), pages, []), []);
 
     private static FormSchema BuildPermissionSchema(SchemaResolution resolution) =>
         FormSchema.Create(FormDefinitionBuilder.Build(resolution.Raw).Definition, resolution);
@@ -1290,7 +1458,7 @@ public sealed class StatementBuilderTests
             catalog = transform(catalog);
         }
 
-        var resolution = PhysicalSchema.Resolve(catalog.ToArray(), Raw());
+        var resolution = PhysicalSchema.Resolve(catalog.ToArray(), Raw(), []);
         var built = FormDefinitionBuilder.Build(resolution.Raw);
         var schema = FormSchema.Create(built.Definition, resolution);
         return new Pipeline(resolution, built, schema);
@@ -1408,6 +1576,7 @@ public sealed class StatementBuilderTests
         {
             "AppLock" => RecordWriter.AppLockStatement,
             "LockedStatusSelect" => RecordWriter.BuildLockedStatusSelect(schema),
+            "StoredIdSelect" => RecordWriter.BuildStoredIdSelect(schema),
             "BaseInsert" => RecordWriter.BuildBaseInsert(schema),
             "PageInsert.Synth12" => PageStatement(schema, "Synth12", insert: true),
             "PageInsert.Synth11" => PageStatement(schema, "Synth11", insert: true),

@@ -145,9 +145,9 @@ internal sealed class FormSchema
     internal IReadOnlyList<SchemaPage> Pages { get; }
 
     /// <summary>
-    /// Declared <c>metaPages.PageId</c> values in <c>Position</c>, then <c>PageId</c>, order whose table was missing,
-    /// ambiguous, or had no resolvable <c>GlobalRecordId</c>. Permission checks account for these pages even though
-    /// persistence skips them.
+    /// Declared <c>metaPages.PageId</c> values in <c>Position</c>, then <c>PageId</c>, order whose table did not
+    /// resolve, including tables refused by the ownership or page-role check. Permission checks account for these
+    /// pages even though persistence skips them.
     /// </summary>
     internal IReadOnlyList<int> UnresolvedPageIds { get; private init; } = [];
 

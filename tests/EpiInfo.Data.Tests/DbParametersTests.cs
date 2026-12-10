@@ -190,7 +190,7 @@ public sealed class DbParametersTests
             new("Form1", "Notes", sqlType, maxLength, catalogCodePage),
         ];
 
-        var column = Assert.Single(PhysicalSchema.Resolve(catalog, raw).Raw.Fields).Column;
+        var column = Assert.Single(PhysicalSchema.Resolve(catalog, raw, []).Raw.Fields).Column;
 
         Assert.Equal(new PhysicalColumn(ColumnStatus.Resolved, "Notes", sqlType, expectedCapacity, expectedCodePage), column);
     }

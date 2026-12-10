@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Net;
 using System.Security.Principal;
@@ -9,6 +10,8 @@ using EpiInfo.Api.Tests.Infrastructure;
 using EpiInfo.Data;
 using EpiInfo.Data.Sql;
 using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Logging;
 using Xunit;
 using Xunit.Abstractions;
@@ -29,8 +32,10 @@ namespace EpiInfo.Api.Tests.Integration;
 /// </para>
 /// <para>
 /// Distinct last-save sentinels on the test's own row prove that PUT and the first DELETE replace both stamps even
-/// when the API operations share a whole-second timestamp and process identity. The second DELETE preserves its
-/// sentinels and every other stored value.
+/// when the API operations share a whole-second timestamp and process identity. The second DELETE uses an equivalent
+/// id with a trailing space, preserves the sentinels and every other stored value, and audits the stored id.
+/// The writer's observer records each INSERT or UPDATE before execution, so zero new steps prove the second DELETE
+/// issued neither statement, even one that would leave the stored rows unchanged.
 /// </para>
 /// <para>
 /// Tables and columns are read from <c>metaViews</c>, <c>metaPages</c>, <c>sys.tables</c> and <c>sys.columns</c>, and the
@@ -87,7 +92,8 @@ public sealed class StoredDataContractTests
 
     /// <summary>
     /// SC-3 for one seeded form: POST, PUT, DELETE and a second DELETE through one API host, each checked against
-    /// the base and page rows by direct SQL, then the write audit entries the sequence produced.
+    /// the base and page rows by direct SQL, then the write audit entries the sequence produced. The first three
+    /// calls prove the observer sees writes for this record; the second DELETE must add no write step.
     /// </summary>
     /// <param name="form">The <c>metaViews.Name</c> of the form.</param>
     [Theory]
@@ -102,7 +108,10 @@ public sealed class StoredDataContractTests
         var logonName = PlatformLogonName();
         Assert.Equal(logonName, SaveStamp.CurrentLogonName());
 
-        await using var host = await ApiHost.StartAsync(new ApiHostOptions { Connection = ApiHostConnection.TestDatabase }, ct);
+        var writes = new ConcurrentQueue<WriteStep>();
+        Action<WriteStep> observer = writes.Enqueue;
+        await using var host = await ApiHost.StartAsync(ObservedHostOptions(observer), ct);
+        Assert.Same(observer, host.Services.GetRequiredService<DataStoreOptions>().WriteObserver);
         await using var connection = await fixture.Database.OpenAsync(ct);
 
         var tables = await ReadFormTablesAsync(connection, form, ct);
@@ -115,7 +124,10 @@ public sealed class StoredDataContractTests
         output.WriteLine($"{form} (viewId {viewId}), marker {marker}, fields: " +
             string.Join(", ", supplied.Select(value => $"{value.Table}.{value.Column} ({value.FieldType})")));
 
+        string[] baseAndPages = [tables.Base.Name, .. tables.Pages.Select(page => page.Name)];
+
         // POST: base row with both stamp pairs, one page row per page, nothing else written.
+        var writesBeforePost = writes.Count;
         var (postStart, postEnd, created) = await SendTimedAsync(
             host.Client, HttpMethod.Post, $"/api/forms/{viewId}/records", Body(supplied, updated: false), ct);
         string id;
@@ -132,6 +144,7 @@ public sealed class StoredDataContractTests
             AssertResponseValues(root, supplied, updated: false);
         }
 
+        AssertWriteSteps(writes, writesBeforePost, "POST", id, baseAndPages);
         output.WriteLine($"Created {id} (UniqueKey {uniqueKey})");
         var afterPost = await ReadRowsAsync(connection, tables, id, ct);
 
@@ -178,6 +191,7 @@ public sealed class StoredDataContractTests
 
         // PUT must replace both sentinel stamps and store the new values on every page without other changes.
         var beforePut = await SetLastSaveSentinelAsync(connection, tables, id, afterPost, PutSentinel, ct);
+        var writesBeforePut = writes.Count;
         var (putStart, putEnd, put) = await SendTimedAsync(
             host.Client, HttpMethod.Put, $"/api/forms/{viewId}/records/{id}", Body(supplied, updated: true), ct);
         using (put)
@@ -188,6 +202,7 @@ public sealed class StoredDataContractTests
             AssertResponseValues(record.RootElement, supplied, updated: true);
         }
 
+        AssertWriteSteps(writes, writesBeforePut, "PUT", id, baseAndPages);
         var afterPut = await ReadRowsAsync(connection, tables, id, ct);
         AssertLastSaveReplaced(tables.Base, beforePut, afterPut, logonName, putStart, putEnd);
         AssertUnchangedExcept(beforePut.Base, afterPut.Base, tables.Base.Name,
@@ -209,6 +224,7 @@ public sealed class StoredDataContractTests
 
         // DELETE must replace both sentinel stamps, set RecStatus to 0 and leave all page values unchanged.
         var beforeDelete = await SetLastSaveSentinelAsync(connection, tables, id, afterPut, DeleteSentinel, ct);
+        var writesBeforeDelete = writes.Count;
         var (deleteStart, deleteEnd, deleted) = await SendTimedAsync(
             host.Client, HttpMethod.Delete, $"/api/forms/{viewId}/records/{id}", body: null, ct);
         using (deleted)
@@ -216,6 +232,7 @@ public sealed class StoredDataContractTests
             await AssertNoContentAsync(deleted, "DELETE", ct);
         }
 
+        AssertWriteSteps(writes, writesBeforeDelete, "DELETE", id, tables.Base.Name);
         var afterDelete = await ReadRowsAsync(connection, tables, id, ct);
         Assert.Equal(0, Convert.ToInt32(afterDelete.Base[tables.Base.Column(RecStatusColumn)], CultureInfo.InvariantCulture));
         AssertLastSaveReplaced(tables.Base, beforeDelete, afterDelete, logonName, deleteStart, deleteEnd);
@@ -236,12 +253,18 @@ public sealed class StoredDataContractTests
             AssertResponseValues(read.RootElement, supplied, updated: true);
         }
 
-        // Second DELETE must preserve both sentinel stamps and every other stored value.
+        // SQL Server equality matches the trailing space under any collation; the audit must use the stored id.
+        var variantId = id + " ";
         var beforeSecondDelete = await SetLastSaveSentinelAsync(connection, tables, id, afterDelete, SecondDeleteSentinel, ct);
-        using (var again = await host.Client.DeleteAsync($"/api/forms/{viewId}/records/{id}", ct))
+        var writesBeforeSecondDelete = writes.Count;
+        using (var again = await host.Client.DeleteAsync($"/api/forms/{viewId}/records/{Uri.EscapeDataString(variantId)}", ct))
         {
             await AssertNoContentAsync(again, "second DELETE", ct);
         }
+
+        var secondDeleteWriteCount = writes.Count - writesBeforeSecondDelete;
+        output.WriteLine($"Second DELETE: {secondDeleteWriteCount} observed write step(s).");
+        Assert.Equal(0, secondDeleteWriteCount);
 
         var afterSecondDelete = await ReadRowsAsync(connection, tables, id, ct);
         AssertUnchangedExcept(beforeSecondDelete.Base, afterSecondDelete.Base, tables.Base.Name);
@@ -253,7 +276,39 @@ public sealed class StoredDataContractTests
         Assert.Equal(SecondDeleteSentinel.LogonName, afterSecondDelete.Base[tables.Base.Column(LastSaveLogonNameColumn)]);
         Assert.Equal(SecondDeleteSentinel.Time, afterSecondDelete.Base[tables.Base.Column(LastSaveTimeColumn)]);
 
-        AssertAuditEntries(host.Logs, viewId, id, marker, supplied);
+        AssertAuditEntries(host.Logs, viewId, id, variantId, marker, supplied);
+    }
+
+    private static ApiHostOptions ObservedHostOptions(Action<WriteStep> observer) => new()
+    {
+        Connection = ApiHostConnection.TestDatabase,
+        Configure = builder =>
+        {
+            var factory = builder.Services.Single(service => service.ServiceType == typeof(DataStoreOptions)).ImplementationFactory
+                ?? throw new InvalidOperationException("The API did not register a data store options factory.");
+            builder.Services.Replace(ServiceDescriptor.Singleton(services =>
+            {
+                var original = (DataStoreOptions)factory(services);
+                return new DataStoreOptions
+                {
+                    ConnectionString = original.ConnectionString,
+                    CommandTimeoutSeconds = original.CommandTimeoutSeconds,
+                    AuditSink = original.AuditSink,
+                    RollbackFailureSink = original.RollbackFailureSink,
+                    ConnectionReleaseObserver = original.ConnectionReleaseObserver,
+                    WriteObserver = observer,
+                };
+            }));
+        },
+    };
+
+    private void AssertWriteSteps(
+        ConcurrentQueue<WriteStep> writes, int start, string operation, string id, params string[] expectedTables)
+    {
+        var steps = writes.Skip(start).ToArray();
+        output.WriteLine($"{operation}: {steps.Length} observed write step(s).");
+        Assert.Equal(expectedTables, steps.Select(step => step.Table));
+        Assert.All(steps, step => Assert.Equal(id, step.GlobalRecordId));
     }
 
     // The stored-data contract's logon stamp: the Windows identity on Windows, as legacy writes it, and the process
@@ -415,12 +470,17 @@ public sealed class StoredDataContractTests
 
     /// <summary>
     /// The writer reports one audit entry per call, decided under its lock: create, update, delete, and
-    /// delete-unchanged for the second delete. Each entry names the form and the record, never a value.
+    /// delete-unchanged for the second delete. Each entry names the form and the stored record id, never the
+    /// equivalent spelling supplied on the second delete or a field value.
     /// </summary>
     private static void AssertAuditEntries(
-        LogCapture logs, int viewId, string id, string marker, IReadOnlyList<SuppliedValue> supplied)
+        LogCapture logs, int viewId, string id, string variantId, string marker, IReadOnlyList<SuppliedValue> supplied)
     {
-        var entries = logs.AuditEntries
+        var auditEntries = logs.AuditEntries;
+        Assert.DoesNotContain(auditEntries, entry => string.Equals(
+            entry.State.GetValueOrDefault(nameof(WriteAudit.GlobalRecordId)), variantId, StringComparison.Ordinal));
+
+        var entries = auditEntries
             .Where(entry => string.Equals(
                 entry.State.GetValueOrDefault(nameof(WriteAudit.GlobalRecordId)), id, StringComparison.Ordinal))
             .ToArray();

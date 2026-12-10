@@ -64,12 +64,19 @@ internal static class BaseColumnNames
         Array.AsReadOnly([FirstSaveLogonName, FirstSaveTime, LastSaveLogonName, LastSaveTime]);
 }
 
+/// <summary>The metadata from which a form's base and page table names are derived.</summary>
+/// <param name="ViewId"><c>metaViews.ViewId</c>.</param>
+/// <param name="Name"><c>metaViews.Name</c>, the base table name and page table name prefix.</param>
+/// <param name="PageIds">The form's <c>metaPages.PageId</c> values.</param>
+internal sealed record FormTableNames(int ViewId, string Name, IReadOnlyList<int> PageIds);
+
 /// <summary>The physical table of one <c>metaPages</c> row of the view.</summary>
 /// <param name="PageId"><c>metaPages.PageId</c>.</param>
 /// <param name="Position"><c>metaPages.Position</c>.</param>
 /// <param name="Table">
-/// The page table's catalog spelling; null when the table is missing, ambiguous ignoring case, or has no
-/// <c>GlobalRecordId</c> column, in which case the page is left out of every read and write.
+/// The page table's catalog spelling; null when the table or its <c>GlobalRecordId</c> is missing or ambiguous,
+/// the table is claimed by another form, or it has all the required base-table columns. A page with no resolved
+/// table is left out of every read and write.
 /// </param>
 /// <param name="GlobalRecordIdColumn">
 /// The catalog spelling of the page table's key column; null exactly when <paramref name="Table"/> is.
@@ -84,11 +91,16 @@ internal sealed record CodeTableRef(string Table, string Column, string SqlTypeN
 
 /// <summary>The outcome of <see cref="PhysicalSchema.Resolve"/> for one form.</summary>
 /// <param name="Raw">The input metadata with every field's <see cref="RawField.Column"/> filled.</param>
-/// <param name="BaseTable">The base table's catalog spelling, or null when it is missing or ambiguous.</param>
+/// <param name="BaseTable">
+/// The base table's catalog spelling, or null when it is missing, ambiguous, or another form claims it as its base.
+/// </param>
 /// <param name="BaseColumns">
 /// The resolved base columns only, keyed by the <see cref="BaseColumnNames"/> constants, ignoring case.
 /// </param>
-/// <param name="Pages">One entry per <c>metaPages</c> row, in the order of <see cref="RawFormMetadata.Pages"/>.</param>
+/// <param name="Pages">
+/// One entry per <c>metaPages</c> row, in the order of <see cref="RawFormMetadata.Pages"/>. Only tables that pass
+/// both the ownership and page-role checks have a catalog spelling and key.
+/// </param>
 /// <param name="CodeTables">The resolved code tables only, keyed by <c>metaFields.FieldId</c>.</param>
 /// <param name="Notes">
 /// The "Seeded schema" findings in a fixed order: base table, base columns, pages, fields, code tables.
@@ -185,6 +197,9 @@ internal static class PhysicalSchema
     /// <item><description>The base table is <c>metaViews.Name</c>; a page table is <c>metaViews.Name</c>
     /// followed by <c>metaPages.PageId</c>, never <c>metaFields.DataTableName</c>, which holds the base-table
     /// name in the seeded metadata.</description></item>
+    /// <item><description>Other forms claim their bases and pages by the same name matching. A page is unusable if
+    /// another form claims its table in either role, or if the table has all required base-table columns. A base is
+    /// unusable only for a conflicting base claim, not for a conflicting page claim.</description></item>
     /// <item><description>A field without a page gets <see cref="ColumnStatus.NotApplicable"/> because it has no page
     /// table to search; <see cref="FieldTypeMapper"/> determines system status by type name. A field whose page has no
     /// usable table gets <see cref="ColumnStatus.NoPageTable"/>; otherwise its name is matched among its page table's
@@ -193,15 +208,21 @@ internal static class PhysicalSchema
     /// </remarks>
     /// <param name="catalog">The rows <see cref="ReadCatalogAsync"/> returned, or synthetic rows of that shape.</param>
     /// <param name="raw">The form's metadata; the incoming <see cref="RawField.Column"/> values are ignored.</param>
+    /// <param name="otherForms">Forms that can claim tables; any entry with the current view id is ignored.</param>
     /// <returns>The resolution, with every field's column filled.</returns>
-    /// <exception cref="ArgumentNullException"><paramref name="catalog"/> or <paramref name="raw"/> is null.</exception>
-    /// <exception cref="ArgumentException">
-    /// <paramref name="raw"/> lacks its view or a list, or a list or the catalog holds a null entry.
+    /// <exception cref="ArgumentNullException">
+    /// <paramref name="catalog"/>, <paramref name="raw"/> or <paramref name="otherForms"/> is null.
     /// </exception>
-    internal static SchemaResolution Resolve(IReadOnlyList<CatalogRow> catalog, RawFormMetadata raw)
+    /// <exception cref="ArgumentException">
+    /// <paramref name="raw"/> lacks its view or a list, a list or the catalog holds a null entry, or another form
+    /// lacks its page list.
+    /// </exception>
+    internal static SchemaResolution Resolve(
+        IReadOnlyList<CatalogRow> catalog, RawFormMetadata raw, IReadOnlyList<FormTableNames> otherForms)
     {
         ArgumentNullException.ThrowIfNull(catalog);
         ArgumentNullException.ThrowIfNull(raw);
+        ArgumentNullException.ThrowIfNull(otherForms);
         if (raw.View is null || raw.Pages is null || raw.Fields is null)
         {
             throw new ArgumentException("The metadata must hold a view, a page list and a field list.", nameof(raw));
@@ -212,10 +233,16 @@ internal static class PhysicalSchema
             throw new ArgumentException("The page and field lists must not hold a null entry.", nameof(raw));
         }
 
+        if (otherForms.Any(form => form is null || (form.ViewId != raw.View.ViewId && form.PageIds is null)))
+        {
+            throw new ArgumentException("The other forms must not hold a null entry or lack a page list.", nameof(otherForms));
+        }
+
         var tables = new NameIndex<CatalogTable>(IndexCatalog(catalog), TableNameOf);
+        var (baseClaims, tableClaims) = IndexClaims(tables, otherForms, raw.View.ViewId);
         var notes = new NoteList(raw.View.Name);
 
-        var baseEntry = ResolveBaseTable(tables, raw.View.Name, notes);
+        var baseEntry = ResolveBaseTable(tables, raw.View.Name, baseClaims, notes);
         var baseColumns = new Dictionary<string, PhysicalColumn>(StringComparer.OrdinalIgnoreCase);
         if (baseEntry is not null)
         {
@@ -223,7 +250,7 @@ internal static class PhysicalSchema
         }
 
         var pageTables = new Dictionary<int, CatalogTable>();
-        var pages = ResolvePages(tables, raw, pageTables, notes);
+        var pages = ResolvePages(tables, raw, tableClaims, pageTables, notes);
         var fields = ResolveFields(raw.Fields, pageTables, notes);
         var codeTables = ResolveCodeTables(tables, fields, notes);
 
@@ -236,11 +263,43 @@ internal static class PhysicalSchema
             notes.ToReadOnly());
     }
 
-    private static CatalogTable? ResolveBaseTable(NameIndex<CatalogTable> tables, string formName, NoteList notes)
+    // Use exact catalog spellings as keys: two ordinally distinct tables can coexist in the catalog.
+    // Keep the first claim of either role for page diagnostics and the first base claim for base diagnostics.
+    private static (Dictionary<string, string> Bases, Dictionary<string, TableClaim> All) IndexClaims(
+        NameIndex<CatalogTable> tables, IReadOnlyList<FormTableNames> otherForms, int viewId)
+    {
+        var bases = new Dictionary<string, string>(StringComparer.Ordinal);
+        var all = new Dictionary<string, TableClaim>(StringComparer.Ordinal);
+        foreach (var form in otherForms.Where(form => form.ViewId != viewId).OrderBy(form => form.ViewId))
+        {
+            if (tables.Match(form.Name).Value is { } baseTable)
+            {
+                bases.TryAdd(baseTable.Name, form.Name);
+                all.TryAdd(baseTable.Name, new TableClaim(form.Name, PageId: null));
+            }
+
+            foreach (var pageId in form.PageIds.Order())
+            {
+                if (tables.Match(form.Name + pageId.ToString(CultureInfo.InvariantCulture)).Value is { } pageTable)
+                {
+                    all.TryAdd(pageTable.Name, new TableClaim(form.Name, pageId));
+                }
+            }
+        }
+
+        return (bases, all);
+    }
+
+    private static CatalogTable? ResolveBaseTable(
+        NameIndex<CatalogTable> tables, string formName, IReadOnlyDictionary<string, string> baseClaims, NoteList notes)
     {
         var match = tables.Match(formName);
         switch (match)
         {
+            case { Value: { } table } when baseClaims.TryGetValue(table.Name, out var claimant):
+                notes.Add(null, $"Base table {table.Name} is also the base table of form {claimant}; the form cannot be read.");
+                return null;
+
             case { Value: { } table }:
                 return table;
 
@@ -310,6 +369,7 @@ internal static class PhysicalSchema
     private static ResolvedPage[] ResolvePages(
         NameIndex<CatalogTable> tables,
         RawFormMetadata raw,
+        IReadOnlyDictionary<string, TableClaim> tableClaims,
         Dictionary<int, CatalogTable> pageTables,
         NoteList notes)
     {
@@ -328,6 +388,24 @@ internal static class PhysicalSchema
                     switch (table.Columns.Match(BaseColumnNames.GlobalRecordId))
                     {
                         case { Value: { } key }:
+                            if (tableClaims.TryGetValue(table.Name, out var claim))
+                            {
+                                var claimedRole = claim.PageId is int claimedPageId
+                                    ? $"the page table for page {claimedPageId.ToString(CultureInfo.InvariantCulture)} "
+                                        + $"of form {claim.FormName}"
+                                    : $"the base table of form {claim.FormName}";
+                                notes.Add(null, $"Page table {table.Name} for page {pageId} is also {claimedRole}; {LeftOut}.");
+                                break;
+                            }
+
+                            // A table with the full base role is not a page, even when no view still claims it.
+                            if (BaseColumnNames.Required.All(name => table.Columns.Match(name).Value is not null))
+                            {
+                                notes.Add(null, $"Page table {table.Name} for page {pageId} has the base-table columns "
+                                    + $"UniqueKey, RecStatus, GlobalRecordId and FKEY; {LeftOut}.");
+                                break;
+                            }
+
                             pages[i] = new ResolvedPage(page.PageId, page.Position, table.Name, key.Name);
                             pageTables.TryAdd(page.PageId, table);
                             break;
@@ -589,6 +667,9 @@ internal static class PhysicalSchema
     private sealed record CatalogColumn(string Name, string? TypeName, short? MaxLength, int? CodePage);
 
     private sealed record CatalogTable(string Name, NameIndex<CatalogColumn> Columns);
+
+    // A null page id identifies a base claim.
+    private readonly record struct TableClaim(string FormName, int? PageId);
 
     // Dapper binds settable properties by column name, whatever the SQL type's exact CLR mapping.
     private sealed class CatalogRowData
