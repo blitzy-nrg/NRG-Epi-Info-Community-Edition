@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { ConfirmDialog } from './ConfirmDialog';
 import { FindRecordDialog } from './FindRecordDialog';
+import { MessageDialog } from './MessageDialog';
 import { configureApi, resetApi } from '../api/client';
 import type { FetchLike } from '../api/client';
 import type { FieldDef, FormDefinition, ListResponse, SearchResponse, SearchResult } from '../api/contract';
@@ -788,6 +790,33 @@ describe('FindRecordDialog', () => {
     expect(onOpen).toHaveBeenCalledWith(SMITH_MATCH);
   });
 
+  it('groups the heading, criteria and actions in one direct child before the results scroller', async () => {
+    replies.push(ok({ items: [SMITH_MATCH], total: 1, truncated: false }));
+    renderDialog();
+
+    addCriterion('Surname');
+    setControl('Surname', '*');
+    clickSearch();
+
+    const table = await screen.findByRole('table', { name: 'Matching records' });
+    const results = table.closest('.table-scroll');
+    const dialog = screen.getByRole('dialog', { name: 'Find record' });
+    const controls = screen.getByRole('heading', { name: 'Find record' }).parentElement;
+    expect(controls?.parentElement).toBe(dialog);
+    expect(results?.parentElement).toBe(dialog);
+    expect(controls?.nextElementSibling).toBe(results);
+    for (const control of [
+      screen.getByLabelText('Field'),
+      screen.getByRole('button', { name: 'Add criterion' }),
+      screen.getByLabelText('Surname'),
+      screen.getByRole('button', { name: 'Remove Surname' }),
+      screen.getByRole('button', { name: 'Search' }),
+      screen.getByRole('button', { name: 'Close' }),
+    ]) {
+      expect(controls?.contains(control)).toBe(true);
+    }
+  });
+
   it('marks only deleted matches in the Status column when deleted records are included', async () => {
     const deleted: SearchResult = {
       ...SMITH_MATCH,
@@ -1062,6 +1091,108 @@ describe('FindRecordDialog keyboard focus', () => {
     expect(document.activeElement).toBe(dialog);
     expect(fireEvent.keyDown(dialog, { key: 'Tab' })).toBe(false);
     expect(document.activeElement).toBe(screen.getByLabelText('Field'));
+  });
+});
+
+describe('Modal focus return', () => {
+  it.each([
+    { target: 'the opener', disabled: false },
+    { target: 'the fallback', disabled: true },
+  ])('returns focus to $target with preventScroll', async ({ disabled }) => {
+    const background = (openerDisabled: boolean) => (
+      <>
+        <h1 tabIndex={-1}>Workspace</h1>
+        <button type="button" disabled={openerDisabled}>Delete record</button>
+      </>
+    );
+    const { rerender } = render(background(false));
+    const opener = screen.getByRole('button', { name: 'Delete record' });
+    const fallback = screen.getByRole('heading', { name: 'Workspace' });
+    opener.focus();
+    const modal = render(
+      <ConfirmDialog
+        title="Confirm deletion"
+        message="Mark this record as deleted?"
+        confirmLabel="Delete"
+        onConfirm={vi.fn()}
+        onCancel={() => { modal.unmount(); }}
+        returnFocusRef={{ current: fallback }}
+      />,
+    );
+    rerender(background(disabled));
+    const destination = disabled ? fallback : opener;
+    const focus = vi.spyOn(HTMLElement.prototype, 'focus');
+    try {
+      fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+
+      await waitFor(() => expect(document.activeElement).toBe(destination));
+      expect(focus.mock.calls.filter((_, index) => focus.mock.contexts[index] === destination)).toEqual([
+        [{ preventScroll: true }],
+      ]);
+    } finally {
+      focus.mockRestore();
+    }
+  });
+});
+
+describe('Modal scroll lock', () => {
+  const lock = 'data-modal-scroll-lock';
+
+  it.each([
+    { outerType: 'Find', innerType: 'Message' },
+    { outerType: 'Confirm', innerType: 'Message' },
+    { outerType: 'Confirm', innerType: 'Confirm' },
+  ] as const)('keeps the root locked when $innerType closes over $outerType', async ({ outerType, innerType }) => {
+    const root = document.documentElement;
+    expect(root.hasAttribute(lock)).toBe(false);
+    render(<button type="button">Open dialog</button>);
+    const opener = screen.getByRole('button', { name: 'Open dialog' });
+    opener.focus();
+
+    const closeOuter = (): void => { outer.unmount(); };
+    const outer = render(outerType === 'Find'
+      ? <FindRecordDialog definition={definition} includeDeleted={false} onOpen={vi.fn()} onClose={closeOuter} />
+      : <ConfirmDialog title="Confirm" message="Continue?" confirmLabel="Continue" onConfirm={vi.fn()} onCancel={closeOuter} />);
+    expect(root.hasAttribute(lock)).toBe(true);
+    const outerFocus = outerType === 'Find' ? screen.getByLabelText('Field') : screen.getByRole('button', { name: 'Cancel' });
+    expect(document.activeElement).toBe(outerFocus);
+
+    const closeInner = (): void => { inner.unmount(); };
+    const inner = render(innerType === 'Message'
+      ? <MessageDialog title="Message" message="Check the form." onClose={closeInner} />
+      : <ConfirmDialog
+          title="Confirm again"
+          message="Continue?"
+          confirmLabel="Continue"
+          cancelLabel="Keep editing"
+          onConfirm={vi.fn()}
+          onCancel={closeInner}
+        />);
+    expect(root.hasAttribute(lock)).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: innerType === 'Message' ? 'OK' : 'Keep editing' }));
+    expect(root.hasAttribute(lock)).toBe(true);
+    await waitFor(() => expect(document.activeElement).toBe(outerFocus));
+    expect(root.hasAttribute(lock)).toBe(true);
+
+    fireEvent.keyDown(outerFocus, { key: 'Escape' });
+    expect(root.hasAttribute(lock)).toBe(false);
+    await waitFor(() => expect(document.activeElement).toBe(opener));
+  });
+
+  it('restores a pre-existing root lock attribute exactly', () => {
+    const root = document.documentElement;
+    root.setAttribute(lock, 'previous');
+    try {
+      const { unmount } = render(
+        <FindRecordDialog definition={definition} includeDeleted={false} onOpen={vi.fn()} onClose={vi.fn()} />,
+      );
+      expect(root.getAttribute(lock)).not.toBe('previous');
+      unmount();
+      expect(root.getAttribute(lock)).toBe('previous');
+    } finally {
+      cleanup();
+      root.removeAttribute(lock);
+    }
   });
 });
 

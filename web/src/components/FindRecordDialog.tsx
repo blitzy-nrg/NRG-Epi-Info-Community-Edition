@@ -533,67 +533,69 @@ export function FindRecordDialog({ definition, includeDeleted, onOpen, onClose }
         ref={dialogRef}
         onKeyDown={onKeyDown}
       >
-        <h2 id={titleId}>Find record</h2>
-        <p role="status" className="visually-hidden">{status}</p>
-        <label htmlFor={pickerId} className="field-label">
-          Field
-        </label>
-        <select
-          id={pickerId}
-          ref={initialFocusRef}
-          className="field-control"
-          value={pickerValue}
-          disabled={noneLeft}
-          onChange={(event) => setSelected(event.target.value)}
-        >
-          {available.map((field) => (
-            <option key={field.name} value={field.name}>
-              {labelOf(field)}
-            </option>
-          ))}
-        </select>
-        <button type="button" className="button" disabled={noneLeft} onClick={addCriterion}>
-          Add criterion
-        </button>
-        {aboveRows.length > 0 ? (
-          <div role="alert">
-            {aboveRows.map((message, index) => (
-              <p key={index} className="field-error">
-                {message}
-              </p>
+        <div className="find-controls">
+          <h2 id={titleId}>Find record</h2>
+          <p role="status" className="visually-hidden">{status}</p>
+          <label htmlFor={pickerId} className="field-label">
+            Field
+          </label>
+          <select
+            id={pickerId}
+            ref={initialFocusRef}
+            className="field-control"
+            value={pickerValue}
+            disabled={noneLeft}
+            onChange={(event) => setSelected(event.target.value)}
+          >
+            {available.map((field) => (
+              <option key={field.name} value={field.name}>
+                {labelOf(field)}
+              </option>
             ))}
-          </div>
-        ) : null}
-        {rows.map((row, index) => (
-          <CriterionRow
-            key={row.field.name}
-            row={row}
-            label={labelOf(row.field)}
-            id={`${rowIdBase}-row${index}`}
-            messages={messagesFor(rowErrors, row.field.name)}
-            onChange={(change) => updateRow(row.field.name, change)}
-            onRemove={() => removeCriterion(row.field.name)}
-          />
-        ))}
-        <button
-          type="button"
-          className="button button--primary"
-          disabled={rows.length === 0}
-          aria-disabled={searching ? 'true' : undefined}
-          onClick={search}
-        >
-          Search
-        </button>
-        <button type="button" className="button" onClick={onClose}>
-          Close
-        </button>
-        {connectionFailure !== null ? (
-          <ConnectionBanner detail={connectionFailure.detail} onRetry={retry} busy={searching} />
-        ) : null}
-        {outcome?.kind === 'notice' ? <Notice tone="error" message={outcome.message} /> : null}
-        {staleResults ? <p>{STALE_RESULTS}</p> : null}
-        {noMatch ? <div className="notice"><p>{NO_MATCH}</p></div> : null}
-        {truncation !== null ? <p>{truncation}</p> : null}
+          </select>
+          <button type="button" className="button" disabled={noneLeft} onClick={addCriterion}>
+            Add criterion
+          </button>
+          {aboveRows.length > 0 ? (
+            <div role="alert">
+              {aboveRows.map((message, index) => (
+                <p key={index} className="field-error">
+                  {message}
+                </p>
+              ))}
+            </div>
+          ) : null}
+          {rows.map((row, index) => (
+            <CriterionRow
+              key={row.field.name}
+              row={row}
+              label={labelOf(row.field)}
+              id={`${rowIdBase}-row${index}`}
+              messages={messagesFor(rowErrors, row.field.name)}
+              onChange={(change) => updateRow(row.field.name, change)}
+              onRemove={() => removeCriterion(row.field.name)}
+            />
+          ))}
+          <button
+            type="button"
+            className="button button--primary"
+            disabled={rows.length === 0}
+            aria-disabled={searching ? 'true' : undefined}
+            onClick={search}
+          >
+            Search
+          </button>
+          <button type="button" className="button" onClick={onClose}>
+            Close
+          </button>
+          {connectionFailure !== null ? (
+            <ConnectionBanner detail={connectionFailure.detail} onRetry={retry} busy={searching} />
+          ) : null}
+          {outcome?.kind === 'notice' ? <Notice tone="error" message={outcome.message} /> : null}
+          {staleResults ? <p>{STALE_RESULTS}</p> : null}
+          {noMatch ? <div className="notice"><p>{NO_MATCH}</p></div> : null}
+          {truncation !== null ? <p>{truncation}</p> : null}
+        </div>
         {response !== null && response.items.length > 0 ? (
           <div className="table-scroll">
             <table className="record-grid">

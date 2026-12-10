@@ -1,4 +1,5 @@
 import { useId, useLayoutEffect, useRef, useState } from 'react';
+import type { RefObject } from 'react';
 import type { FieldDef, FormDefinition, PageDef } from '../api/contract';
 import { useFieldEvents } from '../checkcode/fieldEvents';
 import { ActionBar } from '../components/ActionBar';
@@ -22,6 +23,8 @@ export type RecordEditorProps = {
   actions: RecordSessionActions;
   /** Asks to soft-delete the shown record; the workspace confirms before calling `actions.remove`. */
   onRequestDelete: () => void;
+  /** The workspace heading, used when field-event feedback leaves no focused control. */
+  returnFocusRef?: RefObject<HTMLElement>;
 };
 
 /* -------------------------------------------------------------- Check-code field events (P1) */
@@ -46,6 +49,7 @@ function useEditorFieldEvents(
   definition: FormDefinition,
   state: RecordSessionState,
   actions: RecordSessionActions,
+  returnFocusRef?: RefObject<HTMLElement>,
 ): EditorFieldEvents {
   const deleted = isRecordReadOnly(state);
   // A record being loaded or deleted, or never shown, raises no event either.
@@ -93,11 +97,12 @@ function useEditorFieldEvents(
   const current = events.dialogs[0];
   const dialogOpen = current !== undefined;
 
-  // A DIALOG is modal: opening it moves focus from the field that holds it to its OK button, and closing it gives
-  // focus back to that field in a microtask after the dialog unmounts. Legacy showed a MessageBox, which raised no
-  // Leave or Enter on the form's controls, so these focus moves neither validate the field nor raise a field event.
-  // Without this, a Before block that shows a DIALOG would show it again on every close. The open phase is covered
-  // by `dialogOpen`, which the handlers already see; the focus return by a flag held for one macrotask.
+  // A DIALOG is modal: opening it moves focus from the active control to its OK button, and closing it restores
+  // focus to that control, or to the heading when it is no longer usable, in a microtask after the dialog unmounts.
+  // Legacy showed a MessageBox, which raised no Leave or Enter on the form's controls, so these focus moves neither
+  // validate the field nor raise a field event. Without this, a Before block that shows a DIALOG would show it
+  // again on every close. The open phase is covered by `dialogOpen`, which the handlers already see; the focus
+  // return by a flag held for one macrotask.
   const dialogWasOpenRef = useRef(false);
   const focusReturnRef = useRef(false);
   useLayoutEffect(() => {
@@ -141,7 +146,12 @@ function useEditorFieldEvents(
     // One dialog at a time, in execution order: closing it shows the next.
     dialog:
       current === undefined ? null : (
-        <MessageDialog message={current.message} title={current.title} onClose={events.dismissDialog} />
+        <MessageDialog
+          message={current.message}
+          title={current.title}
+          onClose={events.dismissDialog}
+          returnFocusRef={returnFocusRef}
+        />
       ),
     // A failed call or a check-code runtime error; neither blocks Save or changes what is on screen.
     notices: events.notices.map((notice) => (
@@ -150,6 +160,7 @@ function useEditorFieldEvents(
         message={notice.message}
         tone="error"
         onDismiss={() => events.dismissNotice(notice.id)}
+        returnFocusRef={returnFocusRef}
       />
     )),
     save,
@@ -197,7 +208,9 @@ function offPageErrorSummary(
  * the status bar, and its Save and Delete are disabled. The selected page survives record navigation;
  * revealing a page from the error summary focuses its tab, not a field that would raise FieldBefore.
  */
-export function RecordEditor({ definition, state, actions, onRequestDelete }: RecordEditorProps): JSX.Element {
+export function RecordEditor({
+  definition, state, actions, onRequestDelete, returnFocusRef,
+}: RecordEditorProps): JSX.Element {
   const panelId = useId();
   const editorRef = useRef<HTMLDivElement>(null);
   const focusRevealedTab = useRef(false);
@@ -237,7 +250,7 @@ export function RecordEditor({ definition, state, actions, onRequestDelete }: Re
     }
   });
 
-  const fieldEvents = useEditorFieldEvents(definition, state, actions);
+  const fieldEvents = useEditorFieldEvents(definition, state, actions, returnFocusRef);
   const deleted = isRecordReadOnly(state);
   const loading = state.busy === 'loading';
   const draftSessionReady = isDraftSessionReady(state);

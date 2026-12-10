@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { api, ApiError } from '../api/client';
 import type { FormSummary } from '../api/contract';
 import { ConnectionBanner } from '../components/ConnectionBanner';
@@ -42,6 +42,8 @@ export function FormsList({ onOpen, onLoaded }: FormsListProps): JSX.Element {
   const [failure, setFailure] = useState<LoadFailure | null>(null);
   const [loading, setLoading] = useState(true);
   const loadedCallback = useRef(onLoaded);
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  const retryButtonRef = useRef<HTMLButtonElement>(null);
 
   // A new callback receives future results without triggering another load.
   useEffect(() => {
@@ -73,6 +75,19 @@ export function FormsList({ onOpen, onLoaded }: FormsListProps): JSX.Element {
     return () => controller.abort();
   }, [attempt]);
 
+  // Wait for the outcome to remove the banner or re-enable Retry. Leave focus elsewhere alone.
+  useLayoutEffect(() => {
+    if (attempt === 0 || loading) {
+      return;
+    }
+
+    const active = document.activeElement;
+    const retryButton = retryButtonRef.current;
+    if (active === null || active === document.body || active === retryButton) {
+      (retryButton ?? headingRef.current)?.focus({ preventScroll: true });
+    }
+  }, [attempt, loading]);
+
   // The banner stays up while the retry is in flight, showing its own progress, so the failure is
   // replaced only by the retry's outcome.
   const retry = (): void => {
@@ -84,7 +99,7 @@ export function FormsList({ onOpen, onLoaded }: FormsListProps): JSX.Element {
   if (failure !== null) {
     content =
       failure.kind === 'connection' ? (
-        <ConnectionBanner detail={failure.detail} onRetry={retry} busy={loading} />
+        <ConnectionBanner detail={failure.detail} onRetry={retry} busy={loading} retryButtonRef={retryButtonRef} />
       ) : (
         <Notice tone="error" message={failure.detail} />
       );
@@ -109,7 +124,10 @@ export function FormsList({ onOpen, onLoaded }: FormsListProps): JSX.Element {
 
   return (
     <div className="forms-list">
-      <h1>Forms</h1>
+      <h1 ref={headingRef} tabIndex={-1}>Forms</h1>
+      <p role="status" className="visually-hidden">
+        {attempt > 0 && !loading && failure === null ? 'Connection restored. Forms loaded.' : null}
+      </p>
       {content}
     </div>
   );

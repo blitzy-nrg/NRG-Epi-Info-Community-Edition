@@ -1,7 +1,14 @@
 import { useId, useState } from 'react';
+import type { RefObject } from 'react';
 import { useModalFocus } from './ConfirmDialog';
 
-export type MessageDialogProps = { message: string; title: string | null; onClose: () => void };
+export type MessageDialogProps = {
+  message: string;
+  title: string | null;
+  onClose: () => void;
+  /** A stable focus target if the opener was disabled or removed. */
+  returnFocusRef?: RefObject<HTMLElement>;
+};
 
 /**
  * The message box of a check-code DIALOG statement. It shows one dialog of a
@@ -10,7 +17,7 @@ export type MessageDialogProps = { message: string; title: string | null; onClos
  * order. Each presentation mounts a new dialog and focuses OK so even two
  * identical messages are announced separately.
  */
-export function MessageDialog({ message, title, onClose }: MessageDialogProps): JSX.Element {
+export function MessageDialog({ message, title, onClose, returnFocusRef }: MessageDialogProps): JSX.Element {
   const [presentation, setPresentation] = useState(0);
   const close = (): void => {
     setPresentation((previous) => previous + 1);
@@ -22,15 +29,16 @@ export function MessageDialog({ message, title, onClose }: MessageDialogProps): 
       message={message}
       title={title}
       onClose={close}
+      returnFocusRef={returnFocusRef}
     />
   );
 }
 
 // The message is plain text; the .dialog rules keep the program's line breaks.
-function MessagePresentation({ message, title, onClose }: MessageDialogProps): JSX.Element {
+function MessagePresentation({ message, title, onClose, returnFocusRef }: MessageDialogProps): JSX.Element {
   const titleId = useId();
   const messageId = useId();
-  const { dialogRef, initialFocusRef, onKeyDown } = useModalFocus<HTMLButtonElement>(onClose);
+  const { dialogRef, initialFocusRef, onKeyDown } = useModalFocus<HTMLButtonElement>(onClose, { returnFocusRef });
   // A DIALOG without TITLETEXT has no title, which legacy represents as "";
   // a blank heading would leave the dialog without an accessible name.
   const heading = title === null || title.trim() === '' ? 'Message' : title;

@@ -10,9 +10,10 @@
  * contrast.test.ts checks contrast in the palettes in tokens.css.
  *
  * Class and attribute hooks work alongside element selectors; no IDs are
- * used as selectors. Do not set overflow on html, body, .app or .workspace:
- * keep the sticky bars tied to the viewport and fix any horizontal overflow
- * at 360 px rather than hide it.
+ * used as selectors. Do not set overflow on html, body, .app or .workspace
+ * except for the temporary modal lock on html, whose overflow applies to the
+ * viewport. Keep the sticky bars viewport-bound and fix horizontal overflow
+ * at 360 px rather than hiding it.
  */
 
 /* ---------------------------------------------------------------- Base */
@@ -190,10 +191,9 @@ textarea {
   margin-block-start: auto;
 }
 
-/* Dialogs and the workspace sections (the records list and the uncertain-save
-   panel) flow their children: buttons, labels and inputs share a line while
-   block content takes a line of its own. */
-:is(.dialog, .workspace > section) {
+/* Dialogs, the Find controls, and workspace sections flow their children:
+   buttons, labels and inputs share a line while block content takes its own. */
+:is(.dialog, .find-controls, .workspace > section) {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -201,7 +201,7 @@ textarea {
   gap: var(--space-3);
 }
 
-:is(.dialog, .workspace > section) > :is(h1, h2, h3, p, div, section, form, ul, ol, table, fieldset) {
+:is(.dialog, .find-controls, .workspace > section) > :is(h1, h2, h3, p, div, section, form, ul, ol, table, fieldset) {
   flex: 1 1 100%;
   min-width: 0;
 }
@@ -210,9 +210,10 @@ textarea {
   margin-inline: var(--space-4);
 }
 
-/* Banners and notices are inset from the screen edge on their own; inside an
-   already inset container they line up with its content instead. */
-:is(.dialog, .forms-list, .workspace > section) :is(.notice, .connection-banner) {
+/* Banners and notices are inset from the screen edge on their own; in a
+   dialog (including its Find controls), forms list or workspace section
+   they line up with the surrounding content instead. */
+:is(.dialog, .find-controls, .forms-list, .workspace > section) :is(.notice, .connection-banner) {
   margin-inline: 0;
 }
 
@@ -781,6 +782,14 @@ fieldset:has(input[type="radio"][aria-invalid="true"]) {
 
 /* -------------------------------------------------------------- Dialogs */
 
+html[data-modal-scroll-lock] {
+  overflow: hidden;
+}
+
+html[data-modal-scroll-lock="reserve-gutter"] {
+  scrollbar-gutter: stable;
+}
+
 .dialog-backdrop {
   position: fixed;
   inset: 0;
@@ -816,7 +825,33 @@ fieldset:has(input[type="radio"][aria-invalid="true"]) {
   box-shadow: var(--shadow-md);
 }
 
-.dialog > h2 {
+.dialog,
+.dialog .table-scroll {
+  overscroll-behavior: contain;
+}
+
+/* Find uses the dialog's scrollport for both axes. Pin the controls to its
+   padded inline edge while letting them scroll vertically above the results. */
+.find-controls {
+  position: sticky;
+  inset-inline-start: 0;
+}
+
+.dialog > .table-scroll {
+  flex: none;
+  width: max-content;
+  min-width: 100%;
+  max-width: none;
+  max-height: none;
+  overflow: visible;
+}
+
+/* When stuck, cover the dialog's top padding so rows cannot show above the header. */
+.dialog > .table-scroll .record-grid thead th {
+  inset-block-start: calc(-1 * var(--space-5));
+}
+
+:is(.dialog, .find-controls) > h2 {
   font-size: var(--font-size-lg);
 }
 

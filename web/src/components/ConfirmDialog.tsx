@@ -33,8 +33,10 @@ const modalStack: ModalEntry[] = [];
 const managedInert = new Set<Element>();
 let observer: MutationObserver | undefined;
 let pendingReturn: ReturnTarget | undefined;
+let previousScrollLock: string | null = null;
 
 const TABBABLE = 'button, input, select, textarea, a[href], [tabindex]';
+const SCROLL_LOCK = 'data-modal-scroll-lock';
 
 function canFocus(element: Element | null): element is HTMLElement {
   if (
@@ -99,11 +101,11 @@ function hasTabStopBeyond(candidates: NodeListOf<HTMLElement>, active: HTMLEleme
   return false;
 }
 
-function tryFocus(element: HTMLElement | null): boolean {
+function tryFocus(element: HTMLElement | null, options?: FocusOptions): boolean {
   if (!canFocus(element)) {
     return false;
   }
-  element.focus();
+  element.focus(options);
   return document.activeElement === element;
 }
 
@@ -119,7 +121,7 @@ function recoverFocus(modal: ModalEntry): void {
   if (focusInside(modal, modal.lastFocused) || focusInside(modal, modal.initialFocusRef.current)) {
     return;
   }
-  if (!candidatesInTabOrder(modal.dialog.querySelectorAll<HTMLElement>(TABBABLE)).some(tryFocus)) {
+  if (!candidatesInTabOrder(modal.dialog.querySelectorAll<HTMLElement>(TABBABLE)).some((element) => tryFocus(element))) {
     tryFocus(modal.dialog);
   }
 }
@@ -267,6 +269,12 @@ function onDocumentKeyDown(event: globalThis.KeyboardEvent): void {
 }
 
 function startModalGuards(): void {
+  const root = document.documentElement;
+  previousScrollLock = root.getAttribute(SCROLL_LOCK);
+  // Reserve only an existing classic scrollbar gutter; overlay scrollbars take no layout space.
+  const reserveGutter = root.clientWidth < window.innerWidth && getComputedStyle(root).scrollbarGutter === 'auto';
+  root.setAttribute(SCROLL_LOCK, reserveGutter ? 'reserve-gutter' : '');
+
   document.addEventListener('focusin', onFocusIn, true);
   document.addEventListener('focusout', onFocusOut, true);
   document.addEventListener('keydown', onDocumentKeyDown, true);
@@ -294,6 +302,14 @@ function stopModalGuards(): void {
   document.removeEventListener('keydown', onDocumentKeyDown, true);
   document.removeEventListener('mousedown', blockOutsidePress, true);
   document.removeEventListener('click', blockOutsidePress, true);
+
+  const root = document.documentElement;
+  if (previousScrollLock === null) {
+    root.removeAttribute(SCROLL_LOCK);
+  } else {
+    root.setAttribute(SCROLL_LOCK, previousScrollLock);
+  }
+  previousScrollLock = null;
 }
 
 function unregisterModal(modal: ModalEntry): void {
@@ -327,23 +343,28 @@ function unregisterModal(modal: ModalEntry): void {
         if (!focusInside(top, destination.opener)) {
           recoverFocus(top);
         }
-      } else if (!tryFocus(destination.opener)) {
-        tryFocus(destination.fallback?.current ?? null);
+      } else {
+        // Returning to a sticky opener must not move the background viewport.
+        const options = { preventScroll: true };
+        if (!tryFocus(destination.opener, options)) {
+          tryFocus(destination.fallback?.current ?? null, options);
+        }
       }
     });
   }
 }
 
 /**
- * The topmost dialog owns focus, Tab and Escape while the background is inert.
+ * The topmost dialog owns focus, Tab and Escape while the background is inert
+ * and viewport scrolling is locked.
  * On open, focus the initial element or the dialog itself if it cannot accept
  * focus. Escaped or lost focus returns to the last usable control, then the
  * initial control, the first tabbable, or the dialog.
  *
- * On close, release inertness before restoring focus to the opener, the
- * preceding modal, or returnFocusRef. Restoration runs in a microtask so a
- * replacement mounted in the same commit can inherit the opener without
- * focusing the background between presentations.
+ * On close, update inertness and release the scroll lock if this is the last
+ * modal, before restoring focus to the opener, preceding modal or returnFocusRef.
+ * Restoration runs in a microtask so a replacement mounted in the same commit
+ * can inherit the opener without focusing the background between presentations.
  */
 export function useModalFocus<T extends HTMLElement>(
   onEscape: () => void,

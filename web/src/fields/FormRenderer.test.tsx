@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { useRef } from 'react';
 import { configureApi, resetApi } from '../api/client';
 import type { FetchLike } from '../api/client';
 import type { FieldDef, FieldEventResponse, FormDefinition, PageDef, RecordDto, SaveRequest } from '../api/contract';
@@ -543,10 +544,19 @@ function mountFieldEventEditor(editorDefinition = definition) {
 
   function EditorWithSession({ showEditor = true }: { showEditor?: boolean }): JSX.Element {
     const session = useRecordSession(editorDefinition);
+    const headingRef = useRef<HTMLHeadingElement>(null);
     return (
       <>
+        <h1 ref={headingRef} tabIndex={-1}>{editorDefinition.name}</h1>
         <button onClick={session.actions.next}>Next</button>
-        {showEditor ? <RecordEditor definition={editorDefinition} {...session} onRequestDelete={() => undefined} /> : null}
+        {showEditor ? (
+          <RecordEditor
+            definition={editorDefinition}
+            {...session}
+            onRequestDelete={() => undefined}
+            returnFocusRef={headingRef}
+          />
+        ) : null}
       </>
     );
   }
@@ -556,6 +566,63 @@ function mountFieldEventEditor(editorDefinition = definition) {
 }
 
 describe('record editor', () => {
+  it('returns focus to the heading after sequential messages disable their opener', async () => {
+    const { postEvent } = mountFieldEventEditor();
+    const alpha = asInput(await screen.findByDisplayValue('Stored 1'));
+    const heading = screen.getByRole('heading', { name: definition.name, level: 1 });
+    const held = holdResponse();
+    postEvent.mockReturnValueOnce(held.pending);
+
+    act(() => { alpha.focus(); });
+    expect(document.activeElement).toBe(alpha);
+    await act(async () => {
+      held.resolve(fieldEventReply({
+        disabled: ['alpha'],
+        dialogs: [{ message: 'First message', title: null }, { message: 'Second message', title: null }],
+      }));
+    });
+    expect(alpha.disabled).toBe(true);
+    expect(screen.getByText('First message')).toBeTruthy();
+    const firstOk = screen.getByRole('button', { name: 'OK' });
+    expect(document.activeElement).toBe(firstOk);
+
+    fireEvent.click(firstOk);
+    expect(screen.queryByText('First message')).toBeNull();
+    expect(screen.getByText('Second message')).toBeTruthy();
+    const secondOk = screen.getByRole('button', { name: 'OK' });
+    expect(document.activeElement).toBe(secondOk);
+
+    fireEvent.click(secondOk);
+    await waitFor(() => expect(document.activeElement).toBe(heading));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(postEvent).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { activation: 'keyboard', detail: 0 },
+    { activation: 'mouse', detail: 1 },
+  ])('returns focus to the heading on $activation dismissal of a field-event notice', async ({ detail }) => {
+    const { postEvent } = mountFieldEventEditor();
+    const alpha = asInput(await screen.findByDisplayValue('Stored 1'));
+    const heading = screen.getByRole('heading', { name: definition.name, level: 1 });
+    postEvent.mockResolvedValueOnce(fieldEventReply({
+      diagnostics: [{ severity: 'error', form: definition.name, line: 18, command: 'ASSIGN', message: 'Date required.' }],
+    }));
+    act(() => { alpha.focus(); });
+    expect((await screen.findByRole('alert')).textContent).toContain('Check code error (line 18): Date required.');
+
+    const dismiss = screen.getByRole('button', { name: 'Dismiss' });
+    dismiss.focus();
+    expect(document.activeElement).toBe(dismiss);
+    // jsdom does not synthesize a button click on Enter; keyboard-generated clicks have detail 0.
+    if (detail === 0) {
+      fireEvent.keyDown(dismiss, { key: 'Enter' });
+    }
+    fireEvent.click(dismiss, { detail });
+    expect(screen.queryByRole('button', { name: 'Dismiss' })).toBeNull();
+    expect(document.activeElement).toBe(heading);
+  });
+
   it.each<{ spec: FieldOverrides; draft: string; corrected: string; message: string }>([
     {
       spec: { name: 'Age', fieldType: 'number', validation: { lower: 0, upper: 120 } },

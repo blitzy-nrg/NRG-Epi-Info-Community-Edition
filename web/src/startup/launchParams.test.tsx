@@ -272,6 +272,7 @@ describe('App launch parameters', () => {
     );
 
     const open = await screen.findByRole('button', { name: 'CaseReport' });
+    expect(screen.getByRole('status').textContent).toBe('');
     open.focus();
     fireEvent.click(open);
     const loadingHeading = screen.getByRole('heading', { name: 'CaseReport' });
@@ -687,6 +688,98 @@ describe('FormWorkspace navigation', () => {
     });
     await expectCaseReportAt('[6] of 6');
     expect(shownLastName()).toBe('Name 6');
+  });
+});
+
+describe('FormWorkspace Notice dismissal', () => {
+  it.each([
+    { status: 500, code: 'internal_error', detail: 'The record could not be loaded.', message: 'The record could not be loaded.' },
+    { status: 404, code: 'record_not_found', detail: 'Record not found.', message: 'This record no longer exists' },
+  ])('returns focus to the heading when dismissing the $code notice', async ({ status, code, detail, message }) => {
+    serveRecordList = true;
+    configureApi({
+      baseUrl: BASE,
+      fetch: stubFetch((url) => url.pathname === '/api/forms/1/records/rec-2'
+        ? json(status, { code, detail }, 'application/problem+json')
+        : undefined),
+    });
+    render(<App search="?view=CaseReport" />);
+    await expectCaseReportAt('[1] of 5');
+    fireEvent.click(screen.getByRole('button', { name: 'Records' }));
+    const row = await screen.findByRole('row', { name: 'Name 2 Open' });
+    fireEvent.click(within(row).getByRole('button', { name: 'Open' }));
+
+    await screen.findByText(message);
+    const dismiss = screen.getByRole('button', { name: 'Dismiss' });
+    const heading = screen.getByRole('heading', { level: 1, name: 'CaseReport' });
+    dismiss.focus();
+    fireEvent.click(dismiss);
+    expect(document.activeElement).toBe(heading);
+    expect(screen.queryByText(message)).toBeNull();
+  });
+});
+
+/* --------------------------------------------------------------------------------- Forms list retry */
+
+describe('FormsList Retry', () => {
+  it.each([
+    { outcome: 'recovery', status: 200, focus: 'body' },
+    { outcome: 'recovery while focus is elsewhere', status: 200, focus: 'outside' },
+    { outcome: 'another connection failure', status: 503, focus: 'body' },
+  ])('manages focus and announcements after $outcome', async ({ status, focus }) => {
+    let releaseRetry!: () => void;
+    const retryPending = new Promise<void>((resolve) => { releaseRetry = resolve; });
+    const retryDetail = 'The database is still unavailable.';
+    failNextFormsRequest = true;
+    configureApi({
+      baseUrl: BASE,
+      fetch: stubFetch((url) => {
+        if (url.pathname !== '/api/forms' || requests.length === 1) {
+          return undefined;
+        }
+        return retryPending.then(() => status === 200 ? json(200, forms) : json(503, {
+          code: 'database_unavailable', detail: retryDetail,
+        }, 'application/problem+json'));
+      }),
+    });
+    render(
+      <>
+        <button type="button">Outside forms list</button>
+        <FormsList onOpen={vi.fn()} />
+      </>,
+    );
+
+    await screen.findByText(FORMS_UNAVAILABLE);
+    const liveStatus = screen.getByRole('status');
+    expect(liveStatus.textContent).toBe('');
+    const retry = screen.getByRole<HTMLButtonElement>('button', { name: 'Retry' });
+    retry.focus();
+    fireEvent.click(retry);
+    expect(retry.disabled).toBe(true);
+    expect(liveStatus.textContent).toBe('');
+    const other = screen.getByRole('button', { name: 'Outside forms list' });
+    other.focus();
+    if (focus === 'body') {
+      // Unlike Chrome, jsdom keeps focus on a newly disabled button.
+      other.blur();
+      expect(document.activeElement).toBe(document.body);
+    }
+    await act(async () => { releaseRetry(); });
+
+    if (status === 200) {
+      await expectFormsList();
+      expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+      const heading = screen.getByRole('heading', { level: 1, name: 'Forms' });
+      expect(document.activeElement).toBe(focus === 'outside' ? other : heading);
+      expect(liveStatus.textContent).toBe('Connection restored. Forms loaded.');
+    } else {
+      expect(screen.getByRole('alert').textContent).toContain(retryDetail);
+      expect(retry.disabled).toBe(false);
+      expect(document.activeElement).toBe(retry);
+      expect(liveStatus.textContent).toBe('');
+    }
+    expect(screen.getByRole('status')).toBe(liveStatus);
+    expect(requests).toEqual(['GET /api/forms', 'GET /api/forms']);
   });
 });
 
