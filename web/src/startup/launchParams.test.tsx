@@ -464,15 +464,14 @@ describe('App launch parameters', () => {
   });
 
   it('opens the first record when record is absent or not a positive integer', async () => {
-    render(<App search="?view=CaseReport" />);
-    await expectCaseReportAt('[1] of 5');
-    cleanup();
-
-    render(<App search="?view=CaseReport&record=abc" />);
-    await expectCaseReportAt('[1] of 5');
-    await waitFor(() => {
-      expect(shownLastName()).toBe('Name 1');
-    });
+    for (const search of ['?view=CaseReport', '?view=CaseReport&record=abc', '?view=CaseReport&record=*']) {
+      render(<App search={search} />);
+      await expectCaseReportAt('[1] of 5');
+      await waitFor(() => {
+        expect(shownLastName(), search).toBe('Name 1');
+      });
+      cleanup();
+    }
   });
 
   it('an unknown view shows the forms list', async () => {
