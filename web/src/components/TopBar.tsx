@@ -17,7 +17,7 @@ export type TopBarProps = {
   onLast: () => void;
   /**
    * Receives the entered integer, or signed MAX_SAFE_INTEGER for larger
-   * magnitudes; the workspace clamps it to 1..count.
+   * magnitudes; the session clamps it to 1..count using the fresh count of the selected set.
    */
   onGoTo: (position: number) => void;
   /** Disables the go-to controls, for example while a record is loading. */

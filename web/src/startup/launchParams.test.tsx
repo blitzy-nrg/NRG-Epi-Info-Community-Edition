@@ -117,11 +117,14 @@ function route(method: string, path: string): Response {
 }
 
 // The client hands its transport one Request (FetchLike), so method and URL are read from it.
-const stubFetch: FetchLike = (request) => {
-  const url = new URL(request.url);
-  requests.push(`${request.method} ${url.pathname}${url.search}`);
-  return Promise.resolve(route(request.method, url.pathname));
-};
+function stubFetch(overrideGet?: (url: URL) => Response | Promise<Response> | undefined): FetchLike {
+  return (request) => {
+    const url = new URL(request.url);
+    requests.push(`${request.method} ${url.pathname}${url.search}`);
+    const response = request.method === 'GET' ? overrideGet?.(url) : undefined;
+    return Promise.resolve(response ?? route(request.method, url.pathname));
+  };
+}
 
 /** The logged requests without their query strings, as "<METHOD> <pathname>". */
 function requestedPaths(): string[] {
@@ -163,7 +166,7 @@ async function expectFormsList(): Promise<void> {
 
 beforeEach(() => {
   requests = [];
-  configureApi({ baseUrl: BASE, fetch: stubFetch });
+  configureApi({ baseUrl: BASE, fetch: stubFetch() });
 });
 
 afterEach(() => {
@@ -231,6 +234,67 @@ describe('App launch parameters', () => {
   });
 });
 
+/* ----------------------------------------------------------------------------------- Workspace navigation */
+
+describe('FormWorkspace navigation', () => {
+  it('uses the fresh selected-set count for Go to while the deleted-toggle count is pending', async () => {
+    const position = RECORD_COUNT + 1;
+    const recordsPath = '/api/forms/1/records';
+    const inclusiveCountRequest = `GET ${recordsPath}/count?includeDeleted=true`;
+    const active = Array.from({ length: RECORD_COUNT }, (_, index) => recordAt(index + 1));
+    const deleted: RecordDto = { ...recordAt(position), recStatus: 0, count: position };
+    let releaseCount!: () => void;
+    const countPending = new Promise<void>((resolve) => {
+      releaseCount = resolve;
+    });
+    configureApi({
+      baseUrl: BASE,
+      fetch: stubFetch((url) => {
+        const includeDeleted = url.searchParams.get('includeDeleted') === 'true';
+        if (url.pathname === recordsPath) {
+          const rows = includeDeleted ? [...active, deleted] : active;
+          const items = rows.map(({ globalRecordId, uniqueKey, recStatus, values }) => ({
+            globalRecordId, uniqueKey, recStatus, values,
+          }));
+          return json(200, { items, total: items.length, page: 1, pageSize: 50 });
+        }
+        if (includeDeleted && url.pathname === `${recordsPath}/count`) {
+          return countPending.then(() => json(200, { count: position }));
+        }
+        if (includeDeleted && url.pathname === `${recordsPath}/at/${position}`) {
+          return json(200, deleted);
+        }
+        return undefined;
+      }),
+    });
+
+    render(<App search="?view=CaseReport" />);
+    await expectCaseReportAt('[1] of 5');
+    fireEvent.click(screen.getByRole('button', { name: 'Records' }));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Show deleted records' }));
+    await screen.findByText('Page 1 of 1, 6 records');
+    expect(requests).toContain(inclusiveCountRequest);
+    expect(screen.getByLabelText('Record position').textContent).toMatch(/ of 5$/);
+
+    fireEvent.change(screen.getByLabelText('Go to record'), { target: { value: String(position) } });
+    const goToStart = requests.length;
+    fireEvent.click(screen.getByRole('button', { name: 'Go' }));
+    await waitFor(() => {
+      expect(requests.slice(goToStart)).toEqual([inclusiveCountRequest]);
+    });
+    releaseCount();
+
+    await waitFor(() => {
+      expect(requests.slice(goToStart)).toEqual([
+        inclusiveCountRequest,
+        `GET ${recordsPath}/at/${position}?includeDeleted=true`,
+      ]);
+    });
+    await expectCaseReportAt('[6] of 6');
+    expect(shownLastName()).toBe('Name 6');
+  });
+});
+
 /* --------------------------------------------------------------------------------- Read cancellation */
 
 const formsList = <FormsList onOpen={vi.fn()} />;
@@ -273,7 +337,7 @@ describe('screen read cancellation', () => {
     await act(async () => { cleanup(); });
     expect(sent.every((request) => request.signal.aborted)).toBe(true);
 
-    configureApi({ baseUrl: BASE, fetch: stubFetch });
+    configureApi({ baseUrl: BASE, fetch: stubFetch() });
     render(element);
     await ready();
     expect(screen.queryByRole('alert')).toBeNull();
@@ -281,7 +345,7 @@ describe('screen read cancellation', () => {
 
   it.each(retryableScreens)('$name retries a genuine connection failure with a fresh signal', async ({ element, path, ready }) => {
     const detail = 'The database is unavailable.';
-    const transport = vi.fn<FetchLike>(stubFetch)
+    const transport = vi.fn<FetchLike>(stubFetch())
       .mockResolvedValueOnce(json(503, { code: 'database_unavailable', detail }, 'application/problem+json'));
     configureApi({ baseUrl: BASE, fetch: transport });
     render(element);
@@ -300,7 +364,7 @@ describe('screen read cancellation', () => {
   });
 
   it('aborts the App launch lookup when a form is opened from the list', async () => {
-    const transport = vi.fn<FetchLike>(stubFetch)
+    const transport = vi.fn<FetchLike>(stubFetch())
       .mockResolvedValueOnce(json(200, forms))
       .mockImplementationOnce(pendingUntilAborted);
     configureApi({ baseUrl: BASE, fetch: transport });
@@ -318,7 +382,7 @@ describe('screen read cancellation', () => {
   });
 
   it('aborts the previous definition read when the workspace changes forms', async () => {
-    const transport = vi.fn<FetchLike>(stubFetch).mockImplementationOnce(pendingUntilAborted);
+    const transport = vi.fn<FetchLike>(stubFetch()).mockImplementationOnce(pendingUntilAborted);
     configureApi({ baseUrl: BASE, fetch: transport });
     const workspace = render(<FormWorkspace form={foodHistorySummary} onClose={vi.fn()} />);
     const first = transport.mock.calls[0]?.[0];

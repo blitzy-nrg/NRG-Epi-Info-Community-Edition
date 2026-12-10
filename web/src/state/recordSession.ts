@@ -1,6 +1,7 @@
 import { ApiError, isUncertainSave } from '../api/client';
 import type { Api } from '../api/client';
 import type { FieldDef, FormDefinition, RecordDto, Scalar, Values } from '../api/contract';
+import { requiredMessage } from '../validation/messages';
 import { isEmptyDraft, validateField } from '../validation/validateField';
 import type { FieldDraft } from '../validation/validateField';
 
@@ -17,8 +18,9 @@ export type FieldState = 'enabled' | 'disabled';
 
 /** A toolbar move. */
 export type Move = 'first' | 'previous' | 'next' | 'last';
+type RelativeMove = Extract<Move, 'previous' | 'next'>;
 
-/** The request in flight; every command except edit, patchFields, dismissNotice and setIncludeDeleted waits for it. */
+/** A foreground request; background counts leave the session idle. A toggle can supersede a load, not a write or check. */
 export type Busy = 'loading' | 'saving' | 'deleting' | 'checking';
 
 /**
@@ -30,16 +32,25 @@ export type SaveSnapshot = {
   readonly drafts: Readonly<Record<string, FieldDraft>>;
 };
 
+/** The read to run after a write settles, with positions for reloading either selected set. */
+type PostWriteRead =
+  | { kind: 'save'; id: string; candidate?: 'last'; activePosition: number; inclusivePosition: number }
+  | { kind: 'delete'; id: string; activePosition: number; inclusivePosition?: number }
+  | { kind: 'recover'; activePosition: number; inclusivePosition?: number };
+
 /** The request that Retry reissues. */
 export type RetryRequest =
   | { kind: 'mount'; position: number }
   | { kind: 'loadAt'; position: number }
-  | { kind: 'open'; id: string; candidate?: number | 'last'; keepDrafts?: boolean }
-  /** Refreshes the count shown on a new record. */
+  | { kind: 'move'; move: RelativeMove }
+  | { kind: 'open'; id: string; candidate?: number | 'last'; keepDrafts?: boolean; preferred?: number }
+  /** Refreshes the count of the selected set. */
   | { kind: 'count' }
   | { kind: 'create'; values: Values; snapshot?: SaveSnapshot }
   | { kind: 'update'; id: string; values: Values; snapshot?: SaveSnapshot }
   | { kind: 'delete'; id: string }
+  /** Repeats only the read needed after a write, over the selected set. */
+  | { kind: 'postWrite'; read: PostWriteRead }
   /** Looks for a create whose outcome is unknown; it never sends a POST. */
   | { kind: 'checkSave' };
 
@@ -66,7 +77,9 @@ export type RecordSessionState = {
   /** The record grid's deleted-records toggle; it selects the set that positions and counts are over. */
   readonly includeDeleted: boolean;
   readonly position: Position;
-  /** The size of the selected set. */
+  /** The current record's ordinal was invalidated by a toggle and can be located on a relative move. */
+  readonly relocationPending: boolean;
+  /** The size of the selected set, refreshed asynchronously when the toggle changes. */
   readonly count: number;
   /** Null on a new record and before the first load. */
   readonly record: RecordDto | null;
@@ -101,6 +114,7 @@ export type FieldPatch = {
 // An optional `seq` marks a completion; when it is older than the latest request the action is ignored.
 export type RecordSessionAction =
   | { type: 'started'; busy: Busy; seq: number }
+  | { type: 'backgroundCountStarted'; seq: number }
   | {
       type: 'recordLoaded';
       seq: number;
@@ -108,7 +122,7 @@ export type RecordSessionAction =
       position: number | null;
       count: number;
       notice: string | null;
-      /** Keeps the dirty drafts, the overrides and the session when the same record is relocated. */
+      /** Retains dirty drafts, overrides and field errors on a same-record reload. */
       keepDrafts?: boolean;
     }
   | {
@@ -121,6 +135,7 @@ export type RecordSessionAction =
       notice: string | null;
       snapshot: SaveSnapshot;
     }
+  | { type: 'recordDeleted'; seq: number }
   | { type: 'enteredNew'; seq: number; count: number; notice?: string | null }
   | { type: 'countLoaded'; count: number; seq?: number }
   | { type: 'goToRejected'; message: string }
@@ -198,22 +213,11 @@ export function dataFieldsOf(definition: FormDefinition): DataField[] {
 }
 
 /**
- * The control draft of a stored or assigned JSON value. Values arrive typed by the field's column family, so each one
- * is its own draft; a text-family value is kept a string. Null is the empty draft of every field type.
+ * The draft is the typed JSON value itself, with null as the empty draft. Stored values follow their column's type,
+ * and the server converts check-code assignments to the target field's scalar before returning them.
  */
 export function draftFromScalar(field: FieldDef, value: Scalar): FieldDraft {
-  if (value === null) {
-    return null;
-  }
-
-  switch (field.fieldType) {
-    case 'text':
-    case 'multiline':
-    case 'legalValues':
-      return typeof value === 'string' ? value : String(value);
-    default:
-      return value;
-  }
+  return value;
 }
 
 function draftsFrom(definition: FormDefinition, values: Values | null): Readonly<Record<string, FieldDraft>> {
@@ -236,6 +240,7 @@ export function initialSessionState(definition: FormDefinition, includeDeleted =
     viewId: definition.viewId,
     includeDeleted,
     position: null,
+    relocationPending: false,
     count: 0,
     record: null,
     drafts: draftsFrom(definition, null),
@@ -294,10 +299,17 @@ export function positionText(state: Pick<RecordSessionState, 'position' | 'count
 /**
  * Whether a toolbar move is available, after legacy EnableDisableNavigationButtons: nothing moves in an empty set,
  * first and previous stop at 1, next and last stop at N and on a new record, and an unknown ordinal allows only first
- * and last. At 1 of 1 every move is off, where legacy left next and last on.
+ * and last unless the toggle deferred locating it. At 1 of 1 every move is off, where legacy left next and last on.
  */
-export function canMove(state: Pick<RecordSessionState, 'position' | 'count'>, move: Move): boolean {
-  const { position, count } = state;
+export function canMove(
+  state: Pick<RecordSessionState, 'position' | 'count'> & Partial<Pick<RecordSessionState, 'relocationPending'>>,
+  move: Move,
+): boolean {
+  const { position, count, relocationPending } = state;
+  if (relocationPending && (move === 'previous' || move === 'next')) {
+    return true;
+  }
+
   if (count === 0) {
     return false;
   }
@@ -423,6 +435,7 @@ function loaded(state: RecordSessionState, action: Extract<RecordSessionAction, 
     requestSeq: action.seq,
     record: action.record,
     position: action.position,
+    relocationPending: false,
     count: action.count,
     notice: action.notice,
     formError: null,
@@ -430,11 +443,12 @@ function loaded(state: RecordSessionState, action: Extract<RecordSessionAction, 
     uncertainSave: null,
     deletedConflict: false,
     busy: null,
+    loadSeq: state.loadSeq + 1,
   };
 
   const sameRecord = state.record !== null && state.record.globalRecordId === action.record.globalRecordId;
   if (action.keepDrafts === true && sameRecord) {
-    // The same record in the same session: unsaved edits, overrides and messages stay, and stored values refresh.
+    // Stored values refresh in a new event session, while unsaved edits, overrides and field errors stay.
     const drafts = Object.fromEntries(
       Object.entries(fresh).map(([name, draft]) => [name, state.dirty.has(name) ? draftOf(state.drafts, name) : draft]),
     );
@@ -447,7 +461,6 @@ function loaded(state: RecordSessionState, action: Extract<RecordSessionAction, 
     dirty: new Set<string>(),
     fieldStates: {},
     fieldErrors: {},
-    loadSeq: state.loadSeq + 1,
   };
 }
 
@@ -469,6 +482,7 @@ function saved(state: RecordSessionState, action: Extract<RecordSessionAction, {
     requestSeq: action.seq,
     record: action.record,
     position: action.position,
+    relocationPending: action.position === null && state.relocationPending,
     count: action.count,
     notice: action.notice,
     drafts,
@@ -513,11 +527,32 @@ function patched(state: RecordSessionState, action: FieldPatch): RecordSessionSt
 export function recordSessionReducer(state: RecordSessionState, action: RecordSessionAction): RecordSessionState {
   switch (action.type) {
     case 'started':
-      return { ...state, busy: action.busy, goToError: null, requestSeq: action.seq };
+      return {
+        ...state,
+        busy: action.busy,
+        goToError: null,
+        requestSeq: action.seq,
+        fieldErrors: action.busy === 'saving' ? {} : state.fieldErrors,
+      };
+    case 'backgroundCountStarted':
+      return { ...state, busy: null, requestSeq: action.seq };
     case 'recordLoaded':
       return action.seq < state.requestSeq ? state : loaded(state, action);
     case 'recordSaved':
       return action.seq < state.requestSeq ? state : saved(state, action);
+    case 'recordDeleted':
+      if (isStale(state, action.seq) || state.record === null) {
+        return state;
+      }
+
+      return {
+        ...state,
+        record: { ...state.record, recStatus: 0 },
+        position: state.includeDeleted ? state.position : null,
+        relocationPending: state.includeDeleted && state.relocationPending,
+        count: state.includeDeleted ? state.count : Math.max(0, state.count - 1),
+        pendingError: null,
+      };
     case 'enteredNew':
       if (action.seq < state.requestSeq) {
         return state;
@@ -527,6 +562,7 @@ export function recordSessionReducer(state: RecordSessionState, action: RecordSe
         ...state,
         requestSeq: action.seq,
         position: 'new',
+        relocationPending: false,
         record: null,
         count: action.count,
         drafts: draftsFrom(state.definition, null),
@@ -546,7 +582,12 @@ export function recordSessionReducer(state: RecordSessionState, action: RecordSe
         return state;
       }
 
-      return { ...state, count: action.count, busy: action.seq === undefined ? state.busy : null };
+      return {
+        ...state,
+        count: action.count,
+        busy: action.seq === undefined ? state.busy : null,
+        pendingError: state.pendingError?.retry?.kind === 'count' ? null : state.pendingError,
+      };
     case 'goToRejected':
       return { ...state, goToError: action.message };
     case 'edited': {
@@ -582,6 +623,7 @@ export function recordSessionReducer(state: RecordSessionState, action: RecordSe
         ...state,
         deletedConflict: true,
         position: state.includeDeleted ? state.position : null,
+        relocationPending: state.includeDeleted && state.relocationPending,
         pendingError: null,
         busy: null,
       };
@@ -614,8 +656,15 @@ export function recordSessionReducer(state: RecordSessionState, action: RecordSe
       };
     case 'uncertainSaveCleared':
       return { ...state, uncertainSave: null, pendingError: null };
-    case 'includeDeletedChanged':
-      return { ...state, includeDeleted: action.includeDeleted };
+    case 'includeDeletedChanged': {
+      const inSet = state.record !== null && (action.includeDeleted || !isRecordReadOnly(state));
+      return {
+        ...state,
+        includeDeleted: action.includeDeleted,
+        position: state.position === 'new' ? 'new' : null,
+        relocationPending: inSet,
+      };
+    }
     case 'patchFields':
       return patched(state, action);
     case 'noticeShown':
@@ -648,17 +697,14 @@ function checkCurrent(isCurrent?: () => boolean): void {
   }
 }
 
-function isNotFound(error: unknown): boolean {
-  return error instanceof ApiError && error.status === 404;
-}
-
 /**
  * Finds the displayed ordinal of a record opened by id.
  *
  * Without deleted records, the record's own position and count are over the active set and were read with its values;
- * a deleted record has no place in that set and is shown with the active count. With deleted records, the record's
- * own position is over the set of its status, not over every record, so a candidate ordinal is verified with
- * getRecordAt, and otherwise the ordinal is found once by binary search over uniqueKey with a fresh count.
+ * a deleted record has no place in that set and is shown with the active count. With deleted records, a supplied
+ * candidate is checked against the selected count and verified with getRecordAt. Without a verified candidate,
+ * the lookup starts by id, then searches by uniqueKey with a fresh count. Only position_out_of_range is treated
+ * as a vanished ordinal; other probe errors propagate unchanged.
  * If isCurrent reports a superseded read, the next probe is skipped and the call rejects with AbortError.
  */
 export async function locateRecord(
@@ -682,19 +728,21 @@ export async function locateRecord(
     return { kind: 'unplaced', record, count, notice: DELETED_NOTICE };
   }
 
-  const { count } = await deps.countRecords(viewId, true);
-  const ordinal = candidate === 'last' ? count : candidate;
-  if (ordinal !== undefined && Number.isInteger(ordinal) && ordinal >= 1 && ordinal <= count) {
-    checkCurrent(isCurrent);
-    try {
-      const probe = await deps.getRecordAt(viewId, ordinal, true);
-      if (probe.globalRecordId === id) {
-        return { kind: 'located', record: probe, position: ordinal, count };
-      }
-    } catch (error) {
-      // A vanished candidate is a mismatch: the search below finds the ordinal again.
-      if (!isNotFound(error)) {
-        throw error;
+  if (candidate !== undefined) {
+    const { count } = await deps.countRecords(viewId, true);
+    const ordinal = candidate === 'last' ? count : candidate;
+    if (Number.isInteger(ordinal) && ordinal >= 1 && ordinal <= count) {
+      checkCurrent(isCurrent);
+      try {
+        const probe = await deps.getRecordAt(viewId, ordinal, true);
+        if (probe.globalRecordId === id) {
+          return { kind: 'located', record: probe, position: ordinal, count };
+        }
+      } catch (error) {
+        // A vanished candidate is a mismatch: the search below finds the ordinal again.
+        if (!isProblem(error, 404, POSITION_OUT_OF_RANGE)) {
+          throw error;
+        }
       }
     }
   }
@@ -712,7 +760,7 @@ export async function locateRecord(
     try {
       probe = await deps.getRecordAt(viewId, middle, true);
     } catch (error) {
-      if (isNotFound(error)) {
+      if (isProblem(error, 404, POSITION_OUT_OF_RANGE)) {
         break;
       }
 
@@ -792,9 +840,9 @@ export type SessionOptions = { initialPosition?: number };
 
 /**
  * The editor's commands. They never reject: an API failure becomes state, and any other error the notice
- * UNEXPECTED_ERROR_MESSAGE. While a request is in flight every command except edit, patchFields, dismissNotice and
- * setIncludeDeleted does nothing, so a second click never sends a second request; mount is the initial load and
- * always runs, the later of two mounts winning.
+ * UNEXPECTED_ERROR_MESSAGE. Foreground requests gate repeated commands; edits, patches, notice dismissal and the
+ * deleted toggle still work. A later mount or toggle can supersede a load. Background count refreshes do not gate
+ * commands, and a newer request replaces them.
  */
 export type SessionController = {
   mount(): Promise<void>;
@@ -812,6 +860,7 @@ export type SessionController = {
   /** Soft-deletes the shown record; the screen asks for confirmation before calling it. */
   remove(): Promise<void>;
   open(id: string, candidate?: number | 'last'): Promise<void>;
+  /** Switches sets immediately; refreshes the count without relocating the shown record until needed. */
   setIncludeDeleted(includeDeleted: boolean): Promise<void>;
   retry(): Promise<void>;
   checkAgain(): Promise<void>;
@@ -860,23 +909,47 @@ function moveTarget(move: Move, position: Position, count: number): number {
 }
 
 /**
- * Validates the drafts a save sends, as the server judges them: every dirty field in full, and every other field
- * against the required gate, by the value the server sees for it (null for a key a POST omits, the stored value for a
- * key a PUT omits). Read-only fields are judged by the server alone and never sent.
+ * Prepares only dirty writable fields for Save. An all-empty POST bypasses per-field validation so the server can
+ * return `empty_record` first. Otherwise validates dirty writable drafts in full and checks the remaining fields
+ * for required values. A read-only field's required check uses the stored value on PUT or null on POST, not its draft.
  */
 function prepareSave(state: RecordSessionState): PreparedSave {
   const creating = state.position === 'new';
+  const fields = dataFieldsOf(state.definition);
+  const emptyCreate = creating && fields.every(({ field }) =>
+    field.validation.readOnly || !state.dirty.has(field.name) || isEmptyDraft(field, draftOf(state.drafts, field.name)),
+  );
+  const storedValues = creating ? null : (state.record?.values ?? null);
   const errors: [string, string[]][] = [];
   const values: [string, Scalar][] = [];
   const names: string[] = [];
-  for (const { field, pageName } of dataFieldsOf(state.definition)) {
-    const draft = draftOf(state.drafts, field.name);
-    if (state.dirty.has(field.name)) {
+  for (const { field, pageName } of fields) {
+    const dirty = state.dirty.has(field.name);
+    if (dirty) {
       names.push(field.name);
+    }
+
+    if (emptyCreate) {
+      if (dirty && !field.validation.readOnly) {
+        values.push([field.name, null]);
+      }
+      continue;
+    }
+
+    if (field.validation.readOnly) {
+      const storedValue = storedValues === null ? null : draftOf(storedValues, field.name);
+      if (field.validation.required && isEmptyDraft(field, storedValue)) {
+        errors.push([field.name, [requiredMessage(field, pageName)]]);
+      }
+      continue;
+    }
+
+    const draft = draftOf(state.drafts, field.name);
+    if (dirty) {
       const check = validateField(field, pageName, draft);
       if (!check.ok) {
         errors.push([field.name, check.messages]);
-      } else if (!field.validation.readOnly) {
+      } else {
         values.push([field.name, check.value]);
       }
     } else if (isEmptyDraft(field, creating ? null : draft)) {
@@ -901,6 +974,9 @@ export function createSessionController(
   options: SessionOptions = {},
 ): SessionController {
   let sequence = 0;
+  let countNeedsRefresh = false;
+  let backgroundCountSeq: number | undefined;
+  let postWrite: { seq: number; read: PostWriteRead } | undefined;
   let readController = new AbortController();
   const initialPosition = startingPosition(options.initialPosition);
 
@@ -920,6 +996,15 @@ export function createSessionController(
   }
 
   const isCurrent = (seq: number): boolean => seq === sequence && !isStale(store.getState(), seq);
+
+  function acceptCount(seq: number): boolean {
+    if (!isCurrent(seq)) {
+      return false;
+    }
+
+    countNeedsRefresh = false;
+    return true;
+  }
 
   // All probes in a sequence share its signal; even a transport that resolves after abort cannot start another.
   function readsFor(seq: number): LocateDeps {
@@ -963,6 +1048,11 @@ export function createSessionController(
     } catch (error) {
       fail(seq, error, null);
     }
+
+    const state = store.getState();
+    if (countNeedsRefresh && isCurrent(seq) && state.requestSeq === seq && state.busy === null) {
+      await runCount(true);
+    }
   }
 
   /**
@@ -974,7 +1064,7 @@ export function createSessionController(
     seq: number,
     pick: (count: number) => number,
     notice: string | null,
-    retryFor: (position: number) => RetryRequest,
+    retryFor: (position: number, exhausted: boolean) => RetryRequest,
     provisional: number,
     recovering: boolean,
   ): Promise<void> {
@@ -988,24 +1078,26 @@ export function createSessionController(
         if (!isCurrent(seq)) {
           return;
         }
+
         if (count === 0) {
+          acceptCount(seq);
           store.dispatch({ type: 'enteredNew', seq, count, notice });
           return;
         }
 
         target = clampPosition(target ?? pick(count), count);
         const record = await reads.getRecordAt(viewId, target, includeDeleted);
-        if (!isCurrent(seq)) {
+        if (!acceptCount(seq)) {
           return;
         }
 
-        // Without deleted records the record's own position and count are over the active set, read with it.
+        // Keep the requested ordinal and its selected-set count; the DTO describes a later, status-specific snapshot.
         store.dispatch({
           type: 'recordLoaded',
           seq,
           record,
-          position: includeDeleted ? target : record.position,
-          count: includeDeleted ? count : record.count,
+          position: target,
+          count,
           notice,
         });
         return;
@@ -1013,13 +1105,14 @@ export function createSessionController(
         if (!isCurrent(seq)) {
           return;
         }
+
         if (!isProblem(error, 404, POSITION_OUT_OF_RANGE)) {
-          fail(seq, error, retryFor(target ?? provisional));
+          fail(seq, error, retryFor(target ?? provisional, false));
           return;
         }
 
         if (attempts >= MAX_RECOVERY_ATTEMPTS) {
-          store.dispatch({ type: 'requestFailed', error, retry: { kind: 'loadAt', position: target ?? provisional }, seq });
+          store.dispatch({ type: 'requestFailed', error, retry: retryFor(target ?? provisional, true), seq });
           return;
         }
 
@@ -1031,12 +1124,21 @@ export function createSessionController(
   const loadAtRetry = (position: number): RetryRequest => ({ kind: 'loadAt', position });
 
   /** The vanished-record recovery: the notice first, then the record nearest the preferred position. */
-  async function recover(seq: number, preferred: number, notice: string | null): Promise<void> {
+  async function recover(
+    seq: number,
+    preferred: number,
+    notice: string | null,
+    retryFor: (position: number) => RetryRequest = loadAtRetry,
+  ): Promise<void> {
+    if (!isCurrent(seq)) {
+      return;
+    }
+
     if (notice !== null) {
       store.dispatch({ type: 'noticeShown', message: notice, seq });
     }
 
-    await loadNear(seq, () => preferred, notice, loadAtRetry, preferred, true);
+    await loadNear(seq, () => preferred, notice, retryFor, preferred, true);
   }
 
   function preferredPosition(): number {
@@ -1045,9 +1147,9 @@ export function createSessionController(
 
   async function runMount(position: number): Promise<void> {
     const seq = begin('loading');
-    await settle(seq, () =>
-      loadNear(seq, () => position, null, (target) => ({ kind: 'mount', position: target }), position, false),
-    );
+    const retryFor = (target: number, exhausted: boolean): RetryRequest =>
+      exhausted ? loadAtRetry(target) : { kind: 'mount', position: target };
+    await settle(seq, () => loadNear(seq, () => position, null, retryFor, position, false));
   }
 
   async function runLoadAt(position: number): Promise<void> {
@@ -1062,12 +1164,63 @@ export function createSessionController(
     }
 
     const seq = begin('loading');
+    if (state.relocationPending && state.record !== null && (move === 'previous' || move === 'next')) {
+      const record = state.record;
+      await settle(seq, () => moveFromUnplaced(seq, move, record));
+      return;
+    }
+
     const provisional = clampPosition(moveTarget(move, state.position, state.count), state.count);
     await settle(seq, () =>
       loadNear(seq, (count) => moveTarget(move, state.position, count), null, loadAtRetry, provisional, false),
     );
   }
 
+  /** A relative move needs the shown record's position; leave its drafts in place if there is no move to make. */
+  async function moveFromUnplaced(seq: number, move: RelativeMove, record: RecordDto): Promise<void> {
+    const { viewId, includeDeleted } = store.getState();
+    try {
+      const result = await locateRecord(
+        readsFor(seq), viewId, record.globalRecordId, includeDeleted, undefined, () => isCurrent(seq),
+      );
+      if (!isCurrent(seq)) {
+        return;
+      }
+
+      if (result.kind === 'located' && canMove(result, move)) {
+        const target = moveTarget(move, result.position, result.count);
+        await loadNear(seq, () => target, null, loadAtRetry, target, false);
+      } else {
+        showLocateResult(seq, result, true);
+      }
+    } catch (error) {
+      if (!isCurrent(seq)) {
+        return;
+      }
+
+      if (isProblem(error, 404, RECORD_NOT_FOUND)) {
+        await recover(seq, includeDeleted ? 1 : record.position, RECORD_GONE_NOTICE);
+      } else {
+        fail(seq, error, { kind: 'move', move });
+      }
+    }
+  }
+
+  function showLocateResult(seq: number, result: LocateResult, keepDrafts: boolean): void {
+    if (!acceptCount(seq)) {
+      return;
+    }
+
+    store.dispatch({
+      type: 'recordLoaded',
+      seq,
+      record: result.record,
+      position: result.kind === 'located' ? result.position : null,
+      count: result.count,
+      notice: result.kind === 'located' ? null : result.notice,
+      keepDrafts,
+    });
+  }
 
   /** Opens a record by id at the ordinal locateRecord finds; a record that no longer exists runs the recovery. */
   async function showLocated(
@@ -1075,81 +1228,80 @@ export function createSessionController(
     id: string,
     candidate: number | 'last' | undefined,
     keepDrafts: boolean,
+    preferred = preferredPosition(),
+    retryOverride?: RetryRequest,
   ): Promise<void> {
     const { viewId, includeDeleted } = store.getState();
-    const preferred = preferredPosition();
+    const retry: RetryRequest = retryOverride ?? { kind: 'open', id, candidate, keepDrafts, preferred };
     try {
       const result = await locateRecord(readsFor(seq), viewId, id, includeDeleted, candidate, () => isCurrent(seq));
-      if (!isCurrent(seq)) {
-        return;
-      }
-      store.dispatch({
-        type: 'recordLoaded',
-        seq,
-        record: result.record,
-        position: result.kind === 'located' ? result.position : null,
-        count: result.count,
-        notice: result.kind === 'located' ? null : result.notice,
-        keepDrafts,
-      });
+      showLocateResult(seq, result, keepDrafts);
     } catch (error) {
       if (!isCurrent(seq)) {
         return;
       }
+
       if (isProblem(error, 404, RECORD_NOT_FOUND)) {
-        await recover(seq, preferred, RECORD_GONE_NOTICE);
+        await recover(
+          seq, preferred, RECORD_GONE_NOTICE, retryOverride !== undefined || keepDrafts ? () => retry : loadAtRetry,
+        );
         return;
       }
 
-      fail(seq, error, { kind: 'open', id, candidate, keepDrafts });
+      fail(seq, error, retry);
     }
   }
 
-  async function runOpen(id: string, candidate: number | 'last' | undefined, keepDrafts: boolean): Promise<void> {
+  async function runOpen(
+    id: string,
+    candidate: number | 'last' | undefined,
+    keepDrafts: boolean,
+    preferred?: number,
+  ): Promise<void> {
     const seq = begin('loading');
-    await settle(seq, () => showLocated(seq, id, candidate, keepDrafts));
+    await settle(seq, () => showLocated(seq, id, candidate, keepDrafts, preferred));
   }
 
-  /**
-   * Shows a saved record with deleted records included. The response's own position is over the set of its status,
-   * so the ordinal is located; when that read fails the record is still shown, at an unknown ordinal, so that the
-   * editor is no longer on New and Save cannot send the create again.
-   */
+  /** A toggle supersedes the read and restarts it in the selected set, never repeating the write. */
+  async function runPostWriteRead(read: PostWriteRead): Promise<void> {
+    const seq = begin('loading');
+    const retry: RetryRequest = { kind: 'postWrite', read };
+    const retryFor = (): RetryRequest => retry;
+    postWrite = { seq, read };
+    await settle(seq, async () => {
+      const { includeDeleted } = store.getState();
+      const preferred = includeDeleted ? read.inclusivePosition ?? 1 : read.activePosition;
+      if (read.kind === 'recover') {
+        await recover(seq, preferred, RECORD_GONE_NOTICE, retryFor);
+      } else if (read.kind === 'delete' && !includeDeleted) {
+        await loadNear(seq, () => preferred, null, retryFor, preferred, false);
+      } else {
+        const candidate = read.kind === 'delete' ? read.inclusivePosition : read.candidate;
+        await showLocated(seq, read.id, candidate, read.kind === 'save', preferred, retry);
+      }
+    });
+    if (postWrite?.seq === seq) {
+      postWrite = undefined;
+    }
+  }
+
+  /** Acknowledge the saved identity and drafts before a separate read locates it over the selected set. */
   async function showSavedLocated(
     seq: number,
     record: RecordDto,
     snapshot: SaveSnapshot,
-    candidate: number | 'last' | undefined,
+    candidate: 'last' | undefined,
     fallbackCount: number,
+    inclusivePosition = 1,
   ): Promise<void> {
-    const { viewId } = store.getState();
-    const id = record.globalRecordId;
-    try {
-      const result = await locateRecord(readsFor(seq), viewId, id, true, candidate, () => isCurrent(seq));
-      if (!isCurrent(seq)) {
-        return;
-      }
-      store.dispatch({
-        type: 'recordSaved',
-        seq,
-        record: result.record,
-        position: result.kind === 'located' ? result.position : null,
-        count: result.count,
-        notice: result.kind === 'located' ? null : result.notice,
-        snapshot,
-      });
-    } catch (error) {
-      if (!isCurrent(seq)) {
-        return;
-      }
-      if (isProblem(error, 404, RECORD_NOT_FOUND)) {
-        await recover(seq, preferredPosition(), RECORD_GONE_NOTICE);
-        return;
-      }
-
-      store.dispatch({ type: 'recordSaved', seq, record, position: null, count: fallbackCount, notice: null, snapshot });
-      fail(seq, error, { kind: 'open', id, candidate });
+    if (!isCurrent(seq)) {
+      return;
     }
+
+    store.dispatch({ type: 'recordSaved', seq, record, position: null, count: fallbackCount, notice: null, snapshot });
+    await runPostWriteRead({
+      kind: 'save', id: record.globalRecordId, candidate, activePosition: record.position, inclusivePosition,
+    });
   }
 
   /** The create path: the baseline first, then one POST; Retry after an unknown outcome never reaches it. */
@@ -1196,8 +1348,13 @@ export function createSessionController(
       if (!isCurrent(seq)) {
         return;
       }
-      // The flag is read once the response arrives, so a toggle during the request is honoured.
+
+      // The response carries the active ordinal; use it directly if that is still the selected set.
       if (!store.getState().includeDeleted) {
+        if (!acceptCount(seq)) {
+          return;
+        }
+
         store.dispatch({
           type: 'recordSaved',
           seq,
@@ -1214,10 +1371,17 @@ export function createSessionController(
     });
   }
 
+  function positionsBeforeWrite(state: RecordSessionState): { activePosition: number; inclusivePosition?: number } {
+    return {
+      activePosition: (state.includeDeleted ? null : numericPosition(state.position)) ?? state.record?.position ?? 1,
+      inclusivePosition: state.includeDeleted ? numericPosition(state.position) ?? undefined : undefined,
+    };
+  }
+
   async function runUpdate(id: string, values: Values, snapshot: SaveSnapshot): Promise<void> {
     const seq = begin('saving');
     const before = store.getState();
-    const preferred = numericPosition(before.position) ?? 1;
+    const positions = positionsBeforeWrite(before);
     await settle(seq, async () => {
       let updated: RecordDto;
       try {
@@ -1226,13 +1390,14 @@ export function createSessionController(
         if (!isCurrent(seq)) {
           return;
         }
+
         if (isProblem(error, 409, RECORD_DELETED)) {
           store.dispatch({ type: 'deletedConflict', seq });
           return;
         }
 
         if (isProblem(error, 404, RECORD_NOT_FOUND)) {
-          await recover(seq, preferred, RECORD_GONE_NOTICE);
+          await runPostWriteRead({ kind: 'recover', ...positions });
           return;
         }
 
@@ -1245,6 +1410,10 @@ export function createSessionController(
       }
       const after = store.getState();
       if (!after.includeDeleted) {
+        if (!acceptCount(seq)) {
+          return;
+        }
+
         store.dispatch({
           type: 'recordSaved',
           seq,
@@ -1257,8 +1426,8 @@ export function createSessionController(
         return;
       }
 
-      if (before.includeDeleted) {
-        // An update moves no record, so its ordinal over every record stays.
+      if (before.includeDeleted && !after.relocationPending) {
+        // An update moves no record, so a known inclusive ordinal stays.
         store.dispatch({
           type: 'recordSaved',
           seq,
@@ -1271,15 +1440,15 @@ export function createSessionController(
         return;
       }
 
-      // Deleted records were included during the request, so the shown ordinal is over the other set.
-      await showSavedLocated(seq, updated, snapshot, undefined, after.count);
+      // The active ordinal in the response cannot place a record in the inclusive set.
+      await showSavedLocated(seq, updated, snapshot, undefined, after.count, positions.inclusivePosition);
     });
   }
 
   async function runDelete(id: string): Promise<void> {
     const seq = begin('deleting');
     const before = store.getState();
-    const preferred = numericPosition(before.position) ?? 1;
+    const positions = positionsBeforeWrite(before);
     await settle(seq, async () => {
       try {
         await deps.deleteRecord(before.viewId, id);
@@ -1287,8 +1456,9 @@ export function createSessionController(
         if (!isCurrent(seq)) {
           return;
         }
+
         if (isProblem(error, 404, RECORD_NOT_FOUND)) {
-          await recover(seq, preferred, RECORD_GONE_NOTICE);
+          await runPostWriteRead({ kind: 'recover', ...positions });
           return;
         }
 
@@ -1299,30 +1469,35 @@ export function createSessionController(
       if (!isCurrent(seq)) {
         return;
       }
-      if (!store.getState().includeDeleted) {
-        // The record left the active set, so the next one now holds its position.
-        await loadNear(seq, () => preferred, null, loadAtRetry, preferred, false);
-        return;
-      }
 
-      // With deleted records the record keeps its ordinal and now shows deleted and read-only.
-      await showLocated(seq, id, numericPosition(before.position) ?? undefined, false);
+      store.dispatch({ type: 'recordDeleted', seq });
+      await runPostWriteRead({ kind: 'delete', id, ...positions });
     });
   }
 
-  async function runCount(): Promise<void> {
-    const seq = begin('loading');
-    await settle(seq, async () => {
-      const { viewId, includeDeleted } = store.getState();
-      try {
-        const { count } = await readsFor(seq).countRecords(viewId, includeDeleted);
-        if (isCurrent(seq)) {
-          store.dispatch({ type: 'countLoaded', count, seq });
-        }
-      } catch (error) {
+  async function runCount(background = false): Promise<void> {
+    const seq = background ? nextSeq() : begin('loading');
+    if (background) {
+      backgroundCountSeq = seq;
+      store.dispatch({ type: 'backgroundCountStarted', seq });
+    }
+
+    const { viewId, includeDeleted } = store.getState();
+    try {
+      const { count } = await readsFor(seq).countRecords(viewId, includeDeleted);
+      if (acceptCount(seq)) {
+        store.dispatch({ type: 'countLoaded', count, seq });
+      }
+    } catch (error) {
+      // A failed refresh must not replace a write or navigation Retry already on screen.
+      if (!background || store.getState().pendingError === null) {
         fail(seq, error, { kind: 'count' });
       }
-    });
+    } finally {
+      if (backgroundCountSeq === seq) {
+        backgroundCountSeq = undefined;
+      }
+    }
   }
 
   async function runCheck(uncertain: UncertainSave): Promise<void> {
@@ -1392,7 +1567,12 @@ export function createSessionController(
         return;
       }
 
-      store.dispatch({ type: 'enteredNew', seq: nextSeq(), count: state.count, notice: null });
+      // A count already in flight for this set is also the count to show on New.
+      const counting = backgroundCountSeq === state.requestSeq;
+      store.dispatch({ type: 'enteredNew', seq: counting ? state.requestSeq : nextSeq(), count: state.count, notice: null });
+      if (countNeedsRefresh && !counting) {
+        void runCount(true);
+      }
     },
 
     edit(field, draft) {
@@ -1441,19 +1621,21 @@ export function createSessionController(
         return;
       }
 
+      countNeedsRefresh = true;
       store.dispatch({ type: 'includeDeletedChanged', includeDeleted });
-      // A write or a check in flight reads the flag when its response arrives; only a load is superseded.
+      // Writes and uncertain-save checks settle before a count is refreshed; their requests are not repeated.
       if (state.busy !== null && state.busy !== 'loading') {
         return;
       }
 
-      if (state.position === 'new') {
-        await runCount();
-      } else if (state.record !== null) {
-        await runOpen(state.record.globalRecordId, undefined, true);
-      } else if (state.busy === 'loading') {
-        // The first load is still in flight under the other set, so it is started again.
+      if (state.busy === 'loading' && postWrite?.seq === state.requestSeq) {
+        await runPostWriteRead(postWrite.read);
+      } else if (state.busy === 'loading' && state.record === null && state.position !== 'new') {
+        // The initial load is still in flight in the other set.
         await runMount(initialPosition);
+      } else {
+        // The grid can open a row while this count runs; do not locate the hidden editor's old record first.
+        await runCount(true);
       }
     },
 
@@ -1471,8 +1653,11 @@ export function createSessionController(
         case 'loadAt':
           await runLoadAt(request.position);
           return;
+        case 'move':
+          await runMove(request.move);
+          return;
         case 'open':
-          await runOpen(request.id, request.candidate, request.keepDrafts === true);
+          await runOpen(request.id, request.candidate, request.keepDrafts === true, request.preferred);
           return;
         case 'count':
           await runCount();
@@ -1490,6 +1675,9 @@ export function createSessionController(
           return;
         case 'delete':
           await runDelete(request.id);
+          return;
+        case 'postWrite':
+          await runPostWriteRead(request.read);
           return;
         case 'checkSave':
           if (state.uncertainSave !== null) {

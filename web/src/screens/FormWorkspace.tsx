@@ -15,7 +15,6 @@ import {
   UNCERTAIN_SAVE_MESSAGE,
   canGoTo,
   canMove,
-  clampPosition,
   permissionsOf,
   positionText,
 } from '../state/recordSession';
@@ -326,7 +325,7 @@ function WorkspaceSession({ definition, initialPosition, onClose }: WorkspaceSes
   const goTo = (position: number): void => {
     if (canGoTo(state)) {
       move(() => {
-        actions.goTo(String(clampPosition(position, state.count)));
+        actions.goTo(String(position));
       });
     }
   };
