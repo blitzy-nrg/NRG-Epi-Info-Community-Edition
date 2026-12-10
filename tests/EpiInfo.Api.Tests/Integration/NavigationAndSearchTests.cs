@@ -4,8 +4,10 @@ using System.Net;
 using System.Text;
 using System.Text.Json;
 using Dapper;
+using EpiInfo.Api.Errors;
 using EpiInfo.Api.Tests.Infrastructure;
 using EpiInfo.Domain.Contracts;
+using Microsoft.AspNetCore.WebUtilities;
 using Xunit;
 using Xunit.Abstractions;
 using Xunit.Sdk;
@@ -28,7 +30,7 @@ namespace EpiInfo.Api.Tests.Integration;
 /// the column collation decides case and trailing-space rules alike for the API and the expected query.
 /// </para>
 /// <para>
-/// The only writes are this class's own <c>it-</c> records, created through the API; seeded rows are only read.
+/// The only write is the <c>q</c> test's API create of its own <c>it-</c> record; seeded rows are only read.
 /// Table and column names come from the form definition (metadata) resolved to their catalog spelling and are
 /// bracket-quoted.
 /// </para>
@@ -239,20 +241,21 @@ public sealed class NavigationAndSearchTests
         {
             var list = await ListAsync(host.Client, form, "q=" + Uri.EscapeDataString(probe));
             Assert.Equal(0, list.GetProperty("total").GetInt32());
-            Assert.Empty(Items(list));
+            Assert.Equal(0, list.GetProperty("items").GetArrayLength());
         }
     }
 
     /// <summary>An empty or all-space <c>q</c> applies no filter: the list holds every active record.</summary>
     [Theory]
-    [InlineData("q=")]
-    [InlineData("q=%20%20")]
-    public async Task BlankListFilterAppliesNoFilter(string query)
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task BlankListFilterAppliesNoFilter(bool whitespaceOnly)
     {
         await using var host = await StartHostAsync();
         var form = await LoadFormAsync(host.Client, CaseReport);
         var keys = await ReadOrderedKeysAsync(form);
 
+        var query = whitespaceOnly ? "q=%20%20" : "q=";
         var list = await ListAsync(host.Client, form, Invariant($"{query}&pageSize={MaxPageSize}"));
 
         Assert.Equal(keys.Active.Count, list.GetProperty("total").GetInt32());
@@ -308,7 +311,7 @@ public sealed class NavigationAndSearchTests
 
         var pastEnd = ((set.Count + DefaultPageSize - 1) / DefaultPageSize) + 1;
         var beyond = await ListAsync(host.Client, form, Invariant($"page={pastEnd}&pageSize={DefaultPageSize}{toggle}"));
-        Assert.Empty(Items(beyond));
+        Assert.Equal(0, beyond.GetProperty("items").GetArrayLength());
         Assert.Equal(set.Count, beyond.GetProperty("total").GetInt32());
         Assert.Equal(pastEnd, beyond.GetProperty("page").GetInt32());
         Assert.Equal(DefaultPageSize, beyond.GetProperty("pageSize").GetInt32());
@@ -326,7 +329,7 @@ public sealed class NavigationAndSearchTests
         var expected = await ExpectedIdsAsync(
             form, $"{form.Column(LastName)} = @v", Parameters(("v", value, DbType.String)), includeDeleted: false);
         Assert.NotEmpty(expected);
-        output.WriteLine($"{LastName} = {value}: {expected.Count} expected match(es)");
+        output.WriteLine($"{form.Name}.{LastName} exact equality (=): {expected.Count} expected match(es)");
 
         var keys = await ReadOrderedKeysAsync(form);
         var response = await SearchAsync(host.Client, form, null, new SearchCriterion(LastName, value));
@@ -356,7 +359,8 @@ public sealed class NavigationAndSearchTests
         var expected = await ExpectedIdsAsync(
             form, $"{form.Column(LastName)} LIKE @p", Parameters(("p", pattern, DbType.String)), includeDeleted: false);
         Assert.NotEmpty(expected);
-        output.WriteLine($"{LastName} {value} (LIKE {pattern}): {expected.Count} expected match(es)");
+        var wildcardKind = wildcard == "*" ? "prefix match with * wildcard" : "suffix match with % wildcard";
+        output.WriteLine($"{form.Name}.{LastName} LIKE ({wildcardKind}): {expected.Count} expected match(es)");
 
         var keys = await ReadOrderedKeysAsync(form);
         var response = await SearchAsync(host.Client, form, null, new SearchCriterion(LastName, value));
@@ -390,7 +394,7 @@ public sealed class NavigationAndSearchTests
         }
 
         Assert.True(field is not null, $"No {CaseReport} text field is empty on an active record");
-        output.WriteLine($"{field} IS NULL: {expected.Count} expected match(es)");
+        output.WriteLine($"{form.Name}.{field} IS NULL: {expected.Count} expected match(es)");
 
         var keys = await ReadOrderedKeysAsync(form);
         var response = await SearchAsync(host.Client, form, null, new SearchCriterion(field, value));
@@ -436,8 +440,8 @@ public sealed class NavigationAndSearchTests
 
         var expected = await ExpectedIdsAsync(
             form, $"{form.Column(fieldName)} {comparison} @t", Parameters(("t", bound, type)), includeDeleted: false);
-        Assert.True(expected.Count > 0, $"{formName}.{fieldName} {comparison} {operand} matches no active record");
-        output.WriteLine($"{formName}.{fieldName} {comparison} {operand}: {expected.Count} expected match(es)");
+        Assert.True(expected.Count > 0, $"{formName}.{fieldName} {comparison} median operand matches no active record");
+        output.WriteLine($"{formName}.{fieldName} {comparison} median operand: {expected.Count} expected match(es)");
 
         var keys = await ReadOrderedKeysAsync(form);
         var value = (comparison == "=" ? string.Empty : comparison) + operand;
@@ -447,8 +451,8 @@ public sealed class NavigationAndSearchTests
     }
 
     /// <summary>
-    /// Criteria combine with AND: a seeded record's own <c>LastName</c> and <c>Age</c> return the SQL intersection,
-    /// which holds that record, and the test's own marker returns exactly its own record.
+    /// Criteria combine with AND: searching a seeded record's own <c>LastName</c> and <c>Age</c> returns the SQL
+    /// intersection, including that record.
     /// </summary>
     [Fact]
     public async Task CriteriaCombineWithAndAndARecordIsFoundByItsOwnValues()
@@ -469,10 +473,6 @@ public sealed class NavigationAndSearchTests
             includeDeleted: false);
         Assert.Contains(row.Id, expected);
 
-        // Contains no pattern character, so the search is an exact equality on the whole marker.
-        var marker = $"it-{Guid.NewGuid():N}";
-        AssertWritableTextGridColumn(form, LastName, marker.Length);
-        var ownId = await CreateRecordAsync(host.Client, form, LastName, marker);
         var keys = await ReadOrderedKeysAsync(form);
 
         var both = await SearchAsync(
@@ -483,10 +483,6 @@ public sealed class NavigationAndSearchTests
             new SearchCriterion(Age, age.ToString("R", CultureInfo.InvariantCulture)));
         AssertSearchMatches(both, expected, keys, includeDeleted: false, form);
         Assert.Contains(row.Id, Items(both).Select(item => RequiredString(item, "globalRecordId")));
-
-        var own = await SearchAsync(host.Client, form, null, new SearchCriterion(LastName, marker));
-        AssertSearchMatches(own, [ownId], keys, includeDeleted: false, form);
-        Assert.Equal(marker, Assert.Single(Items(own)).GetProperty("values").GetProperty(LastName).GetString());
     }
 
     /// <summary>
@@ -517,10 +513,11 @@ public sealed class NavigationAndSearchTests
 
         var with = await SearchAsync(host.Client, form, true, criterion);
         AssertSearchMatches(with, all, keys, includeDeleted: true, form);
-        var item = Assert.Single(
-            Items(with),
-            candidate => string.Equals(RequiredString(candidate, "globalRecordId"), row.Id, StringComparison.Ordinal));
-        Assert.Equal(0, item.GetProperty("recStatus").GetInt32());
+        var matching = Items(with)
+            .Where(item => string.Equals(RequiredString(item, "globalRecordId"), row.Id, StringComparison.Ordinal))
+            .ToArray();
+        Assert.True(matching.Length == 1, $"{form.Name} search returned {matching.Length} items with deleted record id {row.Id}; expected one");
+        Assert.Equal(0, matching[0].GetProperty("recStatus").GetInt32());
     }
 
     /// <summary>
@@ -545,7 +542,7 @@ public sealed class NavigationAndSearchTests
         var keys = await ReadOrderedKeysAsync(form);
 
         var none = await SearchAsync(host.Client, form, null, new SearchCriterion(DateOfInterview, "<1700-01-01"));
-        Assert.Empty(Items(none));
+        Assert.Equal(0, none.GetProperty("items").GetArrayLength());
         Assert.Equal(0, none.GetProperty("total").GetInt32());
         Assert.False(none.GetProperty("truncated").GetBoolean());
 
@@ -594,7 +591,7 @@ public sealed class NavigationAndSearchTests
             for (var c = 0; c < form.GridColumns.Count; c++)
             {
                 var name = form.GridColumns[c];
-                AssertStoredValue(expected[i].Values[c], values.GetProperty(name), $"{expected[i].Id}.{name}");
+                AssertStoredValue(expected[i].Values[c], values.GetProperty(name), $"{form.Name} record {expected[i].Id}, field {name}");
             }
         }
     }
@@ -806,7 +803,7 @@ public sealed class NavigationAndSearchTests
         var row = rows.FirstOrDefault(candidate =>
             ids.Contains(candidate.Id) && candidate.Values[0] is string text && IsPlainText(text));
         Assert.True(row is not null, $"No seeded {form.Name} record has a plain {fields[0]} with the other fields set");
-        output.WriteLine($"Seeded {form.Name} record {row.Id}: {string.Join(", ", row.Values)}");
+        output.WriteLine($"Seeded {form.Name} record {row.Id} selected for fields: {string.Join(", ", fields)}");
         return row;
     }
 
@@ -828,19 +825,47 @@ public sealed class NavigationAndSearchTests
     private static async Task<JsonElement> GetJsonAsync(HttpClient client, string path)
     {
         using var response = await client.GetAsync(path);
-        return await ReadJsonAsync(response, HttpStatusCode.OK, "GET " + path);
+        return await ReadJsonAsync(response, HttpStatusCode.OK, RequestLabel(HttpMethod.Get, path));
+    }
+
+    private static string RequestLabel(HttpMethod method, string path)
+    {
+        var queryStart = path.IndexOf('?');
+        if (queryStart < 0)
+        {
+            return $"{method} {path}";
+        }
+
+        // Only parameter names belong in diagnostics, never the operands or other query values.
+        var label = new StringBuilder().Append(method).Append(' ').Append(path.AsSpan(0, queryStart));
+        var separator = '?';
+        foreach (var parameter in new QueryStringEnumerable(path.AsMemory(queryStart)))
+        {
+            if (!parameter.EncodedName.IsEmpty)
+            {
+                label.Append(separator).Append(parameter.EncodedName.Span);
+                separator = '&';
+            }
+        }
+
+        return label.ToString();
     }
 
     private static async Task<JsonElement> ReadJsonAsync(
         HttpResponseMessage response, HttpStatusCode expected, string request)
     {
-        var body = await response.Content.ReadAsStringAsync();
-        Assert.True(
-            response.StatusCode == expected,
-            $"{request}: expected {(int)expected}, got {(int)response.StatusCode} {body}");
-        Assert.Equal(JsonMediaType, response.Content.Headers.ContentType?.MediaType);
+        var mediaType = response.Content.Headers.ContentType?.MediaType;
+        if (response.StatusCode != expected)
+        {
+            var code = string.Equals(mediaType, ProblemMediaType, StringComparison.OrdinalIgnoreCase)
+                ? await ReadProblemCodeAsync(response.Content)
+                : null;
+            var problem = code is null ? string.Empty : $" (problem code: {code})";
+            throw new XunitException($"{request}: expected {(int)expected}, got {(int)response.StatusCode}{problem}");
+        }
 
-        using var document = JsonDocument.Parse(body);
+        Assert.Equal(JsonMediaType, mediaType);
+        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
         return document.RootElement.Clone();
     }
 
@@ -866,12 +891,13 @@ public sealed class NavigationAndSearchTests
             body["includeDeleted"] = flag;
         }
 
+        var path = form.Records("/search");
         using var content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, JsonMediaType);
-        using var response = await client.PostAsync(form.Records("/search"), content);
-        return await ReadJsonAsync(response, HttpStatusCode.OK, "POST search");
+        using var response = await client.PostAsync(path, content);
+        return await ReadJsonAsync(response, HttpStatusCode.OK, RequestLabel(HttpMethod.Post, path));
     }
 
-    // Creates one of this class's own records through the API with one text value, and returns its id.
+    // Creates the q fixture through the API with one text value, and returns its id.
     private static async Task<string> CreateRecordAsync(HttpClient client, Form form, string field, string value)
     {
         var body = new Dictionary<string, object>(StringComparer.Ordinal)
@@ -879,11 +905,16 @@ public sealed class NavigationAndSearchTests
             ["values"] = new Dictionary<string, string>(StringComparer.Ordinal) { [field] = value },
         };
 
+        var path = form.Records(string.Empty);
+        var request = RequestLabel(HttpMethod.Post, path);
         using var content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, JsonMediaType);
-        using var response = await client.PostAsync(form.Records(string.Empty), content);
-        var record = await ReadJsonAsync(response, HttpStatusCode.Created, "POST record");
+        using var response = await client.PostAsync(path, content);
+        var record = await ReadJsonAsync(response, HttpStatusCode.Created, request);
 
-        Assert.Equal(value, record.GetProperty("values").GetProperty(field).GetString());
+        var stored = record.GetProperty("values").GetProperty(field);
+        Assert.True(
+            stored.ValueKind == JsonValueKind.String && string.Equals(value, stored.GetString(), StringComparison.Ordinal),
+            $"{request}: {form.Name}.{field} in the response is not the marker sent (got JSON {stored.ValueKind})");
         return RequiredString(record, "globalRecordId");
     }
 
@@ -892,9 +923,14 @@ public sealed class NavigationAndSearchTests
         var list = await ListAsync(client, form, "q=" + Uri.EscapeDataString(q));
         Assert.Equal(1, list.GetProperty("total").GetInt32());
 
-        var item = Assert.Single(Items(list));
+        var items = Items(list);
+        Assert.True(items.Length == 1, $"{form.Name} q probe returned {items.Length} item(s); expected one");
+        var item = items[0];
         Assert.Equal(id, RequiredString(item, "globalRecordId"));
-        Assert.Equal(marker, item.GetProperty("values").GetProperty(LastName).GetString());
+        var listed = item.GetProperty("values").GetProperty(LastName);
+        Assert.True(
+            listed.ValueKind == JsonValueKind.String && string.Equals(marker, listed.GetString(), StringComparison.Ordinal),
+            $"{form.Name} q probe: the listed {LastName} is not the test's marker (got JSON {listed.ValueKind})");
         AssertGridKeys(item, form);
     }
 
@@ -962,53 +998,52 @@ public sealed class NavigationAndSearchTests
     // The test's own conversion of a stored column value to the JSON scalar the values shape requires.
     private static void AssertStoredValue(object? stored, JsonElement actual, string context)
     {
-        switch (stored)
+        var (matches, expectedKind) = stored switch
         {
-            case null:
-                Assert.True(actual.ValueKind == JsonValueKind.Null, $"{context}: expected null, got {actual}");
-                break;
+            // The values shape has null for an empty value, so zero-length stored text reads as null.
+            null or string { Length: 0 } => (actual.ValueKind == JsonValueKind.Null, "null"),
+            string text => (actual.ValueKind == JsonValueKind.String &&
+                string.Equals(text, actual.GetString(), StringComparison.Ordinal), "string"),
+            double or float => (actual.ValueKind == JsonValueKind.Number && actual.TryGetDouble(out var number) &&
+                Convert.ToDouble(stored, CultureInfo.InvariantCulture).Equals(number), "number"),
+            short or int or byte => (actual.ValueKind == JsonValueKind.Number && actual.TryGetInt64(out var integer) &&
+                Convert.ToInt64(stored, CultureInfo.InvariantCulture) == integer, "integer"),
+            bool flag => (actual.ValueKind == (flag ? JsonValueKind.True : JsonValueKind.False), "boolean"),
+            DateTime date => (actual.ValueKind == JsonValueKind.String &&
+                string.Equals(date.ToString(IsoDate, CultureInfo.InvariantCulture), actual.GetString(), StringComparison.Ordinal),
+                "date string"),
+            _ => throw new XunitException($"{context}: no JSON conversion for a stored {stored.GetType().Name}"),
+        };
 
-            case string text:
-                Assert.True(actual.ValueKind == JsonValueKind.String, $"{context}: expected a string, got {actual}");
-                Assert.Equal(text, actual.GetString());
-                break;
-
-            case double number:
-                Assert.True(actual.ValueKind == JsonValueKind.Number, $"{context}: expected a number, got {actual}");
-                Assert.Equal(number, actual.GetDouble());
-                break;
-
-            case float single:
-                Assert.True(actual.ValueKind == JsonValueKind.Number, $"{context}: expected a number, got {actual}");
-                Assert.Equal((double)single, actual.GetDouble());
-                break;
-
-            case short or int or byte:
-                Assert.True(actual.ValueKind == JsonValueKind.Number, $"{context}: expected a number, got {actual}");
-                Assert.Equal(Convert.ToInt64(stored, CultureInfo.InvariantCulture), actual.GetInt64());
-                break;
-
-            case bool flag:
-                Assert.True(
-                    actual.ValueKind == (flag ? JsonValueKind.True : JsonValueKind.False),
-                    $"{context}: expected {flag}, got {actual}");
-                break;
-
-            case DateTime date:
-                Assert.True(actual.ValueKind == JsonValueKind.String, $"{context}: expected a date string, got {actual}");
-                Assert.Equal(date.ToString(IsoDate, CultureInfo.InvariantCulture), actual.GetString());
-                break;
-
-            default:
-                throw new XunitException($"{context}: no JSON conversion for a stored {stored.GetType().Name}");
-        }
+        Assert.True(
+            matches,
+            $"{context}: the stored {stored?.GetType().Name ?? "NULL"} does not read as the expected JSON {expectedKind} (got JSON {actual.ValueKind})");
     }
 
     private static async Task<string?> ProblemCodeAsync(HttpResponseMessage response)
     {
         Assert.Equal(ProblemMediaType, response.Content.Headers.ContentType?.MediaType);
-        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
-        return document.RootElement.GetProperty("code").GetString();
+        return await ReadProblemCodeAsync(response.Content);
+    }
+
+    // A response's code is safe to report only if it is one of the API's fixed problem codes.
+    private static async Task<string?> ReadProblemCodeAsync(HttpContent content)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(await content.ReadAsStringAsync());
+            var root = document.RootElement;
+            return root.ValueKind == JsonValueKind.Object &&
+                root.TryGetProperty("code", out var member) && member.ValueKind == JsonValueKind.String &&
+                member.GetString() is { } code && ProblemCodes.IsKnown(code)
+                ? code
+                : null;
+        }
+        catch (Exception exception) when (exception is JsonException or InvalidOperationException)
+        {
+            // A body that cannot be decoded as JSON cannot supply a problem code.
+            return null;
+        }
     }
 
     private static JsonElement[] Items(JsonElement response) =>

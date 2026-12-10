@@ -2,7 +2,9 @@ using System.Globalization;
 using System.Net;
 using System.Text.Json;
 using Dapper;
+using EpiInfo.Api.Errors;
 using EpiInfo.Api.Tests.Infrastructure;
+using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.Data.SqlClient;
 using Xunit;
 using Xunit.Abstractions;
@@ -21,7 +23,9 @@ namespace EpiInfo.Api.Tests.Integration;
 /// <para>
 /// Expected values come from direct SQL through this class's own conversion, decided by each column's SQL type in
 /// <c>sys.types</c> and never by <c>FieldValueCodec</c>. Table names come from <c>metaViews</c> and
-/// <c>metaPages</c>, column names and types from the catalog, and every name is bracket-quoted.
+/// <c>metaPages</c>, column names and types from the catalog, and every name is bracket-quoted. The data fields
+/// compared are derived from <c>metaFields</c>, <c>metaFieldTypes</c> and the catalog by the field-type mapping
+/// rules, and the definition must list exactly those, so a field the API drops or demotes fails the test.
 /// </para>
 /// <para>
 /// The class only reads. It makes no table, temporary table or index, and it compares no total with a literal:
@@ -54,7 +58,8 @@ public sealed class ReadEquivalenceTests
     // Bounds one theory case: about 2,000 record reads and two full snapshots.
     private static readonly TimeSpan CaseTimeout = TimeSpan.FromMinutes(10);
 
-    // Definition field types that have no column and therefore no entry in a record's values.
+    // Field types that are not data fields and therefore have no entry in a record's values. An unsupported field
+    // can still have a column (seeded Yes/No), which the before-and-after snapshot compares.
     private static readonly HashSet<string> NonDataFieldTypes = new(StringComparer.Ordinal)
     {
         "label",
@@ -150,9 +155,9 @@ public sealed class ReadEquivalenceTests
             viewId == tables.ViewId,
             $"GET /api/forms gives {tables.FormName} the viewId {viewId}; metaViews holds {tables.ViewId}");
 
-        var metaFieldNames = await ReadMetaFieldNamesAsync(connection, viewId, ct);
+        var fields = await ResolveDataFieldsAsync(connection, tables, ct);
         using var definition = await GetJsonAsync(client, Invariant($"/api/forms/{viewId}"), ct);
-        var fields = ResolveDataFields(definition.RootElement, tables, metaFieldNames);
+        AssertDefinitionDataFields(definition.RootElement, tables.FormName, fields);
 
         // Each SQL count is read immediately before the API count it is compared with; the serial collection keeps
         // every other writer out between the two.
@@ -165,7 +170,7 @@ public sealed class ReadEquivalenceTests
         var allApi = await GetCountAsync(client, Invariant($"/api/forms/{viewId}/records/count?includeDeleted=true"), ct);
 
         Assert.True(activeApi == activeSql, $"{tables.FormName} count is {activeApi}; direct SQL counts {activeSql} rows with RecStatus = 1");
-        Assert.True(allApi == allSql, $"{tables.FormName} count?includeDeleted=true is {allApi}; direct SQL counts {allSql} rows");
+        Assert.True(allApi == allSql, $"{tables.FormName} count including deleted records is {allApi}; direct SQL counts {allSql} rows");
 
         var records = await GetRecordsAsync(client, viewId, seeded, ct);
         return new ApiReads(fields, activeSql, allSql, records);
@@ -193,8 +198,65 @@ public sealed class ReadEquivalenceTests
     private static async Task<JsonDocument> GetJsonAsync(HttpClient client, string path, CancellationToken ct)
     {
         using var response = await client.GetAsync(path, ct);
-        Assert.True(response.StatusCode == HttpStatusCode.OK, $"GET {path} answered {(int)response.StatusCode}");
-        return JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+        var read = await BufferReadAsync(response, ct);
+        var queryStart = path.IndexOf('?');
+        var label = queryStart < 0 ? path
+            : $"{path[..queryStart]}?{string.Join("&", QueryHelpers.ParseQuery(path[queryStart..]).Keys.Select(Uri.EscapeDataString))}";
+        AssertOk(label, read);
+        return JsonDocument.Parse(read.Body);
+    }
+
+    private static async Task<RecordRead> BufferReadAsync(HttpResponseMessage response, CancellationToken ct)
+    {
+        var status = response.StatusCode;
+        var mediaType = response.Content.Headers.ContentType?.MediaType;
+        if (status != HttpStatusCode.OK && !IsProblemJson(mediaType))
+        {
+            return new RecordRead(status, mediaType, string.Empty);
+        }
+
+        try
+        {
+            return new RecordRead(status, mediaType, await response.Content.ReadAsStringAsync(ct));
+        }
+        catch (InvalidOperationException) when (status != HttpStatusCode.OK)
+        {
+            // An unreadable error body cannot supply a problem code. Keep the HTTP status for the assertion.
+            return new RecordRead(status, mediaType, string.Empty);
+        }
+    }
+
+    private static void AssertOk(string label, RecordRead read)
+    {
+        var code = read.Status == HttpStatusCode.OK ? null : ReadProblemCode(read);
+        var problem = code is null ? string.Empty : $" (problem code: {code})";
+        Assert.True(read.Status == HttpStatusCode.OK, $"GET {label} answered {(int)read.Status}{problem}");
+    }
+
+    private static bool IsProblemJson(string? mediaType) =>
+        string.Equals(mediaType, ApiProblem.ContentType, StringComparison.OrdinalIgnoreCase);
+
+    private static string? ReadProblemCode(RecordRead read)
+    {
+        if (!IsProblemJson(read.MediaType) || read.Body.Length == 0)
+        {
+            return null;
+        }
+
+        try
+        {
+            using var document = JsonDocument.Parse(read.Body);
+            var root = document.RootElement;
+            return root.ValueKind == JsonValueKind.Object &&
+                root.TryGetProperty("code", out var member) && member.ValueKind == JsonValueKind.String &&
+                member.GetString() is { } code && ProblemCodes.IsKnown(code)
+                ? code
+                : null;
+        }
+        catch (Exception exception) when (exception is JsonException or InvalidOperationException)
+        {
+            return null;
+        }
     }
 
     // Every seeded record by id, at most MaxConcurrentReads at a time over the one client. Responses are kept in
@@ -210,7 +272,7 @@ public sealed class ReadEquivalenceTests
             var id = seeded[index].GlobalRecordId;
             var path = Invariant($"/api/forms/{viewId}/records/{Uri.EscapeDataString(id)}");
             using var response = await client.GetAsync(path, token);
-            reads[index] = new RecordRead(response.StatusCode, await response.Content.ReadAsStringAsync(token));
+            reads[index] = await BufferReadAsync(response, token);
         });
 
         return reads;
@@ -261,58 +323,138 @@ public sealed class ReadEquivalenceTests
         return table;
     }
 
-    private static async Task<IReadOnlySet<string>> ReadMetaFieldNamesAsync(
-        SqlConnection connection, int viewId, CancellationToken ct)
+    // Derive the record field inventory independently of the definition, from paged metadata and the catalog.
+    private static async Task<IReadOnlyList<DataField>> ResolveDataFieldsAsync(
+        SqlConnection connection, FormTables tables, CancellationToken ct)
     {
-        var names = await connection.QueryAsync<string>(new CommandDefinition(
-            "SELECT [Name] FROM [dbo].[metaFields] WHERE [ViewId] = @viewId", new { viewId }, cancellationToken: ct));
-        return new HashSet<string>(names, StringComparer.Ordinal);
+        const string sql = """
+            SELECT f.[Name], t.[Name] AS [TypeName], f.[IsEncrypted], f.[PageId]
+            FROM [dbo].[metaFields] AS f
+            JOIN [dbo].[metaFieldTypes] AS t ON t.[FieldTypeId] = f.[FieldTypeId]
+            JOIN [dbo].[metaPages] AS p ON p.[PageId] = f.[PageId]
+            WHERE f.[ViewId] = @viewId AND f.[PageId] IS NOT NULL
+            ORDER BY p.[Position], p.[PageId], f.[TabIndex], f.[FieldId]
+            """;
+        var rows = await connection.QueryAsync<(string Name, string TypeName, bool? IsEncrypted, int PageId)>(
+            new CommandDefinition(sql, new { viewId = tables.ViewId }, cancellationToken: ct));
+
+        var pages = tables.Pages.ToDictionary(page => page.PageId);
+        var fields = new List<DataField>();
+
+        // Names are matched ignoring case, so two data fields differing only in case could not be told apart.
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var row in rows)
+        {
+            Assert.True(
+                pages.TryGetValue(row.PageId, out var page),
+                $"metaFields names a page outside {tables.FormName} for field {row.Name}");
+            var column = page.Table.Find(row.Name);
+            var fieldType = ExpectedFieldType(row.TypeName, row.IsEncrypted, column);
+            if (NonDataFieldTypes.Contains(fieldType))
+            {
+                continue;
+            }
+
+            Assert.True(seen.Add(row.Name), $"Data field {row.Name} appears more than once in metaFields for {tables.FormName}");
+            Assert.True(column is not null, $"Data field {row.Name} has no single column in [dbo].[{page.Table.Name}]");
+            Assert.True(
+                MappedColumnTypes.Contains(column.TypeName),
+                $"Data field {row.Name} is stored as {column.TypeName}, which this test maps to no JSON value");
+            Assert.True(
+                column.TypeName != "datetime" || fieldType == DateFieldType,
+                $"Data field {row.Name} of type {fieldType} is stored as datetime; only date fields are read from datetime");
+
+            fields.Add(new DataField(row.Name, fieldType, page, column));
+        }
+
+        Assert.True(fields.Count > 0, $"SQL metadata for {tables.FormName} has no data field");
+        return fields;
     }
 
-    // The data fields of the definition, each with the page-table column that stores it: every field whose
-    // fieldType is not label, group or unsupported, on the page table of its pageId.
-    private static IReadOnlyList<DataField> ResolveDataFields(
-        JsonElement definition, FormTables tables, IReadOnlySet<string> metaFieldNames)
+    // Apply the metadata type rules in order, without using the production mapper. A data type without a resolvable
+    // backing column is unsupported, even when its metadata type has an alias.
+    private static string ExpectedFieldType(string typeName, bool? isEncrypted, CatalogColumn? column)
     {
-        var fields = new List<DataField>();
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        const string unsupported = "unsupported";
+        var name = typeName.Replace(" ", string.Empty, StringComparison.Ordinal).ToUpperInvariant();
+        if (isEncrypted == true
+            || name is "GRID" or "IMAGE" or "MIRROR" or "GUID" or "COMMANDBUTTON" or "RELATE" or "YES/NO" or "DATE/TIME" or "TIME"
+            || name.Contains("GPS", StringComparison.Ordinal)
+            || name.Contains("GEOCODE", StringComparison.Ordinal))
+        {
+            return unsupported;
+        }
 
+        var alias = name switch
+        {
+            "TEXT" or "PHONENUMBER" => "text",
+            "LABEL/TITLE" => "label",
+            "MULTILINE" => "multiline",
+            "NUMBER" => "number",
+            "DATE" => DateFieldType,
+            "CHECKBOX" => "checkbox",
+            "OPTION" => "option",
+            "LEGALVALUES" => "legalValues",
+            "GROUP" => "group",
+            _ => null,
+        };
+        if (alias is "label" or "group")
+        {
+            return alias;
+        }
+
+        if (column is null)
+        {
+            return unsupported;
+        }
+
+        return alias ?? (column.TypeName is "char" or "nchar" or "varchar" or "nvarchar" ? "text" : unsupported);
+    }
+
+    private static void AssertDefinitionDataFields(
+        JsonElement definition, string form, IReadOnlyList<DataField> fields)
+    {
+        var expected = fields.ToDictionary(field => field.Name, StringComparer.Ordinal);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var extra = new SortedSet<string>(StringComparer.Ordinal);
+        var mismatched = new SortedSet<string>(StringComparer.Ordinal);
+        var duplicates = new SortedSet<string>(StringComparer.Ordinal);
         foreach (var definitionPage in definition.GetProperty("pages").EnumerateArray())
         {
+            var pageId = definitionPage.GetProperty("pageId").GetInt32();
             foreach (var field in definitionPage.GetProperty("fields").EnumerateArray())
             {
                 var name = field.GetProperty("name").GetString();
                 var fieldType = field.GetProperty("fieldType").GetString();
-                Assert.True(name is not null && fieldType is not null, $"A field of {tables.FormName} has no name or fieldType");
+                Assert.True(name is not null && fieldType is not null, $"A field of {form} has no name or fieldType");
                 if (NonDataFieldTypes.Contains(fieldType))
                 {
                     continue;
                 }
 
-                Assert.True(
-                    metaFieldNames.Contains(name),
-                    $"Data field {name} is not a metaFields.Name of {tables.FormName} in its stored casing");
-                Assert.True(seen.Add(name), $"Data field {name} appears more than once in the {tables.FormName} definition");
+                if (!seen.Add(name))
+                {
+                    duplicates.Add(name);
+                }
 
-                var pageId = field.GetProperty("pageId").GetInt32();
-                var page = tables.Pages.FirstOrDefault(candidate => candidate.PageId == pageId);
-                Assert.True(page is not null, $"Data field {name} names page {pageId}, which metaPages does not hold for {tables.FormName}");
-
-                var column = page.Table.Find(name);
-                Assert.True(column is not null, $"Data field {name} has no single column in [dbo].[{page.Table.Name}]");
-                Assert.True(
-                    MappedColumnTypes.Contains(column.TypeName),
-                    $"Data field {name} is stored as {column.TypeName}, which this test maps to no JSON value");
-                Assert.True(
-                    column.TypeName != "datetime" || fieldType == DateFieldType,
-                    $"Data field {name} of type {fieldType} is stored as datetime; only date fields are read from datetime");
-
-                fields.Add(new DataField(name, fieldType, page, column));
+                if (!expected.TryGetValue(name, out var dataField))
+                {
+                    extra.Add(name);
+                }
+                else if (!string.Equals(fieldType, dataField.FieldType, StringComparison.Ordinal)
+                    || pageId != dataField.Page.PageId || field.GetProperty("pageId").GetInt32() != dataField.Page.PageId)
+                {
+                    mismatched.Add(name);
+                }
             }
         }
 
-        Assert.True(fields.Count > 0, $"The {tables.FormName} definition has no data field");
-        return fields;
+        var missing = expected.Keys.Except(seen, StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
+        Assert.True(
+            missing.Length == 0 && extra.Count == 0 && mismatched.Count == 0 && duplicates.Count == 0,
+            $"{form} definition data fields differ from SQL metadata: missing [{string.Join(", ", missing)}]; " +
+            $"extra [{string.Join(", ", extra)}]; mismatched type or page [{string.Join(", ", mismatched)}]; " +
+            $"duplicates [{string.Join(", ", duplicates)}]");
     }
 
     private static async Task<FormSnapshot> ReadSnapshotAsync(
@@ -328,27 +470,34 @@ public sealed class ReadEquivalenceTests
         return new FormSnapshot(baseRows, pages);
     }
 
-    // Every row with every column, kept only for the seeded ids. Filtering here keeps the statement a plain
-    // catalog-named read, with no id list in its text and no work table.
+    // Read every column for the seeded ids in parameter batches, then filter ordinally because SQL matches ids
+    // under the column's collation.
     private static async Task<TableSnapshot> ReadTableAsync(
         SqlConnection connection, CatalogTable table, IReadOnlySet<string> ids, CancellationToken ct)
     {
+        // Keep each command well below SQL Server's 2,100-parameter limit.
+        const int SeedIdBatchSize = 500;
         var idColumn = table.Require(GlobalRecordIdColumn).Name;
         var columns = string.Join(", ", table.Columns.Select(column => Quote(column.Name)));
-        var rows = await connection.QueryAsync(
-            new CommandDefinition($"SELECT {columns} FROM {table.Reference}", cancellationToken: ct));
-
+        var sql = $"SELECT {columns} FROM {table.Reference} WHERE {Quote(idColumn)} IN @ids";
         var kept = new Dictionary<string, IReadOnlyDictionary<string, object?>>(StringComparer.Ordinal);
-        foreach (IDictionary<string, object?> row in rows)
-        {
-            if (row[idColumn] is not string id || !ids.Contains(id))
-            {
-                continue;
-            }
 
-            Assert.True(
-                kept.TryAdd(id, new Dictionary<string, object?>(row, StringComparer.Ordinal)),
-                $"[dbo].[{table.Name}] holds seeded record {id} more than once");
+        foreach (var batch in ids.Chunk(SeedIdBatchSize))
+        {
+            // GlobalRecordId is nvarchar(255) on both the base and page tables.
+            var parameters = batch.Select(id => new DbString { Value = id, Length = 255 }).ToArray();
+            var rows = await connection.QueryAsync(new CommandDefinition(sql, new { ids = parameters }, cancellationToken: ct));
+            foreach (IDictionary<string, object?> row in rows)
+            {
+                if (row[idColumn] is not string id || !ids.Contains(id))
+                {
+                    continue;
+                }
+
+                Assert.True(
+                    kept.TryAdd(id, new Dictionary<string, object?>(row, StringComparer.Ordinal)),
+                    $"[dbo].[{table.Name}] holds seeded record {id} more than once");
+            }
         }
 
         return new TableSnapshot(table, kept);
@@ -372,7 +521,7 @@ public sealed class ReadEquivalenceTests
     {
         var id = seeded.GlobalRecordId;
         var label = $"{form} record {id}";
-        Assert.True(read.Status == HttpStatusCode.OK, $"GET {label} answered {(int)read.Status}");
+        AssertOk(label, read);
 
         using var document = JsonDocument.Parse(read.Body);
         var record = document.RootElement;
@@ -407,19 +556,21 @@ public sealed class ReadEquivalenceTests
                 ? pageRow[field.Column.Name]
                 : null;
             var mismatch = Mismatch(field, storedValue, values.GetProperty(field.Name));
-            Assert.True(mismatch is null, $"{label} field {field.Name} ({field.FieldType}): {mismatch}");
+            Assert.True(
+                mismatch is null,
+                $"{label}, table {field.Page.Table.Reference}, field {field.Name} ({field.Column.TypeName}): {mismatch}");
         }
 
         return fields.Count;
     }
 
-    // The test's own SQL-to-JSON conversion, decided by the column's SQL type. Returns null when the API value is
-    // the stored value, otherwise what differs.
+    // The test's own SQL-to-JSON conversion, decided by the column's SQL type. Returns null on equality;
+    // mismatches describe the kinds without exposing either value.
     private static string? Mismatch(DataField field, object? stored, JsonElement actual)
     {
         if (stored is null)
         {
-            return actual.ValueKind == JsonValueKind.Null ? null : $"stored NULL, API {actual.GetRawText()}";
+            return actual.ValueKind == JsonValueKind.Null ? null : $"values differ (stored NULL, API JSON {actual.ValueKind})";
         }
 
         var type = field.Column.TypeName;
@@ -442,8 +593,8 @@ public sealed class ReadEquivalenceTests
         return matches switch
         {
             true => null,
-            false => $"stored {Describe(stored)}, API {actual.GetRawText()}",
-            null => $"the {type} column holds a {stored.GetType().Name}, which this test does not convert",
+            false => $"values differ (stored {Describe(stored)}, API JSON {actual.ValueKind})",
+            null => $"no conversion for the stored {Describe(stored)} kind (API JSON {actual.ValueKind})",
         };
     }
 
@@ -493,7 +644,8 @@ public sealed class ReadEquivalenceTests
                 var current = now[column.Name];
                 Assert.True(
                     StoredEqual(old, current),
-                    $"[dbo].[{table.Name}] record {id} column {column.Name} changed from {Describe(old)} to {Describe(current)}");
+                    $"{table.Reference} record {id} column {column.Name} ({column.TypeName}): " +
+                    $"the value changed (before: {Describe(old)}, after: {Describe(current)})");
                 compared++;
             }
         }
@@ -507,15 +659,7 @@ public sealed class ReadEquivalenceTests
         _ => Equals(left, right),
     };
 
-    private static string Describe(object? value) => value switch
-    {
-        null => "NULL",
-        string text => "\"" + text + "\"",
-        DateTime date => date.ToString("yyyy-MM-ddTHH:mm:ss.fff", CultureInfo.InvariantCulture),
-        byte[] bytes => "0x" + Convert.ToHexString(bytes),
-        IFormattable formattable => formattable.ToString(null, CultureInfo.InvariantCulture),
-        _ => value.GetType().Name,
-    };
+    private static string Describe(object? value) => value?.GetType().Name ?? "NULL";
 
     // UniqueKey is an int identity and RecStatus a smallint in the seeded schema.
     private static int ToInt32(object? value) => value switch
@@ -577,7 +721,7 @@ public sealed class ReadEquivalenceTests
 
     private sealed record FormSnapshot(TableSnapshot Base, IReadOnlyDictionary<int, TableSnapshot> Pages);
 
-    private sealed record RecordRead(HttpStatusCode Status, string Body);
+    private sealed record RecordRead(HttpStatusCode Status, string? MediaType, string Body);
 
     private sealed record ApiReads(
         IReadOnlyList<DataField> Fields, int ActiveCount, int AllCount, IReadOnlyList<RecordRead> Records);

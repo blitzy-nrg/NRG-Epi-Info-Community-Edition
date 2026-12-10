@@ -63,8 +63,15 @@ public sealed class MetadataReaderTests : IDisposable
     private const string PageFieldNamesSql =
         "SELECT [Name] FROM [dbo].[metaFields] WHERE [ViewId] = @viewId AND [PageId] = @pageId ORDER BY [TabIndex]";
 
-    private const string PagelessFieldNamesSql =
-        "SELECT [Name] FROM [dbo].[metaFields] WHERE [ViewId] = @viewId AND [PageId] IS NULL";
+    private const string ViewFieldCountSql = "SELECT COUNT(*) FROM [dbo].[metaFields] WHERE [ViewId] = @viewId";
+
+    private const string PagelessFieldsSql =
+        """
+        SELECT f.[Name], t.[Name] AS [TypeName]
+        FROM [dbo].[metaFields] AS f
+        LEFT JOIN [dbo].[metaFieldTypes] AS t ON t.[FieldTypeId] = f.[FieldTypeId]
+        WHERE f.[ViewId] = @viewId AND f.[PageId] IS NULL
+        """;
 
     private const string PageFieldsSql =
         """
@@ -149,11 +156,13 @@ public sealed class MetadataReaderTests : IDisposable
     /// <summary>
     /// SC-8: the definition's pages are the form's <c>metaPages</c> rows in position order, and each page lists
     /// exactly the <c>metaFields</c> rows with its <c>PageId</c>, in <c>TabIndex</c> order and stored casing.
+    /// Each view's total includes its page rows and exactly three pageless system rows with their stored types.
     /// </summary>
     [Theory]
-    [InlineData(CaseReport, new[] { 61 })]
-    [InlineData(FoodHistory, new[] { 55, 33 })]
-    public async Task PagesListEveryMetaFieldsRowOfTheirPageInTabIndexOrder(string form, int[] expectedPageSizes)
+    [InlineData(CaseReport, 64, new[] { 61 })]
+    [InlineData(FoodHistory, 91, new[] { 55, 33 })]
+    public async Task PagesListEveryMetaFieldsRowOfTheirPageInTabIndexOrder(
+        string form, int expectedViewFieldCount, int[] expectedPageSizes)
     {
         var (summary, definition) = await ReadOverHttpAsync(form);
         var viewId = summary.ViewId;
@@ -173,13 +182,27 @@ public sealed class MetadataReaderTests : IDisposable
             Assert.Equal((int)pages[i].Position, page.Position);
         }
 
-        // The system rows (UniqueKey, RecStatus, GlobalRecordId) carry no PageId and belong to no page.
-        var pagelessNames = new HashSet<string>(
-            await QueryAsync<string>(PagelessFieldNamesSql, new { viewId }), StringComparer.OrdinalIgnoreCase);
+        var viewFieldCount = Assert.Single(await QueryAsync<int>(ViewFieldCountSql, new { viewId }));
+        Assert.Equal(expectedViewFieldCount, viewFieldCount);
 
+        // Compare stored names and types ordinally; keep the API exclusion check case-insensitive.
+        var expectedPagelessFields = new[]
+        {
+            new PagelessFieldRow("GlobalRecordId", "GlobalRecordId"),
+            new PagelessFieldRow("RecStatus", "RecStatus"),
+            new PagelessFieldRow("UniqueKey", "UniqueKey"),
+        };
+        var pagelessFields = (await QueryAsync<PagelessFieldRow>(PagelessFieldsSql, new { viewId }))
+            .OrderBy(field => field.Name, StringComparer.Ordinal)
+            .ToArray();
+        Assert.Equal(expectedPagelessFields, pagelessFields);
+        var pagelessNames = pagelessFields.Select(field => field.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        var pageFieldCount = 0;
         foreach (var page in definition.Pages)
         {
             var expectedNames = await QueryAsync<string>(PageFieldNamesSql, new { viewId, pageId = page.PageId });
+            pageFieldCount += expectedNames.Count;
             Assert.Equal(expectedNames.ToArray(), page.Fields.Select(field => field.Name).ToArray());
             Assert.All(page.Fields, field => Assert.Equal(page.PageId, field.PageId));
             Assert.DoesNotContain(page.Fields, field => pagelessNames.Contains(field.Name));
@@ -188,7 +211,9 @@ public sealed class MetadataReaderTests : IDisposable
 
         output.WriteLine($"{form}: {pagelessNames.Count} field row(s) without a PageId, absent from every page: "
                          + string.Join(", ", pagelessNames.Order(StringComparer.Ordinal)));
+        output.WriteLine($"Seeded schema: {form} has {viewFieldCount} metaFields row(s) in total");
         Assert.Equal(expectedPageSizes, definition.Pages.Select(page => page.Fields.Count).ToArray());
+        Assert.Equal(viewFieldCount, pageFieldCount + pagelessFields.Length);
     }
 
     /// <summary>
@@ -814,6 +839,8 @@ public sealed class MetadataReaderTests : IDisposable
         public short Position { get; set; }
     }
 
+    private sealed record PagelessFieldRow(string Name, string? TypeName);
+
     private sealed class FieldRow
     {
         public string Name { get; set; } = string.Empty;
@@ -861,4 +888,3 @@ public sealed class MetadataReaderTests : IDisposable
 
     private sealed record OptionView(JsonValueKind ValueKind, string Value, string Label);
 }
-
