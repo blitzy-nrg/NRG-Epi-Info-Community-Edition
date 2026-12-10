@@ -3,10 +3,10 @@
  *
  * react and react-dom 18 ship no TypeScript declarations, and the package list
  * admits no type package, so this ambient file types the part of React the
- * client uses: the hooks, Fragment, StrictMode, createRoot, the synthetic
- * events and the intrinsic elements with their attributes. It is a global
- * declaration file (no top-level import or export), picked up through the
- * tsconfig include.
+ * client uses: the hooks, Fragment, StrictMode, lazy, Suspense, createRoot,
+ * the synthetic events and the intrinsic elements with their attributes.
+ * It is a global declaration file (no top-level import or export), picked up
+ * through the tsconfig include.
  *
  * skipLibCheck is on because @testing-library/react's declarations assume the
  * full @types/react surface, which this file does not provide. The option
@@ -196,6 +196,10 @@ declare module 'react' {
   export const Fragment: ExoticComponent<{ children?: ReactNode }>;
 
   export const StrictMode: ExoticComponent<{ children?: ReactNode }>;
+
+  export const Suspense: ExoticComponent<{ children?: ReactNode; fallback?: ReactNode }>;
+
+  export function lazy<P>(load: () => Promise<{ default: ComponentType<P> }>): ExoticComponent<P>;
 
   export type Booleanish = boolean | 'true' | 'false';
 

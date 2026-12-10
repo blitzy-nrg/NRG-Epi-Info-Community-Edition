@@ -7,6 +7,7 @@ using EpiInfo.Api.Errors;
 using EpiInfo.Api.Hosting;
 using EpiInfo.Api.Tests.Infrastructure;
 using EpiInfo.Domain;
+using EpiInfo.Domain.Permissions;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Http;
@@ -786,6 +787,111 @@ public sealed class SecurityTests
                 Assert.Equal("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", formatter.GetProperty("TimestampFormat").GetString());
                 Assert.True(formatter.GetProperty("UseUtcTimestamp").GetBoolean());
             }
+        }
+    }
+
+    [Fact]
+    public async Task Startup_warm_up_reads_every_form_without_logging_diagnostics_or_writing()
+    {
+        var store = new FakeDataStore(FakeForms.Empty(), FakeForms.Required());
+        var permissions = new FakeFormPermissions(store.KnownViewIds);
+        var logs = new LogCapture();
+        await using var app = ApiHost.Build(new ApiHostOptions
+        {
+            DataStore = store,
+            Permissions = permissions,
+            Interpreter = new ThrowingInterpreter { ThrowOnAnalyze = true },
+            LogCapture = logs,
+        });
+        logs.Clear(); // Exclude Build's configuration warning from the warm-up check.
+
+        await ApiApplication.WarmUpAsync(app.Services);
+
+        (string Method, int? ViewId)[] expected =
+        [
+            (nameof(IDataStore.ListFormsAsync), null),
+            (nameof(IDataStore.GetFormAsync), FakeForms.EmptyViewId),
+            (nameof(IDataStore.GetCheckCodeAsync), FakeForms.EmptyViewId),
+            (nameof(IDataStore.GetFormAsync), FakeForms.RequiredViewId),
+            (nameof(IDataStore.GetCheckCodeAsync), FakeForms.RequiredViewId),
+        ];
+        Assert.Equal(expected, store.Calls.Select(call => (call.Method, call.ViewId)));
+        Assert.Equal(store.KnownViewIds, permissions.Calls);
+        Assert.Empty(logs.Entries);
+    }
+
+    [Fact]
+    public async Task Startup_warm_up_swallows_an_unavailable_store_and_logs_nothing()
+    {
+        var store = new FakeDataStore();
+        var logs = new LogCapture();
+        await using var app = ApiHost.Build(new ApiHostOptions { DataStore = store, LogCapture = logs });
+        logs.Clear();
+        store.FailWith(_ => FakeFailures.Unavailable());
+
+        await ApiApplication.WarmUpAsync(app.Services).WaitAsync(TimeSpan.FromSeconds(7));
+
+        Assert.Equal(nameof(IDataStore.ListFormsAsync), Assert.Single(store.Calls).Method);
+        Assert.Empty(logs.Entries);
+    }
+
+    [Fact]
+    public async Task Startup_warm_up_skips_the_store_when_the_configured_database_is_unreachable()
+    {
+        var store = new FakeDataStore(FakeForms.Empty());
+        var logs = new LogCapture();
+        await using var app = ApiHost.Build(new ApiHostOptions
+        {
+            Connection = ApiHostConnection.ClosedPort(Guid.NewGuid().ToString("N")),
+            DataStore = store,
+            LogCapture = logs,
+        });
+        logs.Clear(); // Exclude Build's client-assets diagnostic from the warm-up check.
+
+        await ApiApplication.WarmUpAsync(app.Services).WaitAsync(TimeSpan.FromSeconds(7));
+
+        Assert.Empty(store.Calls);
+        Assert.Empty(logs.Entries);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Startup_warm_up_stops_waiting_for_a_read_that_ignores_cancellation(bool cancelFromCaller)
+    {
+        var permissions = new SlowWarmUpPermissions();
+        await using var app = ApiHost.Build(new ApiHostOptions
+        {
+            DataStore = new FakeDataStore(FakeForms.Empty()),
+            Permissions = permissions,
+        });
+        using var cancellation = new CancellationTokenSource();
+        var warmUp = ApiApplication.WarmUpAsync(app.Services, cancellation.Token);
+        try
+        {
+            await permissions.Entered.Task.WaitAsync(TimeSpan.FromSeconds(4));
+            if (cancelFromCaller)
+            {
+                cancellation.Cancel();
+            }
+
+            await warmUp.WaitAsync(cancelFromCaller ? TimeSpan.FromSeconds(2) : TimeSpan.FromSeconds(7));
+        }
+        finally
+        {
+            permissions.Release.SetResult(new FormPermissions(true, true));
+        }
+    }
+
+    private sealed class SlowWarmUpPermissions : IFormPermissions
+    {
+        public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource<FormPermissions> Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task<FormPermissions> GetAsync(int viewId, CancellationToken ct)
+        {
+            Entered.SetResult();
+            return Release.Task;
         }
     }
 

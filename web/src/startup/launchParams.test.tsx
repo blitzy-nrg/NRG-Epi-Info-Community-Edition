@@ -431,6 +431,9 @@ describe('App launch parameters', () => {
   });
 
   it.each([false, true])('places focus when opening from the forms list (focus moved elsewhere: %s)', async (focusElsewhere) => {
+    let releaseDefinition!: (response: Response) => void;
+    const definitionPending = new Promise<Response>((resolve) => { releaseDefinition = resolve; });
+    configureApi({ baseUrl: BASE, fetch: stubFetch((url) => url.pathname === '/api/forms/1' ? definitionPending : undefined) });
     render(
       <>
         <button type="button">Outside workspace</button>
@@ -442,18 +445,105 @@ describe('App launch parameters', () => {
     expect(screen.getByRole('status').textContent).toBe('');
     open.focus();
     fireEvent.click(open);
-    const loadingHeading = screen.getByRole('heading', { name: 'CaseReport' });
-    expect(document.activeElement).toBe(loadingHeading);
-
+    const pendingShell = screen.getByRole('main');
     const otherControl = screen.getByRole('button', { name: 'Outside workspace' });
     if (focusElsewhere) {
       otherControl.focus();
     }
 
+    await waitFor(() => expect(formRequests()).toContain('GET /api/forms/1'));
+    const loadingShell = screen.getByRole('main');
+    const loadingHeading = within(loadingShell).getByRole('heading', { name: 'CaseReport' });
+    expect(loadingShell).not.toBe(pendingShell);
+    expect(loadingShell.outerHTML).toBe(pendingShell.outerHTML);
+    expect(document.activeElement).toBe(focusElsewhere ? otherControl : loadingHeading);
+
+    await act(async () => { releaseDefinition(json(200, caseReport)); });
     await expectCaseReportAt('[1] of 5');
     const heading = screen.getByRole('heading', { name: 'CaseReport' });
     expect(heading).not.toBe(loadingHeading);
     expect(document.activeElement).toBe(focusElsewhere ? otherControl : heading);
+  });
+
+  it.each([
+    { trigger: 'list selection', search: '', focusElsewhere: false },
+    { trigger: 'launch parameters', search: '?view=CaseReport&record=2', focusElsewhere: true },
+  ])('allows a new open after a chunk failure from $trigger', async ({ search, focusElsewhere }) => {
+    let rejectChunk!: (error: Error) => void;
+    const chunkPending = new Promise<never>((_, reject) => { rejectChunk = reject; });
+    const loadChunk = vi.fn(() => chunkPending);
+    vi.doMock('../screens/FormWorkspace', loadChunk);
+
+    try {
+      render(
+        <>
+          <button type="button">Outside workspace</button>
+          <App search={search} />
+        </>,
+      );
+      if (search === '') {
+        const open = await screen.findByRole('button', { name: 'CaseReport' });
+        open.focus();
+        fireEvent.click(open);
+      }
+      await waitFor(() => expect(loadChunk).toHaveBeenCalledTimes(1));
+      expect(formRequests()).toEqual([]);
+      const otherControl = screen.getByRole('button', { name: 'Outside workspace' });
+      if (focusElsewhere) {
+        otherControl.focus();
+      }
+
+      await act(async () => { rejectChunk(new TypeError('Workspace chunk unavailable')); });
+      const alert = await screen.findByRole('alert');
+      const heading = screen.getByRole('heading', { level: 1, name: 'CaseReport' });
+      expect(document.activeElement).toBe(focusElsewhere ? otherControl : heading);
+      expect(alert.textContent).toContain('The form could not be loaded.');
+      expect(alert.textContent).not.toContain('Workspace chunk unavailable');
+      expect(screen.getByRole('button', { name: 'Reload app' })).toBeTruthy();
+      fireEvent.click(within(alert).getByRole('button', { name: 'Back to forms' }));
+      await expectFormsList();
+      expect(formRequests()).toEqual([]);
+    } finally {
+      vi.doUnmock('../screens/FormWorkspace');
+    }
+
+    fireEvent.click(screen.getByRole('button', { name: 'CaseReport' }));
+    await expectCaseReportAt('[1] of 5');
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('shows the pending workspace and lets a list selection win over the launch position', async () => {
+    let releaseChunk!: (module: { FormWorkspace: typeof FormWorkspace }) => void;
+    const chunkPending = new Promise<{ FormWorkspace: typeof FormWorkspace }>((resolve) => { releaseChunk = resolve; });
+    vi.doMock('../screens/FormWorkspace', () => chunkPending);
+
+    try {
+      render(<App search="?view=CaseReport&record=2" />);
+      fireEvent.click(await screen.findByRole('button', { name: 'Forms' }));
+      await expectFormsList();
+
+      const open = screen.getByRole('button', { name: 'CaseReport' });
+      open.focus();
+      fireEvent.click(open);
+      const workspace = screen.getByRole('main');
+      const pending = within(workspace);
+      const heading = pending.getByRole('heading', { level: 1, name: 'CaseReport' });
+      expect(workspace.classList.contains('workspace')).toBe(true);
+      expect(heading.tabIndex).toBe(-1);
+      expect(document.activeElement).toBe(heading);
+      expect(pending.getByRole('status').textContent).toBe('Loading form…');
+      fireEvent.click(pending.getByRole('button', { name: 'Forms' }));
+      await expectFormsList();
+      expect(formRequests()).toEqual([]);
+
+      fireEvent.click(screen.getByRole('button', { name: 'CaseReport' }));
+      await act(async () => { releaseChunk({ FormWorkspace }); });
+
+      await expectCaseReportAt('[1] of 5');
+      expect(requestedPaths()).not.toContain('GET /api/forms/1/records/at/2');
+    } finally {
+      vi.doUnmock('../screens/FormWorkspace');
+    }
   });
 
   it('matches the view name ignoring case', async () => {

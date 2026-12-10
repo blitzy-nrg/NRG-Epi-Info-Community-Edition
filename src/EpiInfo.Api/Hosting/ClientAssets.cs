@@ -1,6 +1,9 @@
+using System.IO.Compression;
+using Microsoft.AspNetCore.ResponseCompression;
 using Microsoft.AspNetCore.Routing.Matching;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.FileProviders;
+using Microsoft.Net.Http.Headers;
 
 namespace EpiInfo.Api.Hosting;
 
@@ -27,12 +30,21 @@ public static class ClientAssets
 
     private const string LogCategory = "EpiInfo.Api.Hosting";
 
-    /// <summary>Registers the routing policy that excludes the client fallback from reserved paths.</summary>
+    /// <summary>Registers client compression and the routing policy that excludes reserved paths from the fallback.</summary>
     /// <param name="services">The application builder's services.</param>
     public static void AddServices(IServiceCollection services)
     {
         ArgumentNullException.ThrowIfNull(services);
         services.TryAddEnumerable(ServiceDescriptor.Singleton<MatcherPolicy, SpaFallbackMatcherPolicy>());
+        services.AddResponseCompression(options =>
+        {
+            options.Providers.Add<BrotliCompressionProvider>();
+            options.Providers.Add<GzipCompressionProvider>();
+        });
+
+        // Optimal cuts the bundle size compared with Fastest while taking only a few milliseconds to encode it.
+        services.Configure<BrotliCompressionProviderOptions>(options => options.Level = CompressionLevel.Optimal);
+        services.Configure<GzipCompressionProviderOptions>(options => options.Level = CompressionLevel.Optimal);
     }
 
     /// <summary>
@@ -78,14 +90,38 @@ public static class ClientAssets
         var provider = new PhysicalFileProvider(distPath);
         app.Lifetime.ApplicationStopped.Register(provider.Dispose);
 
-        // Reserved paths skip the static-file branch, so nothing in dist can shadow a server endpoint
-        // or its 404 response.
+        var assetPrefix = "assets" + Path.DirectorySeparatorChar;
+        var pathComparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        var fileOptions = new StaticFileOptions
+        {
+            FileProvider = provider,
+            OnPrepareResponse = context =>
+            {
+                // A route such as /assets/route can still be served by index.html.
+                var isAsset = context.File.PhysicalPath is { } path
+                    && Path.GetRelativePath(distPath, path).StartsWith(assetPrefix, pathComparison);
+                var headers = context.Context.Response.Headers;
+                headers.CacheControl = isAsset ? "public, max-age=31536000, immutable" : "no-cache";
+                // Identity responses must vary too, so caches distinguish them from compressed responses.
+                headers.AppendCommaSeparatedValues(HeaderNames.Vary, HeaderNames.AcceptEncoding);
+
+                // Different content codings share this tag, so it cannot be a strong validator.
+                if (EntityTagHeaderValue.TryParse(headers.ETag.ToString(), out var tag) && IsStrongTag(tag))
+                {
+                    headers.ETag = new EntityTagHeaderValue(tag.Tag, isWeak: true).ToString();
+                }
+            },
+        };
+
+        // Reserved paths skip both compression and static files. The client branch rejoins before the fallback.
         app.UseWhen(
             context => !SpaFallbackConstraint.IsReserved(context.Request.Path),
             branch =>
             {
+                branch.UseResponseCompression();
+                branch.Use(ApplyClientTagPreconditions);
                 branch.UseDefaultFiles(new DefaultFilesOptions { FileProvider = provider });
-                branch.UseStaticFiles(new StaticFileOptions { FileProvider = provider });
+                branch.UseStaticFiles(fileOptions);
             });
 
         // The matcher policy removes this fallback from reserved paths before method selection, so a
@@ -94,11 +130,46 @@ public static class ClientAssets
         app.MapFallbackToFile(
             "{*path:" + SpaFallbackConstraint.Name + "}",
             "index.html",
-            new StaticFileOptions { FileProvider = provider })
+            fileOptions)
             .WithMetadata(new SpaFallbackMetadata());
 
         return true;
     }
+
+    private static Task ApplyClientTagPreconditions(HttpContext context, RequestDelegate next)
+    {
+        var headers = context.Request.Headers;
+        if (!headers.ContainsKey(HeaderNames.IfNoneMatch)
+            && !headers.ContainsKey(HeaderNames.IfMatch)
+            && !headers.ContainsKey(HeaderNames.IfRange))
+        {
+            return next(context);
+        }
+
+        // StaticFileMiddleware compares against its internal strong tag even for If-None-Match.
+        // Adapt entity-tag conditions to the weak tag exposed to clients.
+        var request = context.Request.GetTypedHeaders();
+        var ifNoneMatch = request.IfNoneMatch;
+        if (ifNoneMatch.Any(tag => tag.IsWeak))
+        {
+            request.IfNoneMatch = [.. ifNoneMatch.Select(tag => tag.IsWeak ? new EntityTagHeaderValue(tag.Tag) : tag)];
+        }
+
+        var ifMatch = request.IfMatch;
+        if (ifMatch.Any(IsStrongTag))
+        {
+            request.IfMatch = [.. ifMatch.Select(tag => IsStrongTag(tag) ? new EntityTagHeaderValue(tag.Tag, isWeak: true) : tag)];
+        }
+
+        if (request.IfRange?.EntityTag is { } ifRange && IsStrongTag(ifRange))
+        {
+            request.IfRange = new RangeConditionHeaderValue(new EntityTagHeaderValue(ifRange.Tag, isWeak: true));
+        }
+
+        return next(context);
+    }
+
+    private static bool IsStrongTag(EntityTagHeaderValue tag) => !tag.IsWeak && !tag.Equals(EntityTagHeaderValue.Any);
 }
 
 /// <summary>Marks the client fallback endpoint for routing's reserved-path policy.</summary>

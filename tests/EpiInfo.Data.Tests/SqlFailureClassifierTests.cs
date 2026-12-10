@@ -402,6 +402,91 @@ public sealed class SqlFailureClassifierTests
     }
 
     [Theory]
+    [InlineData(null, 30, null, 5, PoolBlockingPeriod.NeverBlock)]
+    [InlineData(2, 30, null, 2, PoolBlockingPeriod.NeverBlock)]
+    [InlineData(12, 3, PoolBlockingPeriod.AlwaysBlock, 3, PoolBlockingPeriod.AlwaysBlock)]
+    public void Connection_probe_disables_pooling_and_honors_both_timeout_caps(
+        int? connectSeconds, int commandSeconds, PoolBlockingPeriod? poolPolicy, int effectiveSeconds,
+        PoolBlockingPeriod effectivePoolPolicy)
+    {
+        var input = new SqlConnectionStringBuilder { DataSource = "test-host", InitialCatalog = "test-database", Pooling = true };
+        if (connectSeconds is not null)
+        {
+            input.ConnectTimeout = connectSeconds.Value;
+        }
+
+        if (poolPolicy is not null)
+        {
+            input.PoolBlockingPeriod = poolPolicy.Value;
+        }
+
+        var options = new DataStoreOptions
+        {
+            ConnectionString = input.ConnectionString,
+            CommandTimeoutSeconds = commandSeconds,
+            AuditSink = _ => throw new InvalidOperationException(),
+            RollbackFailureSink = _ => throw new InvalidOperationException(),
+            ConnectionReleaseObserver = () => throw new InvalidOperationException(),
+            WriteObserver = _ => throw new InvalidOperationException(),
+        };
+
+        var probeOptions = SqlServerDataStore.CreateConnectionProbeOptions(options, maxConnectTimeoutSeconds: 5);
+        var effective = new SqlConnectionStringBuilder(probeOptions.ConnectionString);
+
+        Assert.Equal(input.DataSource, effective.DataSource);
+        Assert.Equal(input.InitialCatalog, effective.InitialCatalog);
+        Assert.False(effective.Pooling);
+        Assert.Equal(effectiveSeconds, effective.ConnectTimeout);
+        Assert.Equal(effectivePoolPolicy, effective.PoolBlockingPeriod);
+        Assert.Equal(commandSeconds, probeOptions.CommandTimeoutSeconds);
+        Assert.Null(probeOptions.AuditSink);
+        Assert.Null(probeOptions.RollbackFailureSink);
+        Assert.Null(probeOptions.ConnectionReleaseObserver);
+        Assert.Null(probeOptions.WriteObserver);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("   ")]
+    public async Task Connection_probe_cannot_open_with_a_missing_connection_string(string? connectionString)
+    {
+        var probe = SqlServerDataStore.CreateConnectionProbe(
+            new DataStoreOptions { ConnectionString = connectionString }, maxConnectTimeoutSeconds: 5);
+
+        var failure = await CaptureAsync<DataStoreUnavailableException>(() => probe.PingAsync(CancellationToken.None));
+
+        Assert.Null(failure.InnerException);
+    }
+
+    [Theory]
+    [InlineData("Data Source=test-host;Connect Timeout=0", typeof(InvalidOperationException))]
+    [InlineData("Data Source=test-host;Unsupported test option=value", typeof(ArgumentException))]
+    [InlineData(" ;; ", typeof(InvalidOperationException))]
+    public void Connection_probe_rejects_unusable_provider_settings(string connectionString, Type exceptionType)
+    {
+        var options = new DataStoreOptions { ConnectionString = connectionString };
+
+        var failure = Assert.Throws(exceptionType, () =>
+            SqlServerDataStore.CreateConnectionProbe(options, maxConnectTimeoutSeconds: 5));
+
+        AssertHoldsNoConnectionText(failure.Message, connectionString, "test-host", "Unsupported test option");
+        Assert.Null(failure.InnerException);
+    }
+
+    [Fact]
+    public void Connection_probe_requires_options() =>
+        Assert.Throws<ArgumentNullException>("options", () =>
+            SqlServerDataStore.CreateConnectionProbe(null!, maxConnectTimeoutSeconds: 5));
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    public void Connection_probe_requires_a_positive_connect_timeout_cap(int maxConnectTimeoutSeconds) =>
+        Assert.Throws<ArgumentOutOfRangeException>(nameof(maxConnectTimeoutSeconds), () =>
+            SqlServerDataStore.CreateConnectionProbe(new DataStoreOptions(), maxConnectTimeoutSeconds));
+
+    [Theory]
     [InlineData("Connect Timeout")]
     [InlineData("Connection Timeout")]
     public async Task Zero_connect_timeout_is_rejected_on_every_call_before_work(string timeoutKeyword)

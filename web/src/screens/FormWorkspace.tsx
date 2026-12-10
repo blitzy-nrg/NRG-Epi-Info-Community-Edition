@@ -40,8 +40,6 @@ export type FormWorkspaceProps = {
   onClose: () => void;
 };
 
-/* ------------------------------------------------------------------------------- Definition load */
-
 /** `connection` is the retryable banner for a 503 or a request that got no response; `notice` is every other failure. */
 type LoadFailure = { kind: 'connection' | 'notice'; detail: string };
 
@@ -140,8 +138,6 @@ export function FormWorkspace({ form, initialPosition, onClose }: FormWorkspaceP
     </main>
   );
 }
-
-/* ---------------------------------------------------------------------------------- Session parts */
 
 type WorkspaceView = 'editor' | 'grid';
 
@@ -293,8 +289,6 @@ function SaveOutcomePanel({
     </section>
   );
 }
-
-/* --------------------------------------------------------------------------------------- Session */
 
 type WorkspaceSessionProps = {
   definition: FormDefinition;

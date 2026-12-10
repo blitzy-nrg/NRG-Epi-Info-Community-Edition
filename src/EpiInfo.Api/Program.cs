@@ -14,6 +14,7 @@ catch (InvalidOperationException exception) when (exception is LoopbackGuardExce
 }
 
 await using var application = app;
+await ApiApplication.WarmUpAsync(application.Services);
 try
 {
     await application.StartAsync();

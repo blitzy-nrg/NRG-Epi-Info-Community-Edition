@@ -1,3 +1,5 @@
+using System.IO.Compression;
+using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using EpiInfo.Api.Hosting;
@@ -125,8 +127,6 @@ public sealed class ClientHostingTests : IAsyncLifetime
         await DeleteDistAsync();
     }
 
-    // ---------------------------------------------------------------- the served client
-
     [Theory]
     [InlineData("/")]
     [InlineData("/forms/1")]
@@ -153,6 +153,131 @@ public sealed class ClientHostingTests : IAsyncLifetime
         Assert.DoesNotContain(IndexMarker, body, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData("/assets/app.js", "assets/app.js", null)]
+    [InlineData("/assets/app.js", "assets/app.js", "br")]
+    [InlineData("/assets/app.js", "assets/app.js", "gzip")]
+    [InlineData("/", "index.html", null)]
+    [InlineData("/", "index.html", "br")]
+    [InlineData("/", "index.html", "gzip")]
+    [InlineData("/forms/1", "index.html", null)]
+    [InlineData("/forms/1", "index.html", "br")]
+    [InlineData("/forms/1", "index.html", "gzip")]
+    public async Task Client_files_use_the_requested_encoding_and_a_weak_etag(string path, string file, string? encoding)
+    {
+        using var response = await ContractHttp.SendAsync(
+            Host.Client, HttpMethod.Get, path, headers: [new("Accept-Encoding", encoding ?? "identity")]);
+
+        Assert.Equal(StatusCodes.Status200OK, (int)response.StatusCode);
+        Assert.Equal(encoding, response.Content.Headers.ContentEncoding.SingleOrDefault());
+        Assert.Contains("Accept-Encoding", response.Headers.Vary, StringComparer.OrdinalIgnoreCase);
+        Assert.True(Assert.IsType<EntityTagHeaderValue>(response.Headers.ETag).IsWeak);
+        Assert.Equal(await File.ReadAllBytesAsync(Path.Combine(dist, file)), await ReadClientBodyAsync(response.Content));
+    }
+
+    [Theory]
+    [InlineData("/assets/app.js", "gzip", false)]
+    [InlineData("/assets/app.js", "gzip", true)]
+    [InlineData("/assets/app.js", "br", false)]
+    [InlineData("/assets/app.js", "br", true)]
+    [InlineData("/", "gzip", false)]
+    [InlineData("/", "gzip", true)]
+    [InlineData("/", "br", false)]
+    [InlineData("/", "br", true)]
+    [InlineData("/forms/1", "gzip", false)]
+    [InlineData("/forms/1", "gzip", true)]
+    [InlineData("/forms/1", "br", false)]
+    [InlineData("/forms/1", "br", true)]
+    public async Task A_compressed_client_etag_revalidates_an_identity_request(string path, string encoding, bool bareTag)
+    {
+        using var compressed = await ContractHttp.SendAsync(
+            Host.Client, HttpMethod.Get, path, headers: [new("Accept-Encoding", encoding)]);
+        var etag = Assert.IsType<EntityTagHeaderValue>(compressed.Headers.ETag);
+        Assert.Equal(encoding, Assert.Single(compressed.Content.Headers.ContentEncoding));
+
+        using var revalidated = await ContractHttp.SendAsync(
+            Host.Client, HttpMethod.Get, path, headers: [new("If-None-Match", bareTag ? etag.Tag : etag.ToString())]);
+
+        Assert.Equal(StatusCodes.Status304NotModified, (int)revalidated.StatusCode);
+        Assert.Equal(etag, revalidated.Headers.ETag);
+        Assert.Empty(await revalidated.Content.ReadAsByteArrayAsync());
+    }
+
+    [Theory]
+    [InlineData(null, false)]
+    [InlineData("gzip", false)]
+    [InlineData(null, true)]
+    [InlineData("gzip", true)]
+    public async Task A_client_etag_cannot_validate_a_range(string? encoding, bool bareTag)
+    {
+        const string path = "/assets/app.js";
+        using var compressed = await ContractHttp.SendAsync(
+            Host.Client, HttpMethod.Get, path, headers: [new("Accept-Encoding", "gzip")]);
+        var etag = Assert.IsType<EntityTagHeaderValue>(compressed.Headers.ETag);
+        Assert.Equal("gzip", Assert.Single(compressed.Content.Headers.ContentEncoding));
+
+        List<KeyValuePair<string, string>> rangeHeaders =
+            [new("If-Range", bareTag ? etag.Tag : etag.ToString()), new("Range", "bytes=0-9")];
+        if (encoding is not null)
+        {
+            rangeHeaders.Add(new("Accept-Encoding", encoding));
+        }
+
+        using var full = await ContractHttp.SendAsync(Host.Client, HttpMethod.Get, path, headers: rangeHeaders);
+
+        Assert.Equal(StatusCodes.Status200OK, (int)full.StatusCode);
+        Assert.Null(full.Content.Headers.ContentRange);
+        Assert.Equal(encoding, full.Content.Headers.ContentEncoding.SingleOrDefault());
+        Assert.Equal(await File.ReadAllBytesAsync(Path.Combine(dist, "assets", "app.js")), await ReadClientBodyAsync(full.Content));
+    }
+
+    [Fact]
+    public async Task A_plain_range_returns_partial_identity_bytes_and_a_weak_etag()
+    {
+        using var partial = await ContractHttp.SendAsync(Host.Client, HttpMethod.Get, "/assets/app.js",
+            headers: [new("Range", "bytes=0-9"), new("Accept-Encoding", "gzip, br")]);
+        var asset = await File.ReadAllBytesAsync(Path.Combine(dist, "assets", "app.js"));
+
+        Assert.Equal(StatusCodes.Status206PartialContent, (int)partial.StatusCode);
+        Assert.Empty(partial.Content.Headers.ContentEncoding);
+        Assert.Equal($"bytes 0-9/{asset.Length}", partial.Content.Headers.ContentRange?.ToString());
+        Assert.True(Assert.IsType<EntityTagHeaderValue>(partial.Headers.ETag).IsWeak);
+        Assert.Equal(asset[..10], await partial.Content.ReadAsByteArrayAsync());
+    }
+
+    [Theory]
+    [InlineData("If-Match", StatusCodes.Status412PreconditionFailed)]
+    [InlineData("Range", StatusCodes.Status416RangeNotSatisfiable)]
+    public async Task Client_file_precondition_and_range_errors_have_no_etag(string header, int status)
+    {
+        const string path = "/assets/app.js";
+        using var asset = await GetAsync(Host, path);
+        var etag = Assert.IsType<EntityTagHeaderValue>(asset.Headers.ETag);
+        var value = header == "If-Match" ? etag.Tag : "bytes=10000-";
+
+        using var error = await ContractHttp.SendAsync(Host.Client, HttpMethod.Get, path, headers: [new(header, value)]);
+
+        Assert.Equal(status, (int)error.StatusCode);
+        Assert.False(error.Headers.Contains("ETag"));
+        Assert.Contains("Accept-Encoding", error.Headers.Vary, StringComparer.OrdinalIgnoreCase);
+    }
+
+    [Theory]
+    [InlineData("/assets/app.js", "public, max-age=31536000, immutable")]
+    [InlineData("/", "no-cache")]
+    [InlineData("/index.html", "no-cache")]
+    [InlineData("/forms/1", "no-cache")]
+    [InlineData("/assets/route", "no-cache")]
+    public async Task Client_cache_policy_depends_on_the_served_file(string path, string cacheControl)
+    {
+        using var response = await GetAsync(Host, path);
+
+        Assert.Equal(StatusCodes.Status200OK, (int)response.StatusCode);
+        Assert.True(response.Headers.NonValidated.TryGetValues("Cache-Control", out var values));
+        Assert.Equal(cacheControl, Assert.Single(values));
+        Assert.Contains("Accept-Encoding", response.Headers.Vary, StringComparer.OrdinalIgnoreCase);
+    }
+
     [Fact]
     public async Task A_missing_asset_is_not_found_rather_than_index_html()
     {
@@ -163,8 +288,6 @@ public sealed class ClientHostingTests : IAsyncLifetime
         Assert.Equal(StatusCodes.Status404NotFound, (int)response.StatusCode);
         Assert.DoesNotContain(IndexMarker, body, StringComparison.Ordinal);
     }
-
-    // ---------------------------------------------------------------- reserved paths
 
     [Theory]
     [InlineData("/api/x.txt")]
@@ -234,6 +357,21 @@ public sealed class ClientHostingTests : IAsyncLifetime
     }
 
     [Theory]
+    [InlineData("/openapi/v1.json", StatusCodes.Status200OK)]
+    [InlineData("/health", StatusCodes.Status200OK)]
+    [InlineData("/api/nope", StatusCodes.Status404NotFound)]
+    public async Task Reserved_responses_do_not_get_client_file_headers(string path, int status)
+    {
+        using var response = await ContractHttp.SendAsync(
+            Host.Client, HttpMethod.Get, path, headers: [new("Accept-Encoding", "gzip, br")]);
+
+        Assert.Equal(status, (int)response.StatusCode);
+        Assert.Empty(response.Content.Headers.ContentEncoding);
+        Assert.False(response.Headers.Contains("ETag"));
+        Assert.DoesNotContain("Accept-Encoding", response.Headers.Vary, StringComparer.OrdinalIgnoreCase);
+    }
+
+    [Theory]
     [MemberData(nameof(ReservedRequests))]
     public async Task No_reserved_path_is_answered_by_the_client_or_a_dist_file(string method, string path)
     {
@@ -243,8 +381,6 @@ public sealed class ClientHostingTests : IAsyncLifetime
         Assert.NotEqual(HtmlMediaType, response.Content.Headers.ContentType?.MediaType);
         AssertNeitherClientNorDecoy(body);
     }
-
-    // ---------------------------------------------------------------- no dist directory
 
     [Fact]
     public async Task Without_a_dist_directory_the_api_starts_and_serves_no_client()
@@ -271,10 +407,28 @@ public sealed class ClientHostingTests : IAsyncLifetime
         await ProblemAssert.AssertProblemAsync(api, StatusCodes.Status404NotFound, "not_found");
     }
 
-    // ---------------------------------------------------------------- helpers
-
     private static Task<HttpResponseMessage> GetAsync(ApiHost target, string path) =>
         ContractHttp.SendAsync(target.Client, HttpMethod.Get, path);
+
+    private static async Task<byte[]> ReadClientBodyAsync(HttpContent content)
+    {
+        var encoding = content.Headers.ContentEncoding.SingleOrDefault();
+        if (encoding is null)
+        {
+            return await content.ReadAsByteArrayAsync();
+        }
+
+        await using var wire = await content.ReadAsStreamAsync();
+        await using Stream decoded = encoding switch
+        {
+            "br" => new BrotliStream(wire, CompressionMode.Decompress, leaveOpen: true),
+            "gzip" => new GZipStream(wire, CompressionMode.Decompress, leaveOpen: true),
+            _ => throw new InvalidOperationException($"Unexpected content encoding: {encoding}."),
+        };
+        using var body = new MemoryStream();
+        await decoded.CopyToAsync(body);
+        return body.ToArray();
+    }
 
     // The exact body {"status":"healthy"} as application/json, never a problem body.
     private static void AssertHealthy(HttpResponseMessage response, string body)

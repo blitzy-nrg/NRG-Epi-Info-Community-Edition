@@ -4,6 +4,7 @@ using EpiInfo.Data.Search;
 using EpiInfo.Data.Sql;
 using EpiInfo.Domain;
 using EpiInfo.Domain.Contracts;
+using Microsoft.Data.SqlClient;
 
 namespace EpiInfo.Data;
 
@@ -78,6 +79,41 @@ public sealed class SqlServerDataStore : IDataStore
     {
         ArgumentNullException.ThrowIfNull(scope);
         LoadScope = scope;
+    }
+
+    /// <summary>Creates a store for an unpooled connectivity check separate from the request pool.</summary>
+    /// <param name="options">The primary store settings. Only the connection string and command timeout are used.</param>
+    /// <param name="maxConnectTimeoutSeconds">The probe's positive upper bound on opening a connection, in seconds.</param>
+    /// <returns>A store for calling <see cref="IDataStore.PingAsync"/>. Blank settings still fail without opening.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="options"/> is null.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">
+    /// <paramref name="maxConnectTimeoutSeconds"/> or <see cref="DataStoreOptions.CommandTimeoutSeconds"/> is not positive.
+    /// </exception>
+    /// <exception cref="ArgumentException">The connection string uses unsupported syntax or options.</exception>
+    /// <exception cref="FormatException">A connection option has an invalid format.</exception>
+    /// <exception cref="InvalidOperationException">Nonblank settings specify no options or a zero connect timeout.</exception>
+    public static IDataStore CreateConnectionProbe(DataStoreOptions options, int maxConnectTimeoutSeconds) =>
+        new SqlServerDataStore(CreateConnectionProbeOptions(options, maxConnectTimeoutSeconds));
+
+    internal static DataStoreOptions CreateConnectionProbeOptions(DataStoreOptions options, int maxConnectTimeoutSeconds)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxConnectTimeoutSeconds);
+        options.Validate();
+
+        var connectionString = options.ConnectionString;
+        if (!string.IsNullOrWhiteSpace(connectionString))
+        {
+            var normalized = SqlSession.NormalizeConnectionString(
+                connectionString, Math.Min(options.CommandTimeoutSeconds, maxConnectTimeoutSeconds));
+            connectionString = new SqlConnectionStringBuilder(normalized) { Pooling = false }.ConnectionString;
+        }
+
+        return new DataStoreOptions
+        {
+            ConnectionString = connectionString,
+            CommandTimeoutSeconds = options.CommandTimeoutSeconds,
+        };
     }
 
     internal FormLoadScope? LoadScope { get; }

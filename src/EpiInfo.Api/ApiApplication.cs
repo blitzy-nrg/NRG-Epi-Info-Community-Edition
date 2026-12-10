@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Net;
+using System.Text.Json;
 using EpiInfo.Api.Endpoints;
 using EpiInfo.Api.Errors;
 using EpiInfo.Api.Hosting;
@@ -11,9 +12,13 @@ using EpiInfo.Data;
 using EpiInfo.Data.Metadata;
 using EpiInfo.Data.Permissions;
 using EpiInfo.Domain;
+using EpiInfo.Domain.Contracts;
 using EpiInfo.Domain.Permissions;
 using EpiInfo.Domain.Search;
 using Microsoft.AspNetCore.HostFiltering;
+using Microsoft.AspNetCore.Http.Json;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using Microsoft.OpenApi;
 
 namespace EpiInfo.Api;
@@ -38,6 +43,8 @@ public static class ApiApplication
     public const int MaxRequestLineBytes = LikePatterns.MaxPatternLength * 9 + 8_192;
 
     private const string CommandTimeoutKey = "Database:CommandTimeoutSeconds";
+    private const string WarmUpProbeKey = "warm-up-connection-probe";
+    private const int WarmUpTimeoutSeconds = 5;
 
     /// <summary>Builds the application with the validated IPv4 loopback listener.</summary>
     /// <remarks>
@@ -80,6 +87,8 @@ public static class ApiApplication
         builder.Services.AddSingleton<DataStoreOptions>(CreateDataStoreOptions);
         builder.Services.AddScoped<FormLoadScope>();
         builder.Services.AddScoped<IDataStore, SqlServerDataStore>();
+        builder.Services.AddKeyedSingleton<IDataStore>(WarmUpProbeKey, (services, _) =>
+            SqlServerDataStore.CreateConnectionProbe(services.GetRequiredService<DataStoreOptions>(), WarmUpTimeoutSeconds));
         builder.Services.AddScoped<IFormPermissions, PermissionReader>();
         builder.Services.AddSingleton<CheckCodeInterpreter>();
         builder.Services.AddSingleton<ICheckCodeInterpreter>(services => services.GetRequiredService<CheckCodeInterpreter>());
@@ -138,6 +147,76 @@ public static class ApiApplication
         app.MapHealthEndpoint();
         return app;
     }
+
+    /// <summary>Warms the form reads and their JSON serialization before the server starts listening.</summary>
+    /// <param name="services">The built application's service provider.</param>
+    /// <param name="ct">Cancels this best-effort warm-up without preventing startup.</param>
+    /// <returns>A task that completes when the warm-up finishes, fails or reaches its deadline.</returns>
+    public static async Task WarmUpAsync(IServiceProvider services, CancellationToken ct = default)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(WarmUpTimeoutSeconds));
+        var token = timeout.Token;
+
+        try
+        {
+            // Bound the wait even if a provider is slow to honour cancellation. The worker owns its scopes.
+            await Task.Run(() => WarmFormsAsync(services, token), token).WaitAsync(token);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            // Startup can proceed while any remaining read unwinds.
+        }
+    }
+
+    private static async Task WarmFormsAsync(IServiceProvider services, CancellationToken ct)
+    {
+        try
+        {
+            var options = services.GetRequiredService<DataStoreOptions>();
+            if (!string.IsNullOrWhiteSpace(options.ConnectionString))
+            {
+                // Probe outside the request pool so a stalled open cannot make the first /health wait behind it.
+                var probe = services.GetRequiredKeyedService<IDataStore>(WarmUpProbeKey);
+                await probe.PingAsync(ct);
+            }
+
+            ct.ThrowIfCancellationRequested();
+            var jsonOptions = services.GetRequiredService<IOptions<JsonOptions>>().Value.SerializerOptions;
+            IReadOnlyList<FormSummary> forms;
+            await using (var scope = services.CreateAsyncScope())
+            {
+                forms = await CreateWarmUpFormService(scope.ServiceProvider).ListAsync(ct);
+                await JsonSerializer.SerializeAsync(Stream.Null, forms, jsonOptions, ct);
+            }
+
+            foreach (var form in forms)
+            {
+                ct.ThrowIfCancellationRequested();
+                try
+                {
+                    await using var scope = services.CreateAsyncScope();
+                    var definition = await CreateWarmUpFormService(scope.ServiceProvider)
+                        .GetDefinitionWithPermissionsAsync(form.ViewId, ct);
+                    await JsonSerializer.SerializeAsync(Stream.Null, definition, jsonOptions, ct);
+                }
+                catch (Exception) when (!ct.IsCancellationRequested)
+                {
+                    // A form can disappear after listing. Keep warming the remaining forms.
+                }
+            }
+        }
+        catch (Exception)
+        {
+            // The first real request reports any failure through the normal error mapping.
+        }
+    }
+
+    private static FormService CreateWarmUpFormService(IServiceProvider services) => new(
+        services.GetRequiredService<IDataStore>(),
+        services.GetRequiredService<CheckCodeInterpreter>(),
+        services.GetRequiredService<IFormPermissions>(),
+        NullLoggerFactory.Instance);
 
     private static DataStoreOptions CreateDataStoreOptions(IServiceProvider services)
     {

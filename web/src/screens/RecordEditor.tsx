@@ -30,8 +30,8 @@ export type RecordEditorProps = {
   onRequestDelete: () => void;
 };
 
-/* -------------------------------------------------------------- Check-code field events (P1) */
-// This block defines the P1 wiring. The workspace hosts the hook and renders its dialog so the queue survives
+// EditorFieldEvents and useEditorFieldEvents define the P1 field-event wiring.
+// The workspace hosts the hook and renders its dialog so the queue survives
 // Records toggles; the editor forwards focus, blur and click. The workspace shares notices between both views.
 // The API decides every effect. The blur handler of a writable record also calls actions.checkField for inline validation.
 // For P0, replace this block with a plain save adapter of the same shape and remove the check-code imports:
@@ -174,7 +174,8 @@ export function useEditorFieldEvents(
           returnFocusRef={returnFocusRef}
         />
       ),
-    // A failed call or a check-code runtime error; neither blocks Save or changes what is on screen.
+    // A failed call leaves values and field states unchanged. A check-code runtime error is reported
+    // with earlier effects still applied. Neither blocks Save.
     notices: events.notices.map((notice) => (
       <Notice
         key={notice.id}
@@ -190,8 +191,6 @@ export function useEditorFieldEvents(
     saveAttempt,
   };
 }
-
-/* ------------------------------------------------------------------------------------ Editor */
 
 // Loading and deleting can replace the drafts. Saving uses a snapshot so later edits can stay.
 function isDraftSessionReady(state: RecordSessionState): boolean {
