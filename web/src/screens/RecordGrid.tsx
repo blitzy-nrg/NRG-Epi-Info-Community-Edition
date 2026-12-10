@@ -213,7 +213,7 @@ export function RecordGrid({ definition, includeDeleted, onIncludeDeletedChange,
   };
 
   return (
-    <section aria-label="Records">
+    <section className="records-section" aria-label="Records">
       {/* The editor's .field and .field-label stack the label, the input and its error; no new class is added. */}
       <form role="search" className="field" onSubmit={submitSearch}>
         <label className="field-label" htmlFor={searchId}>
@@ -253,8 +253,8 @@ export function RecordGrid({ definition, includeDeleted, onIncludeDeletedChange,
                   {headerOf(name)}
                 </th>
               ))}
-              <th scope="col">Status</th>
-              <th scope="col">
+              <th scope="col" className="record-grid-status">Status</th>
+              <th scope="col" className="record-grid-action">
                 <span className="visually-hidden">Actions</span>
               </th>
             </tr>
@@ -262,11 +262,18 @@ export function RecordGrid({ definition, includeDeleted, onIncludeDeletedChange,
           <tbody>
             {items.map((item, index) => (
               <tr key={item.globalRecordId}>
-                {gridColumns.map((name) => (
-                  <td key={name}>{formatCell(valueOf(item, name), fieldsByName.get(name))}</td>
-                ))}
-                <td>{item.recStatus === 0 ? <span className="badge badge--deleted">Deleted</span> : null}</td>
-                <td>
+                {gridColumns.map((name) => {
+                  const text = formatCell(valueOf(item, name), fieldsByName.get(name));
+                  return (
+                    <td key={name} className="record-grid-value" title={text || undefined}>
+                      <span>{text}</span>
+                    </td>
+                  );
+                })}
+                <td className="record-grid-status">
+                  {item.recStatus === 0 ? <span className="badge badge--deleted">Deleted</span> : null}
+                </td>
+                <td className="record-grid-action">
                   <button
                     type="button"
                     className="button"

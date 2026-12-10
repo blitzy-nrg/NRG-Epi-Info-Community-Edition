@@ -49,6 +49,7 @@
   --font-size-md: 1rem;
   --font-size-lg: 1.25rem;
   --font-size-xl: 1.5rem;
+  --line-height: 1.5;
 
   /* Elevation: bars and cards, then dialogs */
   --shadow-sm: 0 1px 2px rgb(15 23 42 / 0.06);
@@ -58,7 +59,8 @@
   --shadow-press: inset 0 0 0 var(--focus-ring-width) var(--color-accent);
   --shadow-press-on-accent: inset 0 0 0 var(--focus-ring-width) var(--color-on-accent);
 
-  /* Focus and motion: transitions stay at 150 ms or less */
+  /* Interaction: minimum hit area, focus ring and transition duration */
+  --target-size: 44px;
   --focus-ring-width: 2px;
   --transition-duration: 150ms;
 }
@@ -79,5 +81,13 @@
     /* Elevation reads against a dark background only with darker shadows */
     --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.4);
     --shadow-md: 0 8px 24px rgb(0 0 0 / 0.5);
+  }
+}
+
+/* Use separate system colours for the keyboard outline and button border. */
+@media (forced-colors: active) {
+  :root {
+    --color-focus-ring-forced: Highlight;
+    --color-button-border-forced: ButtonBorder;
   }
 }

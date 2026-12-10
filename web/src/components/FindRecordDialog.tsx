@@ -603,7 +603,7 @@ export function FindRecordDialog({ definition, includeDeleted, onOpen, onClose }
               <thead>
                 <tr>
                   <th scope="col">Position</th>
-                  <th scope="col">Status</th>
+                  <th scope="col" className="record-grid-status">Status</th>
                   {definition.gridColumns.map((name) => {
                     const field = fieldsByName.get(name);
                     return (
@@ -612,7 +612,7 @@ export function FindRecordDialog({ definition, includeDeleted, onOpen, onClose }
                       </th>
                     );
                   })}
-                  <th scope="col">
+                  <th scope="col" className="record-grid-action">
                     <span className="visually-hidden">Actions</span>
                   </th>
                 </tr>
@@ -621,16 +621,21 @@ export function FindRecordDialog({ definition, includeDeleted, onOpen, onClose }
                 {response.items.map((item) => (
                   <tr key={item.globalRecordId}>
                     <td>{item.position}</td>
-                    <td>{item.recStatus === 0 ? <span className="badge badge--deleted">Deleted</span> : null}</td>
-                    {definition.gridColumns.map((name) => (
-                      <td key={name}>
-                        {formatCell(
-                          fieldsByName.get(name),
-                          Object.hasOwn(item.values, name) ? item.values[name] : undefined,
-                        )}
-                      </td>
-                    ))}
-                    <td>
+                    <td className="record-grid-status">
+                      {item.recStatus === 0 ? <span className="badge badge--deleted">Deleted</span> : null}
+                    </td>
+                    {definition.gridColumns.map((name) => {
+                      const text = formatCell(
+                        fieldsByName.get(name),
+                        Object.hasOwn(item.values, name) ? item.values[name] : undefined,
+                      );
+                      return (
+                        <td key={name} className="record-grid-value" title={text || undefined}>
+                          <span>{text}</span>
+                        </td>
+                      );
+                    })}
+                    <td className="record-grid-action">
                       <button type="button" className="button" onClick={() => onOpen(item)}>
                         Open
                       </button>

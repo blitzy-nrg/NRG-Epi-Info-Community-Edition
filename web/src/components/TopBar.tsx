@@ -1,5 +1,5 @@
 import { useId, useLayoutEffect, useRef, useState } from 'react';
-import type { ChangeEvent, KeyboardEvent, ReactNode, RefObject } from 'react';
+import type { ChangeEvent, FocusEvent, KeyboardEvent, ReactNode, RefObject } from 'react';
 
 /** Publish a sticky bar's border-box block size for the document scrollport. */
 export function useStickyBarBlockSize<T extends HTMLElement>(
@@ -60,12 +60,29 @@ export type TopBarProps = {
 // After trimming, only optionally signed decimal digits form a position.
 const INTEGER = /^[+-]?\d+$/;
 
+// Native Tab scrolling can leave a partially visible control and its outline
+// clipped. Reveal the whole target without scrolling the document.
+function revealControl({ currentTarget: bar, target }: FocusEvent<HTMLElement>): void {
+  if (!(target instanceof HTMLElement) || !target.matches('button, input') || bar.scrollWidth <= bar.clientWidth) {
+    return;
+  }
+
+  const style = getComputedStyle(target);
+  const ring = style.outlineStyle === 'none' ? 0 : parseFloat(style.outlineWidth) + parseFloat(style.outlineOffset);
+  const clipLeft = bar.getBoundingClientRect().left + bar.clientLeft;
+  const { left, right } = target.getBoundingClientRect();
+  const start = left - ring - clipLeft;
+  const end = right + ring - (clipLeft + bar.clientWidth);
+  if (start < 0) {
+    bar.scrollLeft += Math.floor(start);
+  } else if (end > 0) {
+    bar.scrollLeft += Math.ceil(end);
+  }
+}
+
 /**
  * The sticky workspace bar: form name, record position and the first,
- * previous, next, last and go-to moves.
- *
- * The go-to label, input, button and feedback wrap as one item. From 640 px,
- * the position display starts a new row without changing the control order.
+ * previous, next, last and go-to moves. Layout never changes their tab order.
  */
 export function TopBar({
   formName,
@@ -119,7 +136,7 @@ export function TopBar({
   }
 
   return (
-    <header className="top-bar" ref={barRef}>
+    <header className="top-bar" ref={barRef} onFocus={revealControl}>
       <h1 ref={headingRef} tabIndex={headingRef === undefined ? undefined : -1}>{formName}</h1>
       {children}
       <output aria-label="Record position">{positionText}</output>

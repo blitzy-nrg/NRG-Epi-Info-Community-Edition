@@ -20,7 +20,8 @@ export type FieldViewProps = {
  * GroupSection. The control is chosen by `fieldRegistry.ts`; this component only lays out what surrounds it.
  *
  * The control's `<label>` shows the prompt verbatim, or the field name when the prompt is null or blank.
- * An option field is labelled by the legend its RadioGroup renders, so it gets no `<label>` here.
+ * An option field is labelled by the legend its RadioGroup renders. Its sizing span only reserves space for
+ * that legend in the shared label row and is hidden from assistive technology.
  * Each message in `errors` is rendered under the control in the given order and linked to it through
  * `aria-describedby`. The component validates nothing, calls no API and holds no check-code logic: the caller
  * supplies the messages and the disabled verdict, and receives every handler call unchanged.
@@ -74,7 +75,9 @@ export function FieldView({
           <label htmlFor={inputId} className="field-label">
             {prompt}
           </label>
-        ) : null}
+        ) : (
+          <span aria-hidden="true" className="field-label field-label--legend-size" data-prompt={prompt} />
+        )}
         <Control {...controlProps} />
         {requiredId !== undefined ? <span id={requiredId} hidden>Required</span> : null}
         <div className="field-errors" aria-live="polite">
