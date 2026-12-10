@@ -27,6 +27,9 @@ public sealed class TransactionalSaveTests(IntegrationFixture fixture) : IDispos
     private const string SavedForm = "FoodHistory";
     private const string FirstPageField = "LastName";
     private const string GlobalRecordIdPattern = "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$";
+    private const string ReleaseFailureMessage = "connection-release-test-sentinel";
+    private const int HeldCommitTimeoutSeconds = 60;
+    private static readonly TimeSpan CommitWatchdog = TimeSpan.FromSeconds(30);
 
     private readonly IntegrationFixture _fixture = fixture;
 
@@ -145,6 +148,143 @@ public sealed class TransactionalSaveTests(IntegrationFixture fixture) : IDispos
             Assert.True(
                 expected.SetEquals(actual),
                 $"{table}: the GlobalRecordId set changed ({expected.Count} ids before, {actual.Count} after)");
+        }
+    }
+
+    [Fact]
+    public async Task CancellationWhileCommitIsQueuedRollsBackWithoutAudit()
+    {
+        var ct = CancellationToken.None;
+        var tables = await ReadFormTablesAsync(ct);
+        var audit = new List<WriteAudit>();
+        using var cancellation = new CancellationTokenSource();
+        using var releaseWorkers = new ManualResetEventSlim();
+        var workersOccupied = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var workersRemaining = SqlTransactionWorker.WorkerCount;
+        Task[] blockers = [];
+        string? recordId = null;
+
+        var store = new SqlServerDataStore(new DataStoreOptions
+        {
+            ConnectionString = _connectionString,
+            AuditSink = audit.Add,
+            WriteObserver = step =>
+            {
+                if (!string.Equals(step.Table, tables.Pages[^1].Table, StringComparison.OrdinalIgnoreCase))
+                {
+                    return;
+                }
+
+                // Begin has already finished. Occupy the workers before the last write statement;
+                // the insert and read-back can finish without a transaction worker.
+                recordId = step.GlobalRecordId;
+                blockers = [.. Enumerable.Range(0, SqlTransactionWorker.WorkerCount).Select(_ =>
+                    SqlTransactionWorker.RunAsync(() =>
+                    {
+                        if (Interlocked.Decrement(ref workersRemaining) == 0)
+                        {
+                            workersOccupied.SetResult();
+                        }
+
+                        releaseWorkers.Wait();
+                    }, ct))];
+            },
+        });
+        var values = await MarkedValuesAsync(store, tables);
+        var save = store.CreateRecordAsync(tables.ViewId, values, cancellation.Token);
+        try
+        {
+            await Task.WhenAny(workersOccupied.Task, save).WaitAsync(CommitWatchdog);
+            Assert.True(workersOccupied.Task.IsCompletedSuccessfully, "The save ended before the workers were occupied.");
+            using var queueWatchdog = new CancellationTokenSource(CommitWatchdog);
+            // This is the only save in the serial collection. Once all blockers have started,
+            // the next queue entry on the successful write path is its commit.
+            while (SqlTransactionWorker.QueuedCount == 0)
+            {
+                await Task.Delay(10, queueWatchdog.Token);
+            }
+
+            await cancellation.CancelAsync();
+            releaseWorkers.Set();
+            var failure = await Record.ExceptionAsync(() => save.WaitAsync(CommitWatchdog));
+            Assert.True(failure is OperationCanceledException cancelled && cancelled.CancellationToken == cancellation.Token,
+                $"Expected cancellation of the queued commit with the request token; got {failure?.GetType().Name ?? "success"}.");
+            Assert.NotNull(recordId);
+            Assert.Empty(audit);
+
+            await using var connection = await _fixture.Database.OpenAsync(ct);
+            foreach (var table in tables.AllTables)
+            {
+                Assert.Equal(0, await connection.ExecuteScalarAsync<int>(new CommandDefinition(
+                    $"SELECT COUNT(*) FROM {Quote(table)} WHERE [GlobalRecordId] = @id", new { id = recordId })));
+            }
+        }
+        finally
+        {
+            releaseWorkers.Set();
+            await cancellation.CancelAsync();
+            await Record.ExceptionAsync(() => save);
+            await Task.WhenAll(blockers);
+            if (recordId is not null)
+            {
+                await DeleteTestRecordAsync(tables, recordId);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task CancellationAfterCommitStartsReturnsAcknowledgedResult()
+    {
+        var ct = CancellationToken.None;
+        var tables = await ReadFormTablesAsync(ct);
+        var store = new SqlServerDataStore(new DataStoreOptions { ConnectionString = _connectionString });
+        var values = await MarkedValuesAsync(store, tables);
+        var record = await store.CreateRecordAsync(tables.ViewId, values, ct);
+        try
+        {
+            await using var proxy = new SqlProxy(_fixture.Database);
+            using var cancellation = new CancellationTokenSource();
+            var session = new SqlSession(new DataStoreOptions
+            {
+                ConnectionString = _fixture.Database.ProxiedConnectionString(proxy.Port, HeldCommitTimeoutSeconds),
+                CommandTimeoutSeconds = HeldCommitTimeoutSeconds,
+            });
+            var save = session.WithConnectionAsync(runner => runner.InTransactionAsync(
+                IsolationLevel.ReadCommitted, async transaction =>
+                {
+                    var rows = await transaction.ExecuteAsync(
+                        $"UPDATE {Quote(tables.BaseTable)} SET [RecStatus] = 0 WHERE [GlobalRecordId] = @id",
+                        new DbParameters().Add("id", record.GlobalRecordId, DbType.String, record.GlobalRecordId.Length));
+                    proxy.HoldNextClientWrite();
+                    return TransactionResult.Commit(rows);
+                }), cancellation.Token);
+
+            try
+            {
+                await Task.WhenAny(proxy.ClientWriteHeld, save).WaitAsync(CommitWatchdog);
+                Assert.True(proxy.ClientWriteHeld.IsCompletedSuccessfully, "The proxy did not hold the commit request.");
+                await cancellation.CancelAsync();
+                proxy.ReleaseClientWrite();
+
+                var rows = 0;
+                var failure = await Record.ExceptionAsync(async () => rows = await save.WaitAsync(CommitWatchdog));
+                Assert.True(failure is null,
+                    $"Expected an acknowledged commit after cancellation; got {failure?.GetType().Name}.");
+                Assert.Equal(1, rows);
+                await using var connection = await _fixture.Database.OpenAsync(ct);
+                Assert.Equal((short)0, await connection.QuerySingleAsync<short>(new CommandDefinition(
+                    $"SELECT [RecStatus] FROM {Quote(tables.BaseTable)} WHERE [GlobalRecordId] = @id",
+                    new { id = record.GlobalRecordId })));
+            }
+            finally
+            {
+                proxy.ReleaseClientWrite();
+                await Record.ExceptionAsync(() => save);
+            }
+        }
+        finally
+        {
+            await DeleteTestRecordAsync(tables, record.GlobalRecordId);
         }
     }
 
@@ -278,6 +418,100 @@ public sealed class TransactionalSaveTests(IntegrationFixture fixture) : IDispos
         Assert.Equal(ReadCommittedLevel, after.Level);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReleaseFailurePreservesCommittedResultAndReturnsConnectionToPool(bool sinkThrows)
+    {
+        var suppressed = new List<string>();
+        var session = CreateSession(type =>
+        {
+            suppressed.Add(type);
+            if (sinkThrows)
+            {
+                throw new InvalidOperationException("forced sink failure");
+            }
+        }, FailConnectionRelease);
+
+        var expected = (ConnectionId: Guid.Empty, Level: 0);
+        var result = expected;
+        var reusedConnectionId = Guid.Empty;
+        var error = await Record.ExceptionAsync(async () =>
+        {
+            result = await session.WithConnectionAsync(
+                runner => runner.InTransactionAsync(IsolationLevel.ReadCommitted, async transactionRunner =>
+                {
+                    expected = await ReadSessionStateAsync(transactionRunner);
+                    return TransactionResult.Commit(expected);
+                }),
+                CancellationToken.None);
+            var next = await CreateSession().WithConnectionAsync(ReadSessionStateAsync, CancellationToken.None);
+            reusedConnectionId = next.ConnectionId;
+        });
+
+        Assert.False(error is not null, $"Expected a committed result and pool reuse; got {error?.GetType().FullName}.");
+        Assert.Equal(ReadCommittedLevel, result.Level);
+        Assert.Equal(expected, result);
+        Assert.Equal(result.ConnectionId, reusedConnectionId);
+        AssertConnectionReleaseReported(suppressed);
+    }
+
+    [Fact]
+    public async Task ReleaseFailurePreservesUnknownCommitOutcome()
+    {
+        var suppressed = new List<string>();
+        var session = CreateSession(suppressed.Add, FailConnectionRelease);
+        IDataReader? reader = null;
+        Exception? error;
+        try
+        {
+            error = await Record.ExceptionAsync(() => session.WithConnectionAsync(
+                runner => runner.InTransactionAsync(IsolationLevel.ReadCommitted, async transactionRunner =>
+                {
+                    // With MARS disabled, the active reader makes SqlClient reject the commit.
+                    reader = await OpenBlockingReaderAsync(transactionRunner);
+                    return TransactionResult.Commit(1);
+                }),
+                CancellationToken.None));
+        }
+        finally
+        {
+            reader?.Dispose();
+        }
+
+        var failure = Assert.IsType<DataStoreUnavailableException>(error);
+        Assert.True(failure.OutcomeUnknown);
+        AssertConnectionReleaseReported(suppressed);
+    }
+
+    [Fact]
+    public async Task ReleaseFailurePreservesClassifiedKnownOutcome()
+    {
+        var suppressed = new List<string>();
+        var session = CreateSession(suppressed.Add, FailConnectionRelease);
+        var timeout = new TimeoutException();
+
+        var error = await Record.ExceptionAsync(() => session.WithConnectionAsync(
+            runner => runner.InTransactionAsync(IsolationLevel.ReadCommitted,
+                _ => Task.FromException<TransactionResult<int>>(timeout)),
+            CancellationToken.None));
+
+        var failure = Assert.IsType<DataStoreUnavailableException>(error);
+        Assert.False(failure.OutcomeUnknown);
+        Assert.True(ReferenceEquals(timeout, failure.InnerException), "Expected the original timeout as the cause.");
+        AssertConnectionReleaseReported(suppressed);
+    }
+
+    private static void FailConnectionRelease() => throw new NotSupportedException(ReleaseFailureMessage);
+
+    private static void AssertConnectionReleaseReported(List<string> suppressed)
+    {
+        Assert.False(suppressed.Exists(entry => entry.Contains(ReleaseFailureMessage, StringComparison.Ordinal)),
+            "Cleanup reporting exposed the release exception message.");
+        // Assert over booleans so failed assertions cannot print diagnostic contents.
+        Assert.Single(suppressed.Select(entry => entry == typeof(NotSupportedException).FullName), isReleaseType => isReleaseType);
+    }
+
     [Fact]
     public async Task QueryRowsStopsAtTheBoundAndClosesTheReader()
     {
@@ -315,14 +549,16 @@ public sealed class TransactionalSaveTests(IntegrationFixture fixture) : IDispos
     /// <summary>Clears only this test's pool, including when an assertion fails.</summary>
     public void Dispose()
     {
-        using var poolKey = new SqlConnection(_connectionString);
+        using var poolKey = new SqlConnection(SqlSession.NormalizeConnectionString(
+            _connectionString, DataStoreOptions.DefaultCommandTimeoutSeconds));
         SqlConnection.ClearPool(poolKey);
     }
 
-    private SqlSession CreateSession(Action<string>? suppressed = null) => new(new DataStoreOptions
+    private SqlSession CreateSession(Action<string>? suppressed = null, Action? releaseObserver = null) => new(new DataStoreOptions
     {
         ConnectionString = _connectionString,
         RollbackFailureSink = suppressed,
+        ConnectionReleaseObserver = releaseObserver,
     });
 
     // Without MARS, the active reader prevents both rollback and the isolation reset until the session closes.
@@ -389,6 +625,24 @@ public sealed class TransactionalSaveTests(IntegrationFixture fixture) : IDispos
             $"SELECT COUNT(*) FROM {Quote(table)} WHERE [GlobalRecordId] = @id",
             new { id = globalRecordId },
             transaction));
+
+    private static async Task<IReadOnlyDictionary<string, object?>> MarkedValuesAsync(SqlServerDataStore store, FormTables tables)
+    {
+        var form = await store.GetFormAsync(tables.ViewId, CancellationToken.None);
+        var marker = $"it-{Guid.NewGuid():N}";
+        var field = WritableTextField(PageOf(form, tables.Pages[0].PageId), marker.Length, FirstPageField);
+        return new Dictionary<string, object?>(StringComparer.Ordinal) { [field] = marker };
+    }
+
+    private async Task DeleteTestRecordAsync(FormTables tables, string recordId)
+    {
+        await using var connection = await _fixture.Database.OpenAsync();
+        foreach (var table in tables.AllTables.Reverse())
+        {
+            await connection.ExecuteAsync(new CommandDefinition(
+                $"DELETE FROM {Quote(table)} WHERE [GlobalRecordId] = @id", new { id = recordId }));
+        }
+    }
 
     private static PageDef PageOf(FormDefinition form, int pageId) =>
         Assert.Single(form.Pages, page => page.PageId == pageId);

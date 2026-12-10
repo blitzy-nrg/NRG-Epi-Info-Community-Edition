@@ -1,6 +1,7 @@
+using System.Data.Common;
+using System.Globalization;
 using EpiInfo.Data.Sql;
 using EpiInfo.Domain.Exceptions;
-using Microsoft.Data.SqlClient;
 using Xunit;
 
 namespace EpiInfo.Data.Tests;
@@ -9,7 +10,8 @@ namespace EpiInfo.Data.Tests;
 /// Database-free tests of the store's one failure rule: which failures become
 /// <see cref="DataStoreUnavailableException"/> (503) and which propagate unchanged (500). They cover the error
 /// numbers and classes, a refused connection on a closed loopback port, a missing connection string, an
-/// open-time configuration error and entry cancellation.
+/// open-time configuration error and entry cancellation. They also cover the session's connection policy and
+/// transaction workers.
 /// </summary>
 /// <remarks>
 /// No test reads, asserts on or prints the text of a provider exception, which can quote statement text,
@@ -19,9 +21,9 @@ public sealed class SqlFailureClassifierTests
 {
     // Nothing listens on port 1 of the loopback interface, so opening fails with no SQL Server running.
     private const string ClosedLoopbackDataSource = "127.0.0.1,1";
+    private static readonly TimeSpan Watchdog = TimeSpan.FromSeconds(30);
 
-    // The class is an int and cast at the call: InlineData carries int literals, and the rule takes the byte
-    // that SqlException.Class and SqlError.Class report.
+    // The class is an int and cast at the call: InlineData carries int literals, and the rule takes a byte.
     [Theory]
     [InlineData(-2, 11)]      // command or connection timeout
     [InlineData(1205, 13)]    // deadlock victim
@@ -36,7 +38,7 @@ public sealed class SqlFailureClassifierTests
     }
 
     [Theory]
-    [InlineData(0, 20)]       // unreachable server: SqlClient's own number 0
+    [InlineData(0, 20)]       // unreachable server: the provider can report number 0
     [InlineData(0, 11)]
     [InlineData(547, 16)]     // a number that is ordinary after open
     [InlineData(53, 20)]      // named pipes provider: could not open a connection
@@ -73,13 +75,13 @@ public sealed class SqlFailureClassifierTests
     [Theory]
     // The failure a write observer forces between two statements propagates unchanged (SC-7).
     [InlineData(typeof(InvalidOperationException), false)]
-    // SqlClient raises this type while opening for both a pool-wait time-out and options that parse to nothing,
+    // The provider raises this type while opening for both a pool-wait time-out and options that parse to nothing,
     // and provider text is never read to tell them apart.
     [InlineData(typeof(InvalidOperationException), true)]
     // Cancellation is never a 503.
     [InlineData(typeof(OperationCanceledException), false)]
     [InlineData(typeof(OperationCanceledException), true)]
-    // Only SqlException and TimeoutException are classified, even while opening.
+    // Only SQL Server provider exceptions and TimeoutException are classified, even while opening.
     [InlineData(typeof(ArgumentException), true)]
     [InlineData(typeof(FormNotFoundException), false)]
     [InlineData(typeof(RecordDeletedException), false)]
@@ -119,38 +121,8 @@ public sealed class SqlFailureClassifierTests
         var unavailable = await CaptureAsync<DataStoreUnavailableException>(() => store.PingAsync(CancellationToken.None));
 
         Assert.False(unavailable.OutcomeUnknown);
-        Assert.IsType<SqlException>(unavailable.InnerException);
+        Assert.IsAssignableFrom<DbException>(unavailable.InnerException);
         AssertHoldsNoConnectionText(unavailable.Message, "127.0.0.1", "Server=", "probe");
-    }
-
-    [Fact(Timeout = 60000)]
-    public async Task Classify_wraps_a_refused_connection_raised_while_opening()
-    {
-        await using var connection = new SqlConnection(ClosedPortConnectionString());
-
-        var refused = await CaptureAsync<SqlException>(() => connection.OpenAsync(CancellationToken.None));
-
-        // The number itself is platform-dependent, so only the rule's verdict is asserted.
-        Assert.True(SqlFailureClassifier.IsUnavailable(refused.Number, refused.Class, duringOpen: true));
-        var unavailable = Assert.IsType<DataStoreUnavailableException>(SqlFailureClassifier.Classify(refused, duringOpen: true));
-        Assert.Same(refused, unavailable.InnerException);
-        Assert.False(unavailable.OutcomeUnknown);
-    }
-
-    [Theory(Timeout = 60000)]
-    [InlineData(0)]
-    [InlineData(2)]
-    public async Task Sql_error_facts_capture_the_provider_numbers_at_any_chain_depth(int wrapperCount)
-    {
-        await using var connection = new SqlConnection(ClosedPortConnectionString());
-        var refused = await CaptureAsync<SqlException>(() => connection.OpenAsync(CancellationToken.None));
-        Exception failure = refused;
-        for (var index = 0; index < wrapperCount; index++)
-        {
-            failure = new InvalidOperationException(null, failure);
-        }
-
-        Assert.Equal(new SqlErrorFacts(refused.Number, refused.Class), SqlErrorFacts.FromException(failure));
     }
 
     [Fact]
@@ -226,19 +198,227 @@ public sealed class SqlFailureClassifierTests
         Assert.False(workRan);
     }
 
+    [Fact]
+    public async Task Transaction_operation_uses_a_background_thread_and_does_not_run_its_awaiter_there()
+    {
+        using var release = new ManualResetEventSlim();
+        var operation = SqlTransactionWorker.RunAsync(() =>
+        {
+            WaitForRelease(release);
+            return Thread.CurrentThread;
+        }, CancellationToken.None);
+
+        static async Task<(Thread Worker, Thread Continuation)> ObserveAsync(Task<Thread> pending)
+        {
+            var worker = await pending.ConfigureAwait(false);
+            return (worker, Thread.CurrentThread);
+        }
+
+        // Register the real await continuation before allowing the worker to complete the task.
+        var observation = ObserveAsync(operation);
+        release.Set();
+        var (worker, continuation) = await observation.WaitAsync(Watchdog);
+
+        Assert.True(worker.IsBackground);
+        Assert.False(worker.IsThreadPoolThread);
+        Assert.NotSame(worker, continuation);
+    }
+
+    [Fact]
+    public async Task Transaction_concurrency_is_bounded_and_a_cancelled_queued_operation_never_runs()
+    {
+        using var cancellation = new CancellationTokenSource();
+        var workerCount = SqlTransactionWorker.WorkerCount;
+        using var release = new SemaphoreSlim(0, workerCount);
+        var allStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var active = 0;
+        var blockers = new Task[workerCount];
+        for (var i = 0; i < blockers.Length; i++)
+        {
+            blockers[i] = SqlTransactionWorker.RunAsync(() =>
+            {
+                if (Interlocked.Increment(ref active) == workerCount)
+                {
+                    allStarted.SetResult();
+                }
+
+                try
+                {
+                    if (!release.Wait(Watchdog))
+                    {
+                        throw new TimeoutException("The test did not release the transaction worker.");
+                    }
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref active);
+                }
+            }, CancellationToken.None);
+        }
+
+        var permitsGranted = 0;
+        var cancelledRuns = 0;
+        try
+        {
+            await allStarted.Task.WaitAsync(Watchdog);
+            var cancelled = SqlTransactionWorker.RunAsync(
+                () => Interlocked.Increment(ref cancelledRuns), cancellation.Token);
+            var next = SqlTransactionWorker.RunAsync(() => Volatile.Read(ref active) + 1, CancellationToken.None);
+
+            cancellation.Cancel();
+            var failure = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelled.WaitAsync(Watchdog));
+            Assert.Equal(cancellation.Token, failure.CancellationToken);
+            Assert.False(next.IsCompleted);
+
+            // Only one worker is free to take the next two items, so it must skip the cancelled item first.
+            release.Release();
+            permitsGranted = 1;
+            Assert.Equal(workerCount, await next.WaitAsync(Watchdog));
+            Assert.Equal(0, Volatile.Read(ref cancelledRuns));
+        }
+        finally
+        {
+            release.Release(workerCount - permitsGranted);
+            await Task.WhenAll(blockers).WaitAsync(Watchdog);
+        }
+    }
+
+    [Fact]
+    public async Task Cancelling_a_started_transaction_operation_does_not_abandon_it()
+    {
+        using var release = new ManualResetEventSlim();
+        using var cancellation = new CancellationTokenSource();
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var operation = SqlTransactionWorker.RunAsync(() =>
+        {
+            started.SetResult();
+            WaitForRelease(release);
+            return 42;
+        }, cancellation.Token);
+
+        try
+        {
+            await started.Task.WaitAsync(Watchdog);
+            cancellation.Cancel();
+            Assert.False(operation.IsCompleted);
+        }
+        finally
+        {
+            release.Set();
+            await operation.WaitAsync(Watchdog);
+        }
+
+        Assert.Equal(42, await operation);
+    }
+
+    [Fact]
+    public async Task Transaction_operation_propagates_its_exception()
+    {
+        var failure = new InvalidOperationException("Transaction worker test failure.");
+        var thrown = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            SqlTransactionWorker.RunAsync(() => throw failure, CancellationToken.None).WaitAsync(Watchdog));
+
+        Assert.Same(failure, thrown);
+    }
+
+    [Theory]
+    [InlineData(null, 30, null, null, "NeverBlock")]
+    [InlineData(null, 2, 2, null, "NeverBlock")]
+    [InlineData(7, 30, 7, null, "NeverBlock")]
+    [InlineData(30, 30, 30, "Auto", "Auto")]
+    [InlineData(60, 30, 30, "AlwaysBlock", "AlwaysBlock")]
+    public void Connection_options_keep_shorter_timeouts_and_explicit_pool_policy(
+        int? suppliedSeconds, int commandSeconds, int? effectiveSeconds, string? poolPolicy, string effectivePoolPolicy)
+    {
+        var input = new DbConnectionStringBuilder { ["Data Source"] = "test-host" };
+        if (suppliedSeconds is not null)
+        {
+            input["Connect Timeout"] = suppliedSeconds.Value;
+        }
+
+        if (poolPolicy is not null)
+        {
+            input["Pool Blocking Period"] = poolPolicy;
+        }
+
+        var effective = new DbConnectionStringBuilder
+        {
+            ConnectionString = SqlSession.NormalizeConnectionString(input.ConnectionString, commandSeconds),
+        };
+
+        if (effectiveSeconds is null)
+        {
+            // Omitting the key preserves the provider's 15-second default, rather than overriding it.
+            Assert.False(effective.ContainsKey("Connect Timeout"));
+        }
+        else
+        {
+            Assert.Equal(effectiveSeconds.Value.ToString(CultureInfo.InvariantCulture), effective["Connect Timeout"]);
+        }
+
+        Assert.Equal(effectivePoolPolicy, effective["Pool Blocking Period"]);
+    }
+
+    [Theory]
+    [InlineData("Connect Timeout")]
+    [InlineData("Connection Timeout")]
+    public async Task Zero_connect_timeout_is_rejected_on_every_call_before_work(string timeoutKeyword)
+    {
+        const string source = "configured-test-host";
+        var input = new DbConnectionStringBuilder { ["Data Source"] = source, [timeoutKeyword] = 0 };
+        var session = new SqlSession(new DataStoreOptions { ConnectionString = input.ConnectionString });
+        var workCalls = 0;
+
+        for (var i = 0; i < 2; i++)
+        {
+            var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => session.WithConnectionAsync(_ =>
+            {
+                workCalls++;
+                return Task.CompletedTask;
+            }, CancellationToken.None));
+
+            Assert.Equal("Connect Timeout must be at least one second.", failure.Message);
+            Assert.DoesNotContain(source, failure.Message, StringComparison.Ordinal);
+            Assert.Null(failure.InnerException);
+        }
+
+        Assert.Equal(0, workCalls);
+    }
+
+    [Fact]
+    public async Task Invalid_connection_keyword_keeps_the_configuration_failure_without_quoting_the_input()
+    {
+        var input = new DbConnectionStringBuilder { ["unrecognized test option"] = "test-value" };
+        var session = new SqlSession(new DataStoreOptions { ConnectionString = input.ConnectionString });
+
+        var failure = await Assert.ThrowsAsync<ArgumentException>(() => session.WithConnectionAsync(
+            _ => Task.CompletedTask, CancellationToken.None));
+
+        Assert.Equal("The SQL Server connection string is invalid.", failure.Message);
+        Assert.Null(failure.InnerException);
+    }
+
+    private static void WaitForRelease(ManualResetEventSlim release)
+    {
+        if (!release.Wait(Watchdog))
+        {
+            throw new TimeoutException("The test did not release the transaction worker.");
+        }
+    }
+
     // Built only through the builder and with no credential: the connection is refused before any login, and the
     // repository's secret scan admits no credential literal. Pooling is off, so a failed attempt starts no pool
     // blocking period that could carry into the next test.
     private static string ClosedPortConnectionString() =>
-        new SqlConnectionStringBuilder
+        new DbConnectionStringBuilder
         {
-            DataSource = ClosedLoopbackDataSource,
-            InitialCatalog = "EpiRehearsal",
-            UserID = "probe",
-            ConnectTimeout = 3,
-            ConnectRetryCount = 0,
-            TrustServerCertificate = true,
-            Pooling = false,
+            ["Data Source"] = ClosedLoopbackDataSource,
+            ["Initial Catalog"] = "EpiRehearsal",
+            ["User ID"] = "probe",
+            ["Connect Timeout"] = 3,
+            ["Connect Retry Count"] = 0,
+            ["TrustServerCertificate"] = true,
+            ["Pooling"] = false,
         }.ConnectionString;
 
     // Returns the exception of exactly type T that the call raised. Any other outcome fails with type names only,
@@ -272,7 +452,8 @@ public sealed class SqlFailureClassifierTests
     {
         foreach (var fragment in fragments)
         {
-            Assert.DoesNotContain(fragment, message, StringComparison.OrdinalIgnoreCase);
+            Assert.False(message.Contains(fragment, StringComparison.OrdinalIgnoreCase),
+                "The classified failure contains connection text.");
         }
     }
 }

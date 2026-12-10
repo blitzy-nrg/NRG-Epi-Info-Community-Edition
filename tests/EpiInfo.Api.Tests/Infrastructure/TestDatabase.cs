@@ -1,3 +1,6 @@
+using System.Globalization;
+using System.Net;
+using System.Net.Sockets;
 using System.Text.RegularExpressions;
 using Microsoft.Data.SqlClient;
 
@@ -161,6 +164,90 @@ public sealed class TestDatabase
         return builder.ConnectionString;
     }
 
+    /// <summary>
+    /// Returns the configured host and port for the test proxy. An explicit port takes precedence; without one,
+    /// the default instance uses 1433 and a named instance reports its port over a forced TCP connection.
+    /// The socket host for <c>.</c> and <c>(local)</c> is <c>localhost</c>.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The data source does not provide a usable TCP endpoint.</exception>
+    internal (string Host, int Port) ProxyTarget()
+    {
+        if (!SqlEndpointPattern.IsMatch(DataSource))
+        {
+            throw MissingProxyEndpoint();
+        }
+
+        var address = DataSource.StartsWith("tcp:", StringComparison.OrdinalIgnoreCase) ? DataSource[4..] : DataSource;
+        var separator = address.LastIndexOf(',');
+        var host = separator < 0 ? address : address[..separator];
+        var instance = host.IndexOf('\\');
+        if (instance >= 0)
+        {
+            host = host[..instance];
+        }
+
+        if (host.Equals("(localdb)", StringComparison.OrdinalIgnoreCase))
+        {
+            throw MissingProxyEndpoint();
+        }
+
+        var port = separator >= 0
+            ? int.Parse(address.AsSpan(separator + 1), CultureInfo.InvariantCulture)
+            : instance >= 0 ? ResolveNamedInstancePort(address) : 1433;
+        return (host is "." or "(local)" ? "localhost" : host.Trim('[', ']'), port);
+    }
+
+    private int ResolveNamedInstancePort(string address)
+    {
+        try
+        {
+            var builder = new SqlConnectionStringBuilder(ConnectionString) { DataSource = $"tcp:{address}" };
+            using var connection = new SqlConnection(builder.ConnectionString);
+            connection.Open();
+
+            using var command = connection.CreateCommand();
+            command.CommandText = "SELECT local_tcp_port FROM sys.dm_exec_connections WHERE session_id = @@SPID";
+            if (command.ExecuteScalar() is int port && port is > 0 and <= IPEndPoint.MaxPort)
+            {
+                return port;
+            }
+        }
+        catch (Exception)
+        {
+            // Do not attach provider diagnostics: the test runner could print connection settings.
+            throw MissingProxyEndpoint();
+        }
+
+        throw MissingProxyEndpoint();
+    }
+
+    private InvalidOperationException MissingProxyEndpoint() =>
+        new($"The test proxy could not resolve a SQL Server TCP endpoint (SQL_HOST={HostLabel(DataSource)}).");
+
+    /// <summary>
+    /// Routes the configured test login through an ephemeral loopback proxy. The supplied connect timeout
+    /// remains a pre-normalization value, and connection retries and explicit pool blocking are disabled.
+    /// </summary>
+    internal string ProxiedConnectionString(int proxyPort, int connectTimeoutSeconds, bool pooling = false)
+    {
+        var builder = new SqlConnectionStringBuilder(ConnectionString)
+        {
+            DataSource = $"tcp:127.0.0.1,{proxyPort.ToString(CultureInfo.InvariantCulture)}",
+            ConnectTimeout = connectTimeoutSeconds,
+            ConnectRetryCount = 0,
+            Pooling = pooling,
+            MinPoolSize = 0,
+            MaxPoolSize = 1,
+        };
+        builder.Remove("Pool Blocking Period");
+        if (!builder.TrustServerCertificate && builder.HostNameInCertificate.Length == 0)
+        {
+            builder.HostNameInCertificate = ProxyTarget().Host;
+        }
+
+        return builder.ConnectionString;
+    }
+
     private static TestDatabase FromExplicitString(string connectionString, string host)
     {
         string dataSource;
@@ -186,4 +273,120 @@ public sealed class TestDatabase
 
     private static InvalidOperationException InvalidExplicitString(string host) =>
         new($"ConnectionStrings__EpiInfo is not a valid connection string (SQL_HOST={HostLabel(host)})");
+}
+
+/// <summary>
+/// Transparently forwards one connection at a time. While frozen it drops bytes in both directions
+/// without closing either socket, so SqlClient must time out instead of discovering a disconnected peer.
+/// A one-shot hold instead keeps the next bytes read from the client until the test releases them.
+/// </summary>
+internal sealed class SqlProxy : IAsyncDisposable
+{
+    private const int HoldUnarmed = 0;
+    private const int HoldArmed = 1;
+    private const int HoldConsumed = 2;
+
+    private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
+    private readonly CancellationTokenSource _shutdown = new();
+    private readonly TaskCompletionSource _clientWriteHeld = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource _releaseClientWrite = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly Task _forwarding;
+    private volatile bool _frozen;
+    private int _holdState = HoldUnarmed;
+
+    internal SqlProxy(TestDatabase database)
+    {
+        var (host, port) = database.ProxyTarget();
+        _listener.Start();
+        Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+        _forwarding = ForwardConnectionsAsync(host, port, _shutdown.Token);
+    }
+
+    internal int Port { get; }
+
+    internal void Freeze() => _frozen = true;
+
+    internal void Resume() => _frozen = false;
+
+    /// <summary>Arms a one-shot hold on the next client-to-server read.</summary>
+    internal void HoldNextClientWrite()
+    {
+        if (Interlocked.CompareExchange(ref _holdState, HoldArmed, HoldUnarmed) != HoldUnarmed)
+        {
+            throw new InvalidOperationException("The proxy's client write hold was already armed.");
+        }
+    }
+
+    /// <summary>Completes once bytes are held and have not yet been forwarded.</summary>
+    internal Task ClientWriteHeld => _clientWriteHeld.Task;
+
+    /// <summary>Allows the held bytes to be forwarded and normal relaying to resume.</summary>
+    internal void ReleaseClientWrite() => _releaseClientWrite.TrySetResult();
+
+    public async ValueTask DisposeAsync()
+    {
+        try
+        {
+            await _shutdown.CancelAsync();
+            await _forwarding;
+        }
+        finally
+        {
+            _listener.Stop();
+            _shutdown.Dispose();
+        }
+    }
+
+    private async Task ForwardConnectionsAsync(string host, int port, CancellationToken ct)
+    {
+        try
+        {
+            while (true)
+            {
+                using var client = await _listener.AcceptTcpClientAsync(ct);
+                using var server = new TcpClient();
+                await server.ConnectAsync(host, port, ct);
+                using var relay = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                var clientToServer = ForwardAsync(client.GetStream(), server.GetStream(), relay.Token, canHold: true);
+                var serverToClient = ForwardAsync(server.GetStream(), client.GetStream(), relay.Token, canHold: false);
+                await Task.WhenAny(clientToServer, serverToClient);
+                await relay.CancelAsync();
+                await Task.WhenAll(clientToServer, serverToClient);
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // Proxy shutdown cancels the accept loop or an in-flight connection.
+        }
+    }
+
+    private async Task ForwardAsync(NetworkStream source, NetworkStream destination, CancellationToken ct, bool canHold)
+    {
+        var buffer = new byte[16 * 1024];
+        try
+        {
+            int count;
+            while ((count = await source.ReadAsync(buffer, ct)) != 0)
+            {
+                if (!_frozen)
+                {
+                    if (canHold && Interlocked.CompareExchange(ref _holdState, HoldConsumed, HoldArmed) == HoldArmed)
+                    {
+                        _clientWriteHeld.SetResult();
+                        await _releaseClientWrite.Task.WaitAsync(ct);
+                    }
+
+                    await destination.WriteAsync(buffer.AsMemory(0, count), ct);
+                }
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // The other direction closed, or the proxy is shutting down.
+        }
+        catch (IOException)
+        {
+            // SqlClient may reset its socket on timeout instead of sending an orderly EOF.
+        }
+    }
 }

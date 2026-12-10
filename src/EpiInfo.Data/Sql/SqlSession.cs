@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Data;
 using System.Data.Common;
 using System.Data.SqlTypes;
@@ -16,10 +17,18 @@ namespace EpiInfo.Data.Sql;
 /// <para>
 /// Every reader and writer runs its SQL through the <see cref="SqlCommandRunner"/> this class hands out:
 /// none opens a connection, begins a transaction or catches a provider exception itself. Each call gets
-/// its own <see cref="SqlConnection"/>, opened from the pool and disposed when the call ends, so the
-/// instance holds no mutable state and is shared by every request. After an attempt to begin a transaction
-/// at a non-default isolation level, the runner restores Read Committed before reuse. If the reset fails
-/// while the connection is open, the runner attempts to clear its pool so the connection is discarded on close.
+/// its own <see cref="SqlConnection"/>, disposed when the call ends. The shared session caches only the
+/// successfully normalized connection string. After an attempt to begin a transaction at a non-default
+/// isolation level, the runner restores Read Committed before reuse. If the reset fails while the connection
+/// is open, the runner attempts to clear its pool so the connection is discarded on close.
+/// </para>
+/// <para>
+/// The pool defaults to <c>Pool Blocking Period=NeverBlock</c>, so cached failures do not delay recovery.
+/// The pool attempts one new connection at a time. During an outage, queued requests wait their turn and
+/// can wait a multiple of the effective connect timeout. Outage failures still surface as
+/// <see cref="DataStoreUnavailableException"/> (503). Operators who prefer fast failure can explicitly set
+/// <c>Pool Blocking Period=AlwaysBlock</c>; the store preserves explicit settings. When <c>Auto</c> enables
+/// blocking, the pool returns cached failures for 5–60 seconds, even if the database has recovered.
 /// </para>
 /// <para>
 /// Every query runs as the login of the configured connection string (<c>ConnectionStrings:EpiInfo</c>);
@@ -56,6 +65,7 @@ namespace EpiInfo.Data.Sql;
 internal sealed class SqlSession(DataStoreOptions options)
 {
     private readonly DataStoreOptions _options = ValidateOptions(options);
+    private string? _effectiveConnectionString;
 
     private static DataStoreOptions ValidateOptions(DataStoreOptions options)
     {
@@ -65,8 +75,8 @@ internal sealed class SqlSession(DataStoreOptions options)
     }
 
     /// <summary>
-    /// Opens one connection, runs <paramref name="work"/> on it and disposes it, translating any failure
-    /// by the failure rule of this class.
+    /// Opens one connection and runs <paramref name="work"/> on it, translating open and work failures
+    /// by the failure rule of this class. Connection release never changes the outcome.
     /// </summary>
     /// <typeparam name="T">The result type of the work.</typeparam>
     /// <param name="work">
@@ -91,36 +101,87 @@ internal sealed class SqlSession(DataStoreOptions options)
             throw SqlFailureClassifier.MissingConnectionString();
         }
 
-        await using var connection = CreateConnection(connectionString, ct);
-
+        var connection = CreateConnection(connectionString, ct);
         try
         {
-            await connection.OpenAsync(ct);
+            try
+            {
+                await connection.OpenAsync(ct);
+            }
+            catch (Exception ex)
+            {
+                var replacement = Translate(ex, duringOpen: true, ct);
+                if (replacement is null)
+                {
+                    throw;
+                }
+
+                throw replacement;
+            }
+
+            try
+            {
+                return await work(new SqlCommandRunner(connection, transaction: null, _options, ct));
+            }
+            catch (Exception ex)
+            {
+                var replacement = Translate(ex, duringOpen: false, ct);
+                if (replacement is null)
+                {
+                    throw;
+                }
+
+                throw replacement;
+            }
+        }
+        finally
+        {
+            await ReleaseConnectionQuietlyAsync(connection);
+        }
+    }
+
+    private async ValueTask ReleaseConnectionQuietlyAsync(SqlConnection connection)
+    {
+        try
+        {
+            try
+            {
+                _options.ConnectionReleaseObserver?.Invoke();
+            }
+            finally
+            {
+                try
+                {
+                    await connection.DisposeAsync();
+                }
+                catch (Exception ex)
+                {
+                    ReportCleanupFailure(_options.RollbackFailureSink, ex);
+                }
+            }
         }
         catch (Exception ex)
         {
-            var replacement = Translate(ex, duringOpen: true, ct);
-            if (replacement is null)
-            {
-                throw;
-            }
+            ReportCleanupFailure(_options.RollbackFailureSink, ex);
+        }
+    }
 
-            throw replacement;
+    /// <summary>Reports a suppressed cleanup failure by type only, without letting the sink change the outcome.</summary>
+    internal static void ReportCleanupFailure(Action<string>? sink, Exception ex)
+    {
+        if (sink is null)
+        {
+            return;
         }
 
         try
         {
-            return await work(new SqlCommandRunner(connection, transaction: null, _options, ct));
+            var type = ex.GetType();
+            sink(type.FullName ?? type.Name);
         }
-        catch (Exception ex)
+        catch (Exception)
         {
-            var replacement = Translate(ex, duringOpen: false, ct);
-            if (replacement is null)
-            {
-                throw;
-            }
-
-            throw replacement;
+            // Diagnostics must not replace the primary failure or an acknowledged result.
         }
     }
 
@@ -165,13 +226,21 @@ internal sealed class SqlSession(DataStoreOptions options)
         return WithConnectionAsync(runner => runner.ExecuteAsync(commandText), ct);
     }
 
-    // The constructor parses the connection string; a parse failure is translated like an open failure so
-    // that it leaves this class by the same rule as every other failure of the call.
-    private static SqlConnection CreateConnection(string connectionString, CancellationToken ct)
+    // Keep validation per call, and translate configuration errors like failures during OpenAsync.
+    private SqlConnection CreateConnection(string connectionString, CancellationToken ct)
     {
         try
         {
-            return new SqlConnection(connectionString);
+            var cached = Volatile.Read(ref _effectiveConnectionString);
+            if (cached is not null)
+            {
+                return new SqlConnection(cached);
+            }
+
+            var normalized = NormalizeConnectionString(connectionString, _options.CommandTimeoutSeconds);
+            var connection = new SqlConnection(normalized);
+            Interlocked.CompareExchange(ref _effectiveConnectionString, normalized, null);
+            return connection;
         }
         catch (Exception ex)
         {
@@ -183,6 +252,52 @@ internal sealed class SqlSession(DataStoreOptions options)
 
             throw replacement;
         }
+    }
+
+    /// <summary>Returns the effective provider settings without opening a connection.</summary>
+    /// <param name="connectionString">The configured string, never included in diagnostics.</param>
+    /// <param name="commandTimeoutSeconds">The validated upper bound on provider waits.</param>
+    internal static string NormalizeConnectionString(string connectionString, int commandTimeoutSeconds)
+    {
+        SqlConnectionStringBuilder builder;
+        try
+        {
+            builder = new SqlConnectionStringBuilder(connectionString);
+        }
+        catch (ArgumentException)
+        {
+            // Provider parse errors can echo input in their message. Keep the failure type, not that text.
+            throw new ArgumentException("The SQL Server connection string is invalid.");
+        }
+        catch (FormatException)
+        {
+            throw new FormatException("The SQL Server connection string is invalid.");
+        }
+
+        // Separator-only strings parse to no options. Preserve their open-time configuration failure
+        // rather than making them look usable by adding application defaults.
+        if (builder.ConnectionString.Length == 0)
+        {
+            throw new InvalidOperationException("The SQL Server connection string has no options.");
+        }
+
+        if (builder.ConnectTimeout == 0)
+        {
+            throw new InvalidOperationException("Connect Timeout must be at least one second.");
+        }
+
+        // SqlClient uses ConnectTimeout, not CommandTimeout, for transaction-manager requests.
+        if (builder.ConnectTimeout > commandTimeoutSeconds)
+        {
+            builder.ConnectTimeout = commandTimeoutSeconds;
+        }
+
+        if (!builder.ShouldSerialize("Pool Blocking Period"))
+        {
+            builder.PoolBlockingPeriod = PoolBlockingPeriod.NeverBlock;
+        }
+
+        return builder.ConnectionString;
     }
 
     // Returns null when the caught exception itself must propagate, so the caller rethrows it with `throw;`
@@ -386,19 +501,20 @@ internal sealed class SqlCommandRunner
     /// Callers choose the level: <see cref="IsolationLevel.ReadCommitted"/> for writes, which serialise
     /// on their per-form application lock, and <see cref="IsolationLevel.Serializable"/> for reads that
     /// span the base table and its page tables, so counts, positions and values come from one committed
-    /// state. A token already cancelled before begin prevents the transaction from starting.
+    /// state. The synchronous provider lifecycle operations run on dedicated workers. A token cancelled before
+    /// begin starts prevents the transaction from starting; once a provider operation starts, it is awaited.
     /// </para>
     /// <list type="bullet">
     /// <item><description>When the work throws, the transaction is rolled back and the work's exception
     /// propagates unchanged; <see cref="SqlSession"/> classifies it.</description></item>
     /// <item><description>A <see cref="TransactionResult{T}.Rollback"/> result is rolled back. After
     /// cleanup, cancellation takes precedence over returning its value.</description></item>
-    /// <item><description>A <see cref="TransactionResult{T}.Commit"/> result is committed unless the token
-    /// has been cancelled, in which case it is rolled back and <see cref="OperationCanceledException"/> is
-    /// thrown. Commit is non-cancellable; once it succeeds the value is returned even if cancellation
-    /// arrived in the meantime. A commit that throws leaves the outcome unknown, because the server may have
-    /// applied it, and becomes a <see cref="DataStoreUnavailableException"/> with
-    /// <see cref="DataStoreUnavailableException.OutcomeUnknown"/> set.</description></item>
+    /// <item><description>A <see cref="TransactionResult{T}.Commit"/> result is rolled back if the token
+    /// cancels before a worker starts the commit, including while it is queued, and
+    /// <see cref="OperationCanceledException"/> is thrown. Once started, commit is non-cancellable: success
+    /// returns the value even if cancellation arrived in the meantime. A commit that throws leaves the outcome
+    /// unknown, because the server may have applied it, and becomes a <see cref="DataStoreUnavailableException"/>
+    /// with <see cref="DataStoreUnavailableException.OutcomeUnknown"/> set.</description></item>
     /// </list>
     /// <para>
     /// After a non-default begin attempt, even one that throws, the runner tries to reset the open connection
@@ -432,7 +548,7 @@ internal sealed class SqlCommandRunner
         TransactionResult<T> result;
         try
         {
-            transaction = (SqlTransaction)await Connection.BeginTransactionAsync(level, Token);
+            transaction = await SqlTransactionWorker.RunAsync(() => Connection.BeginTransaction(level), Token);
             try
             {
                 result = await work(new SqlCommandRunner(Connection, transaction, _options, Token));
@@ -445,16 +561,16 @@ internal sealed class SqlCommandRunner
 
             if (result.Commits)
             {
-                if (Token.IsCancellationRequested)
+                // Cancellation can prevent a queued commit, but cannot abandon a started one.
+                var commit = SqlTransactionWorker.RunAsync(transaction.Commit, Token);
+                try
+                {
+                    await commit;
+                }
+                catch (Exception) when (commit.IsCanceled)
                 {
                     await RollbackQuietlyAsync(transaction);
                     throw new OperationCanceledException(Token);
-                }
-
-                try
-                {
-                    // Never cancelled: once sent, a commit's outcome must be learned, not abandoned.
-                    await transaction.CommitAsync(CancellationToken.None);
                 }
                 catch (Exception ex)
                 {
@@ -510,7 +626,7 @@ internal sealed class SqlCommandRunner
 
         try
         {
-            await transaction.RollbackAsync(CancellationToken.None);
+            await SqlTransactionWorker.RunAsync(transaction.Rollback, CancellationToken.None);
         }
         catch (Exception ex)
         {
@@ -522,7 +638,7 @@ internal sealed class SqlCommandRunner
     {
         try
         {
-            await transaction.DisposeAsync();
+            await SqlTransactionWorker.RunAsync(transaction.Dispose, CancellationToken.None);
         }
         catch (Exception ex)
         {
@@ -573,25 +689,7 @@ internal sealed class SqlCommandRunner
         }
     }
 
-    // Only the type name is reported: provider text can quote statements, object names or values.
-    private void ReportSuppressed(Exception ex)
-    {
-        var sink = _options.RollbackFailureSink;
-        if (sink is null)
-        {
-            return;
-        }
-
-        try
-        {
-            sink(ex.GetType().FullName ?? ex.GetType().Name);
-        }
-        catch (Exception)
-        {
-            // The sink is diagnostics only. Letting its failure escape would replace the primary failure,
-            // or turn a completed read or rollback into an error, so it is deliberately dropped.
-        }
-    }
+    private void ReportSuppressed(Exception ex) => SqlSession.ReportCleanupFailure(_options.RollbackFailureSink, ex);
 }
 
 /// <summary>
@@ -645,4 +743,131 @@ internal static class TransactionResult
     /// <param name="value">The value to return.</param>
     /// <returns>The rollback result.</returns>
     internal static TransactionResult<T> Rollback<T>(T value) => TransactionResult<T>.Rollback(value);
+}
+
+/// <summary>Runs SqlClient's synchronous transaction lifecycle operations off request threads.</summary>
+/// <remarks>
+/// SqlClient 5.2.3 inherits the ADO.NET async wrappers for these operations, which call the synchronous
+/// methods. The process-wide worker count scales with available CPUs, with at least four workers so even
+/// small hosts can make progress during I/O waits, and at most sixteen to cap dedicated threads on large hosts.
+/// Cancellation only affects items waiting to start. A worker claims an item and disposes its cancellation
+/// registration before invoking the provider; any exception then faults the task, even a cancellation exception.
+/// </remarks>
+internal static class SqlTransactionWorker
+{
+    /// <summary>The maximum number of transaction lifecycle operations executing at once.</summary>
+    internal static int WorkerCount { get; } = Math.Clamp(Environment.ProcessorCount, 4, 16);
+
+    private static readonly BlockingCollection<IWorkItem> Queue = new();
+
+    /// <summary>The number of items still in the queue, including cancelled items not yet dequeued.</summary>
+    internal static int QueuedCount => Queue.Count;
+
+    static SqlTransactionWorker()
+    {
+        for (var i = 0; i < WorkerCount; i++)
+        {
+            var thread = new Thread(Consume)
+            {
+                IsBackground = true,
+                Name = $"EpiInfo SQL transaction worker {i + 1}",
+            };
+
+            // Do not retain the first request's execution context on a process-lifetime thread.
+            thread.UnsafeStart();
+        }
+    }
+
+    /// <summary>Queues a synchronous operation and returns its result or failure.</summary>
+    /// <param name="operation">The operation to run on a dedicated worker.</param>
+    /// <param name="ct">Cancels only while the operation is waiting to start.</param>
+    internal static Task<T> RunAsync<T>(Func<T> operation, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(operation);
+        if (ct.IsCancellationRequested)
+        {
+            return Task.FromCanceled<T>(ct);
+        }
+
+        var item = new WorkItem<T>(operation, ct);
+        Queue.Add(item);
+        return item.Task;
+    }
+
+    /// <summary>Queues a synchronous operation that returns no value.</summary>
+    /// <param name="operation">The operation to run on a dedicated worker.</param>
+    /// <param name="ct">Cancels only while the operation is waiting to start.</param>
+    internal static Task RunAsync(Action operation, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(operation);
+        return RunAsync(() =>
+        {
+            operation();
+            return true;
+        }, ct);
+    }
+
+    private static void Consume()
+    {
+        while (true)
+        {
+            Queue.Take().Run();
+        }
+    }
+
+    private interface IWorkItem
+    {
+        void Run();
+    }
+
+    private sealed class WorkItem<T> : IWorkItem
+    {
+        private const int Queued = 0;
+        private const int Started = 1;
+        private const int Cancelled = 2;
+
+        private readonly TaskCompletionSource<T> _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private Func<T>? _operation;
+        private readonly CancellationToken _token;
+        private readonly CancellationTokenRegistration _registration;
+        private int _state = Queued;
+
+        internal WorkItem(Func<T> operation, CancellationToken token)
+        {
+            _operation = operation;
+            _token = token;
+            _registration = token.UnsafeRegister(static state => ((WorkItem<T>)state!).Cancel(), this);
+        }
+
+        internal Task<T> Task => _completion.Task;
+
+        private void Cancel()
+        {
+            if (Interlocked.CompareExchange(ref _state, Cancelled, Queued) == Queued)
+            {
+                // The queue may still hold the cancelled item, but not its connection or caller delegate.
+                _operation = null;
+                _completion.SetCanceled(_token);
+            }
+        }
+
+        public void Run()
+        {
+            var started = Interlocked.CompareExchange(ref _state, Started, Queued) == Queued;
+            _registration.Dispose();
+            if (!started)
+            {
+                return;
+            }
+
+            try
+            {
+                _completion.SetResult(_operation!());
+            }
+            catch (Exception ex)
+            {
+                _completion.SetException(ex);
+            }
+        }
+    }
 }

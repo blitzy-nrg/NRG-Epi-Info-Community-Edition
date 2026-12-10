@@ -1,8 +1,10 @@
+using System.Diagnostics;
 using System.Net;
 using System.Text.Json;
 using EpiInfo.Api.Endpoints;
 using EpiInfo.Api.Tests.Infrastructure;
 using Xunit;
+using Xunit.Abstractions;
 
 namespace EpiInfo.Api.Tests.Integration;
 
@@ -25,14 +27,22 @@ public sealed class HealthTests
     // Bounds host start and request together, so a hang fails this test instead of stalling the serial collection.
     private static readonly TimeSpan CallTimeout = TimeSpan.FromSeconds(60);
 
+    private const int RecoveryConnectTimeoutSeconds = 2;
+    private static readonly TimeSpan ProxyWatchdog = TimeSpan.FromSeconds(30);
+
+    private readonly IntegrationFixture _fixture;
+    private readonly ITestOutputHelper _output;
+
     /// <summary>
     /// Takes the collection fixture, whose initialisation has already proved the test database is the loaded
     /// <c>EpiRehearsal</c>; an unconfigured or unreachable database fails this class with a message naming
     /// <c>SQL_HOST</c>, never skips it.
     /// </summary>
-    public HealthTests(IntegrationFixture fixture)
+    public HealthTests(IntegrationFixture fixture, ITestOutputHelper output)
     {
         ArgumentNullException.ThrowIfNull(fixture);
+        _fixture = fixture;
+        _output = output;
     }
 
     [Fact]
@@ -73,6 +83,49 @@ public sealed class HealthTests
         Assert.False(response.Headers.Contains("Retry-After"), "A 503 must not set Retry-After.");
         Assert.DoesNotContain(marker, body, StringComparison.Ordinal);
         Assert.DoesNotContain("Server=", body, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task HealthAndCountRecoverOnTheirFirstRequestsAfterConnectivityReturns()
+    {
+        await using var proxy = new SqlProxy(_fixture.Database);
+        proxy.Freeze();
+        using var watchdog = new CancellationTokenSource(ProxyWatchdog);
+        await using var api = await ApiHost.StartAsync(new ApiHostOptions
+        {
+            Connection = ApiHostConnection.Explicit(
+                _fixture.Database.ProxiedConnectionString(proxy.Port, RecoveryConnectTimeoutSeconds, pooling: true)),
+        }, watchdog.Token);
+        var countPath = $"/api/forms/{_fixture.ViewIds["CaseReport"]}/records/count";
+
+        using var unhealthy = await api.Client.GetAsync(HealthPath, watchdog.Token);
+        using var unavailable = await api.Client.GetAsync(countPath, watchdog.Token);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, unhealthy.StatusCode);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, unavailable.StatusCode);
+
+        proxy.Resume();
+        var timer = Stopwatch.StartNew();
+        using var healthy = await api.Client.GetAsync(HealthPath, watchdog.Token);
+        using var available = await api.Client.GetAsync(countPath, watchdog.Token);
+        Assert.Equal(HttpStatusCode.OK, healthy.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, available.StatusCode);
+        _output.WriteLine($"Both first recovery requests completed in {timer.Elapsed.TotalSeconds:F2} s.");
+    }
+
+    [Fact]
+    public async Task HealthWithZeroConnectTimeoutStillReturnsUnhealthyPlainJson()
+    {
+        await using var proxy = new SqlProxy(_fixture.Database);
+        using var watchdog = new CancellationTokenSource(ProxyWatchdog);
+        await using var api = await ApiHost.StartAsync(new ApiHostOptions
+        {
+            Connection = ApiHostConnection.Explicit(_fixture.Database.ProxiedConnectionString(proxy.Port, 0)),
+        }, watchdog.Token);
+
+        using var response = await api.Client.GetAsync(HealthPath, watchdog.Token);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        Assert.Equal(JsonMediaType, response.Content.Headers.ContentType?.MediaType);
+        Assert.Equal("{\"status\":\"unhealthy\"}", await response.Content.ReadAsStringAsync(watchdog.Token));
     }
 
     private static void AssertStatusBody(string expectedStatus, string body)

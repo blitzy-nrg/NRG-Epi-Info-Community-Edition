@@ -38,6 +38,14 @@ public sealed class DataStoreOptions
     /// Null or blank when that setting is unset. The store is still constructed, and
     /// every call then throws <c>DataStoreUnavailableException</c> before any
     /// connection is attempted, so data endpoints and <c>/health</c> answer 503.
+    /// A zero <c>Connect Timeout</c> is rejected per call before opening. The positive
+    /// setting, or SqlClient's 15-second default, is capped at <see cref="CommandTimeoutSeconds"/>
+    /// because SqlClient also uses it for transaction lifecycle operations. The pool defaults to
+    /// <c>Pool Blocking Period=NeverBlock</c>, so cached failures do not delay recovery. The pool
+    /// attempts one new connection at a time. During an outage, queued requests wait their turn
+    /// and can wait a multiple of the effective connect timeout. Outage failures still surface as
+    /// <c>DataStoreUnavailableException</c> (503). For fast failure from the cache, explicitly set
+    /// <c>Pool Blocking Period=AlwaysBlock</c>; the store preserves explicit settings.
     /// The value carries credentials: it is never logged, never placed in an exception
     /// message and never returned by <see cref="object.ToString"/>.
     /// </remarks>
@@ -72,16 +80,23 @@ public sealed class DataStoreOptions
     public Action<WriteAudit>? AuditSink { get; init; }
 
     /// <summary>
-    /// Receives the full type name of an exception thrown by a transaction rollback
-    /// (or by disposing the transaction), which the store suppresses so that the
-    /// primary failure propagates.
+    /// Receives the type name of an exception thrown during transaction rollback,
+    /// transaction cleanup or connection release. The store suppresses these failures
+    /// to preserve the primary failure or result.
     /// </summary>
     /// <remarks>
-    /// Only <c>exception.GetType().FullName</c> is passed, never a message: a provider
-    /// message can quote SQL text, object names or values. An exception thrown by the
-    /// sink is swallowed. Null means the suppressed failure is not reported.
+    /// Only the exception type is passed (its full name when available), never a message:
+    /// a provider message can quote SQL text, object names or values. An exception thrown
+    /// by the sink is swallowed. Null means the suppressed failure is not reported.
     /// </remarks>
     public Action<string>? RollbackFailureSink { get; init; }
+
+    /// <summary>Test seam: called immediately before disposing the SQL connection. Null in production.</summary>
+    /// <remarks>
+    /// Only tests set it, through <c>InternalsVisibleTo</c>, to force a release failure. The store still
+    /// disposes the connection and reports the exception type to <see cref="RollbackFailureSink"/>.
+    /// </remarks>
+    internal Action? ConnectionReleaseObserver { get; init; }
 
     /// <summary>
     /// Test seam: called immediately before each INSERT or UPDATE statement of a write

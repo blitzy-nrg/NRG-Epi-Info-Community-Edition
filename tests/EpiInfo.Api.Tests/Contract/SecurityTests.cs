@@ -6,10 +6,14 @@ using System.Text.Json;
 using EpiInfo.Api.Errors;
 using EpiInfo.Api.Hosting;
 using EpiInfo.Api.Tests.Infrastructure;
+using EpiInfo.Data;
+using EpiInfo.Data.Sql;
 using EpiInfo.Domain;
+using EpiInfo.Domain.Exceptions;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -23,8 +27,8 @@ namespace EpiInfo.Api.Tests.Contract;
 /// entry, in the Production and the Development environment alike; no API settings file holds a connection string.
 /// </summary>
 /// <remarks>
-/// No test needs a database. The only SQL connection attempted is the deliberate one to the closed port
-/// <c>127.0.0.1,1</c>, whose credential is a run-time marker, so the class carries no Integration trait.
+/// No test needs a database. All SQL connection attempts target the closed port <c>127.0.0.1,1</c> with
+/// run-time credential markers, so the class carries no Integration trait.
 /// </remarks>
 public sealed class SecurityTests
 {
@@ -523,6 +527,80 @@ public sealed class SecurityTests
 
         await host.DisposeAsync();
         probe.AssertNothingLeaked(host.Logs);
+    }
+
+    [Fact(Timeout = 60000)]
+    public async Task PingAsync_preserves_the_provider_exception_as_the_cause()
+    {
+        var marker = Guid.NewGuid().ToString("N");
+        var connectionString = TestDatabase.ClosedPortConnectionString(marker);
+        var store = new SqlServerDataStore(new DataStoreOptions { ConnectionString = connectionString });
+
+        var unavailable = await CaptureAsync<DataStoreUnavailableException>(() => store.PingAsync(CancellationToken.None));
+
+        Assert.IsType<SqlException>(unavailable.InnerException);
+        Assert.False(unavailable.Message.Contains(connectionString, StringComparison.Ordinal),
+            "The classified failure contains the connection string.");
+        Assert.False(unavailable.Message.Contains(marker, StringComparison.Ordinal),
+            "The classified failure contains the credential marker.");
+    }
+
+    [Fact(Timeout = 60000)]
+    public async Task Classify_wraps_a_refused_connection_raised_while_opening()
+    {
+        var marker = Guid.NewGuid().ToString("N");
+        await using var connection = new SqlConnection(TestDatabase.ClosedPortConnectionString(marker));
+
+        var refused = await CaptureAsync<SqlException>(() => connection.OpenAsync(CancellationToken.None));
+
+        // The number itself is platform-dependent, so only the rule's verdict is asserted.
+        Assert.True(SqlFailureClassifier.IsUnavailable(refused.Number, refused.Class, duringOpen: true));
+        var unavailable = Assert.IsType<DataStoreUnavailableException>(SqlFailureClassifier.Classify(refused, duringOpen: true));
+        Assert.True(ReferenceEquals(refused, unavailable.InnerException),
+            "The classified failure does not preserve the original cause.");
+        Assert.False(unavailable.OutcomeUnknown);
+    }
+
+    [Theory(Timeout = 60000)]
+    [InlineData(0)]
+    [InlineData(2)]
+    public async Task Sql_error_facts_capture_the_provider_numbers_at_any_chain_depth(int wrapperCount)
+    {
+        var marker = Guid.NewGuid().ToString("N");
+        await using var connection = new SqlConnection(TestDatabase.ClosedPortConnectionString(marker));
+        var refused = await CaptureAsync<SqlException>(() => connection.OpenAsync(CancellationToken.None));
+        Exception failure = refused;
+        for (var index = 0; index < wrapperCount; index++)
+        {
+            failure = new InvalidOperationException(null, failure);
+        }
+
+        Assert.Equal(new SqlErrorFacts(refused.Number, refused.Class), SqlErrorFacts.FromException(failure));
+    }
+
+    // An unexpected outcome fails with type names only, even when provider text arrives wrapped.
+    private static async Task<T> CaptureAsync<T>(Func<Task> call)
+        where T : Exception
+    {
+        Exception? raised = null;
+        try
+        {
+            await call();
+        }
+        catch (Exception ex)
+        {
+            raised = ex;
+        }
+
+        if (raised is T expected && raised.GetType() == typeof(T))
+        {
+            return expected;
+        }
+
+        Assert.Fail(raised is null
+            ? $"Expected {typeof(T).FullName}, but the call completed."
+            : $"Expected {typeof(T).FullName}, but {raised.GetType().FullName} was thrown.");
+        throw new System.Diagnostics.UnreachableException();
     }
 
     // A failure entry proves the failure path wrote to the capture, so the leak check reads real entries.

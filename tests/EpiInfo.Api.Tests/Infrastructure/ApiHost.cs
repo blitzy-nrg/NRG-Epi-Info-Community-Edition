@@ -148,6 +148,8 @@ public sealed class ApiHostOptions
 /// No in-memory test server is used: requests cross a real socket, so the 1 MB body cap, routing's 413 and 415, and
 /// the loopback binding are the production ones. The content root is <c>src/EpiInfo.Api</c>, so the committed
 /// <c>appsettings.json</c>, with its logging levels and JSON console formatter, is loaded as in production.
+/// The host masks the command timeout from JSON and the environment to exercise the code default unless a test
+/// supplies an override in <see cref="ApiHostOptions.Settings"/>.
 /// </para>
 /// <para>
 /// Each host has its own port and <see cref="LogCapture"/>, and the class keeps no static state, so hosts run in
@@ -158,6 +160,7 @@ public sealed class ApiHost : IAsyncDisposable
 {
     private const string DynamicLoopbackUrl = "http://127.0.0.1:0";
     private const string ConnectionStringKey = "ConnectionStrings:EpiInfo";
+    private const string CommandTimeoutKey = "Database:CommandTimeoutSeconds";
     private const string ClientDistPathKey = "Client:DistPath";
     private const string StopFailureKey = "ApiHost.StopFailure";
     private const string DisposeFailureKey = "ApiHost.DisposeFailure";
@@ -325,6 +328,9 @@ public sealed class ApiHost : IAsyncDisposable
 
             // An empty value masks an ambient ConnectionStrings__EpiInfo; the API treats a blank string as missing.
             [ConnectionStringKey] = options.Connection.Resolve() ?? string.Empty,
+
+            // A null value masks JSON and ambient timeout settings, so the API uses its code default.
+            [CommandTimeoutKey] = null,
 
             // A directory that never exists, so no test serves a web/dist left by a client build.
             [ClientDistPathKey] = Path.Combine(Path.GetTempPath(), "epiinfo-api-host", Guid.NewGuid().ToString("N"), "dist"),
