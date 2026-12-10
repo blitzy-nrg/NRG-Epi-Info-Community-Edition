@@ -109,9 +109,9 @@ function p0Step(title, body) {
 
 /* --------------------------------------------------------------------------------- Definitions */
 
-/** The client's `<label>` text: the prompt, or the field name when the prompt is null. */
+/** The client's `<label>` text: the prompt, or the field name when the prompt is null or blank. */
 function labelOf(field) {
-  return field.prompt ?? field.name;
+  return field.prompt !== null && field.prompt.trim() !== '' ? field.prompt : field.name;
 }
 
 function allFields(definition) {

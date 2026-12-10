@@ -14,9 +14,11 @@ import { UnsupportedPlaceholder } from './controls/UnsupportedPlaceholder';
 
 export type FieldControlProps = {
   field: FieldDef;
+  prompt: string;
   inputId: string;
   draft: FieldDraft;
   disabled: boolean;
+  required: boolean;
   invalid: boolean;
   describedBy: string | undefined;
   onChange: (draft: FieldDraft) => void;
@@ -29,24 +31,36 @@ export type FieldControlProps = {
   onControlClick?: (draft: FieldDraft, fromControlItself: boolean) => void;
 };
 
-export type StaticFieldProps = { field: FieldDef };
-export type GroupHeadingProps = { field: FieldDef; headingId: string };
+export type StaticFieldProps = { field: FieldDef; prompt: string };
+export type GroupHeadingProps = { field: FieldDef; prompt: string; headingId: string };
 export type FieldRenderer =
-  | { kind: 'input'; labelling: 'label' | 'legend'; Control: ComponentType<FieldControlProps> }
+  | {
+      kind: 'input';
+      labelling: 'label' | 'legend';
+      /** True when the role exposes no required state in the accessibility tree and FieldView describes it in text. */
+      describesRequired: boolean;
+      Control: ComponentType<FieldControlProps>;
+    }
   | { kind: 'label'; Component: ComponentType<StaticFieldProps> }
   | { kind: 'group'; Heading: ComponentType<GroupHeadingProps> }
   | { kind: 'unsupported'; Component: ComponentType<StaticFieldProps> };
 
 const labelRenderer: FieldRenderer = { kind: 'label', Component: LabelText };
 const groupRenderer: FieldRenderer = { kind: 'group', Heading: GroupHeading };
-const textRenderer: FieldRenderer = { kind: 'input', labelling: 'label', Control: TextInput };
-const multilineRenderer: FieldRenderer = { kind: 'input', labelling: 'label', Control: TextArea };
-const numberRenderer: FieldRenderer = { kind: 'input', labelling: 'label', Control: NumberInput };
-const dateRenderer: FieldRenderer = { kind: 'input', labelling: 'label', Control: DateInput };
-const checkboxRenderer: FieldRenderer = { kind: 'input', labelling: 'label', Control: CheckboxInput };
-const optionRenderer: FieldRenderer = { kind: 'input', labelling: 'legend', Control: RadioGroup };
-const legalValuesRenderer: FieldRenderer = { kind: 'input', labelling: 'label', Control: SelectInput };
+const textRenderer: FieldRenderer = { kind: 'input', labelling: 'label', describesRequired: false, Control: TextInput };
+const multilineRenderer: FieldRenderer = { kind: 'input', labelling: 'label', describesRequired: false, Control: TextArea };
+const numberRenderer: FieldRenderer = { kind: 'input', labelling: 'label', describesRequired: false, Control: NumberInput };
+const dateRenderer: FieldRenderer = { kind: 'input', labelling: 'label', describesRequired: true, Control: DateInput };
+const checkboxRenderer: FieldRenderer = { kind: 'input', labelling: 'label', describesRequired: true, Control: CheckboxInput };
+const optionRenderer: FieldRenderer = { kind: 'input', labelling: 'legend', describesRequired: true, Control: RadioGroup };
+const legalValuesRenderer: FieldRenderer = { kind: 'input', labelling: 'label', describesRequired: true, Control: SelectInput };
 const unsupportedRenderer: FieldRenderer = { kind: 'unsupported', Component: UnsupportedPlaceholder };
+
+/** The display prompt, kept verbatim unless it has no meaningful text. */
+export function fieldPrompt(field: Pick<FieldDef, 'name' | 'prompt'>): string {
+  const { name, prompt } = field;
+  return prompt !== null && prompt.trim() !== '' ? prompt : name;
+}
 
 export function fieldRenderer(field: FieldDef): FieldRenderer {
   switch (field.fieldType) {

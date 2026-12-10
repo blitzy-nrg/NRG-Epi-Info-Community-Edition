@@ -382,11 +382,29 @@ button,
   overflow-wrap: anywhere;
 }
 
+.field--required .field-label::after {
+  content: " (required)";
+  content: " (required)" / "";
+  font-weight: normal;
+  color: var(--color-text-muted);
+}
+
 .field-error {
   margin: 0;
   color: var(--color-danger);
   font-size: var(--font-size-sm);
   overflow-wrap: anywhere;
+}
+
+.field-errors {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.field-errors:empty {
+  position: absolute;
 }
 
 .group-section {

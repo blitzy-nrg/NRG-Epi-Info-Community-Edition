@@ -1,45 +1,46 @@
 # Parity notes: Data Entry web application
 
-This file records the parity evidence for the Data Entry web application (`EpiInfo.Web.sln` and `web/`) against the legacy Windows Forms Enter module: environment drift, substituted legacy paths, seeded-schema findings, legacy defects kept, forced deviations, behaviours not carried, and every unmet item. It starts with the findings the plan verified from the seed scripts and the legacy source at commit `0b3ff56`, and the executing run completes it with outcomes. Every outcome the run has not yet produced reads `Pending: recorded by the run.`, followed where useful by the command or test that produces it. In Gaps, a failing P0 criterion has the status `failing`, never skipped or hidden; an unmet P1 or P2 item has `skipped`, `not delivered` or `not verified`, and `not verified` also marks a P0 constraint check that cannot run as written (G-03).
+This file records the parity evidence for the Data Entry web application (`EpiInfo.Web.sln` and `web/`) against the legacy Windows Forms Enter module: environment drift, substituted legacy paths, seeded-schema findings, legacy defects kept, forced deviations, behaviours not carried, and every unmet item. It combines findings from the seed scripts and legacy source at `0b3ff56` with verification outcomes. In Gaps, a failing P0 criterion has the status `failing`, never skipped or hidden; an unmet P1 or P2 item has `skipped`, `not delivered` or `not verified`, and `not verified` also marks a P0 constraint check that cannot run as written (G-03).
 
 ## Environment
 
 | Item | Value | Source |
 |---|---|---|
-| .NET SDK | Pending: recorded by the run. | `dotnet --version`. `global.json` pins `10.0.400` with `rollForward` `latestPatch`, which accepts any patch of the 10.0.4xx band and no other band |
-| Node.js | Pending: recorded by the run. | `node --version`. `web/package.json` declares `engines` `>=22 <23` |
-| `EpiRehearsal` collation | Pending: recorded by the run. | `SELECT DATABASEPROPERTYEX('EpiRehearsal', 'Collation')`. `testdata/sql/00_create_database.sql` sets no `COLLATE`, so the server default decides whether `RECSTATUS` and `RecStatus` name one column; the code uses catalog spellings either way |
-| `99_verify` gate | Pending: recorded by the run. | The gate of AAP 0.10.2: "9 checks, 0 failing", or the failing rows. It is valid only directly after a load, because test records raise the seeded totals it checks (C-34) |
+| .NET SDK | `10.0.405` | `dotnet --version`. `global.json` pins `10.0.400` with `rollForward` `latestPatch` |
+| Node.js | `v22.23.5` | `node --version`. `web/package.json` declares `engines` `>=22 <23` |
+| `EpiRehearsal` collation | `SQL_Latin1_General_CP1_CI_AS` | `SELECT DATABASEPROPERTYEX('EpiRehearsal', 'Collation')`. `RECSTATUS` and `RecStatus` name the same column in this case-insensitive database; the code uses catalog spellings either way |
+| `99_verify` gate | `9 checks, 0 failing` (exit 0) | The AAP 0.10.2 gate passed directly after the fresh load (loader exit 0) and again at 04:26:36 UTC on 2026-12-10, before the test writers. Test records raise the seeded totals it checks (C-34) |
+
+Routine verification: from a fresh archive of HEAD `dee8b7f220e2d01c390de6de6a31869fc13e4374`, `dotnet build EpiInfo.Web.sln` exited 0 (0 warnings, 0 errors) and, in `web/`, `npm ci` exited 0, `npx tsc --noEmit -p tsconfig.json` exited 0 with no diagnostics and `npm run build` exited 0; at that HEAD, in-tree `dotnet test EpiInfo.Web.sln` exited 0 (`EpiInfo.Domain.Tests` 1005, `EpiInfo.Data.Tests` 231, `EpiInfo.CheckCode.Tests` 1327, `EpiInfo.Api.Tests` 526 passed; 0 failed and 0 skipped in each); in `web/`, `npm run lint`, `npm run build` and `npm test` each exited 0 (425 client tests passed), and `npm run e2e`, starting its own API on a free loopback port against a freshly loaded `EpiRehearsal`, exited 0 with 1 test passed: `P0 SC-2: passed`, `P1 SC-10: field event effect: passed`, `P1 SC-12c: 360 px layout: passed`; the P2 image built from `git archive` of that HEAD served `/health`, `/api/forms`, `/api/forms/1` and `/` with 200; the AAP 0.9.4 scan script, run from the repository root over the final tree, printed `secret scan: no findings`, `secret scan, README.md: no findings` and `DDL scan: no findings` and exited 0.
 
 ## Legacy reference paths
 
 | Requested path | Used path | Note |
 |---|---|---|
 | `grammar/EpiInfo.Enter.Grammar.grm` | `Epi.Core.EnterInterpreter/grammar/EpiInfo.Enter.Grammar.grm` | The request's path is relative to the interpreter project; no root `grammar/` exists, and the used file is tracked at `0b3ff56`. The compiled tables `Epi.Core.EnterInterpreter/grammar/EpiInfo.Enter.Grammar.cgt` and `Epi.Core/Resources/EpiInfo.Enter.Grammar.cgt` are neither read nor reused |
-| Every other path listed in AAP 0.2.1 | Pending: recorded by the run. | From `git ls-files` with the AAP 0.2.1 selectors. Planning counts: `Epi.Core/Services/Fields/*` 70, `Epi.Data.SqlServer` 26, `Epi.Enter.CheckCodeEngine` 9, `Epi.Core.EnterInterpreter/Rules/*` 112 (54 under `Functions/`), `Epi.Windows` 159. Each missing path is listed here with its substitute |
+| Every other path listed in AAP 0.2.1 | As listed; no other missing path | `git ls-files` matched all planning counts: `Canvas*.cs` 3, `GuiMediator*.cs` 6, `Controls/*.cs` 6, `Query*.cs` 2, `Table*.cs` 2, `Epi.Core/Services/Fields/*` 70, `Epi.Data.SqlServer` 26, `Epi.Enter.CheckCodeEngine` 9, `Epi.Core.EnterInterpreter/Rules/*` 112 (54 under `Functions/`), `Epi.Windows` 159, and one match for each individually named path |
 
 ## Repository layout
 
-- **`Tests/` versus `tests/`.** Legacy `Tests/` tracks `Tests/CreateMapImage.cs`, `Tests/Properties/AssemblyInfo.cs`, `Tests/Tests.csproj` and `Tests/packages.config`. New content lives only in `tests/EpiInfo.*.Tests/`, no new file name matches a `Tests/` file ignoring case, and no `Directory.Build.*` is created under `tests/`, because on a case-insensitive file system `Tests/Tests.csproj` would import it. Result: Pending: recorded by the run. After staging, `git ls-files -- 'Tests/EpiInfo*'` must be empty and `git ls-files -- 'tests/EpiInfo*'` must list the new files; any index repair is recorded here.
-- **`docs/`.** It holds three legacy files: `docs/Home.md`, `docs/Home_EI7Grid.png` and `docs/Rates.docx`. The two new files, this one and `docs/parity-matrix.md`, are added beside them, and the legacy files are not modified (C-25).
-- **`src/` and `web/`.** Neither held a tracked file at `0b3ff56`. The run's re-check: Pending: recorded by the run.
+- **`Tests/` versus `tests/`.** Legacy `Tests/` tracks `Tests/CreateMapImage.cs`, `Tests/Properties/AssemblyInfo.cs`, `Tests/Tests.csproj` and `Tests/packages.config`. `git ls-files -- 'Tests/EpiInfo*'` returned zero paths and `git ls-files -- 'tests/EpiInfo*'` returned 54. No case-insensitive filename collision or tracked `Directory.Build.*` under `tests/` was found; no index repair was needed.
+- **`docs/`.** `docs/Home.md`, `docs/Home_EI7Grid.png` and `docs/Rates.docx` predate the two parity documents and show no index or working-tree diff from `0b3ff56a` (C-25).
+- **`src/` and `web/`.** `git ls-tree -r --name-only 0b3ff56a -- src web docs` lists only the three legacy `docs/` files. This check was reconstructed from history; it is not a contemporaneous baseline or write log.
 
 ## Assumptions
 
-Assumptions of AAP 0.7.2 that held as planned: Pending: recorded by the run.
+Assumptions of AAP 0.7.2 that held: both forms loaded (`99_verify`: 9/9); records follow `UniqueKey` order and active/all counts matched direct SQL (`NavigationAndSearchTests`); the field-event scenarios use the subset (19/19 passed), both stored programs are in `metaViews.CheckCode`, and the diagnostics check reported only the planned FoodHistory entries; omitting the soft-delete page rewrite left page rows unchanged for both forms (`StoredDataContractTests`); legacy paths matched the selectors after the grammar substitution; `Tests/` and `tests/` did not collide (0 uppercase and 54 lowercase new paths, solution build passed); no seeded relate fields (`FieldTypeId` 20: 0); seeded `FKEY`s were all NULL (0 non-null per form); no Enter caller was outside `Epi Info 7.sln` (two additional menu entries inside `Epi.Core`, see Legacy callers of Enter); and `RECSTATUS` and `RecStatus` resolve to the same column (live `SQL_Latin1_General_CP1_CI_AS`).
 
 | Assumption | Evidence | Result | Action |
 |---|---|---|---|
-| The supported types cover both forms | `Comment Legal` (18 CaseReport fields), `Yes/No` (7 FoodHistory fields) and `Command Button` (FoodHistory `GetCoordinates`) are seeded [testdata/sql/03_forms.sql:174-332] | Does not hold | Mapped by the rule order of AAP 0.7.3: `Comment Legal` becomes `text` by the column rule (C-20); `Yes/No` and `Command Button` become `unsupported`. Live confirmation by `tests/EpiInfo.Api.Tests/Integration/MetadataReaderTests.cs`: Pending: recorded by the run. |
-| The 43 and 74 totals count every `metaFields` row | CaseReport has 64 `metaFields` rows and FoodHistory 91, each including 3 system rows [testdata/sql/03_forms.sql:174-332] | Does not hold | 43 and 74 are the column-backed fields (C-24); the reconciliation is under Seeded schema |
-| Option and legal-value lists come from the metadata and `metaFields.SourceTableName` | No `Option` field is seeded; every seeded `Legal Values` field names `SourceTableName` and `TextColumnName` | Partly holds (C-26) | Legal values come from `SourceTableName`.`TextColumnName`; option lists come from `metaFields.List` |
+| The supported types cover both forms | `MetadataReaderTests.SeededCommentLegalYesNoAndCommandButtonFieldsMapAsSpecified` passed against the live database: 18 CaseReport `Comment Legal` fields, 7 FoodHistory `Yes/No` fields and FoodHistory `GetCoordinates` | Does not hold | AAP 0.7.3 maps `Comment Legal` to `text` by the column rule, without an option list (C-20); `Yes/No` and `Command Button` map to `unsupported` |
+| The 43 and 74 totals count every `metaFields` row | Live SQL found 64 CaseReport rows and 91 FoodHistory rows; `MetadataReaderTests` found three system rows in each form | Does not hold | 43 and 74 are the column-backed fields (C-24); see Seeded schema |
+| Option and legal-value lists come from the metadata and `metaFields.SourceTableName` | No `Option` field is seeded. `MetadataReaderTests.OptionListsComeFromTheirMetadataSources` passed for both forms; `FormDefinitionBuilderTests.OptionListIsSplitUpToTheDoubleBarWithZeroBasedIntegerValues` passed with synthetic options | Partly holds (C-26) | The three seeded legal-value lists read `SourceTableName`.`TextColumnName`; option lists come from `metaFields.List` |
 | Click is raised for the controls the request lists | Legacy `ClickFieldHandler` and `FieldChangeHandler` [Epi.Windows.Enter/PresentationLogic/GuiMediator.Event.Handlers.cs:453-509, 603-629] | Partly holds (C-32) | The same controls raise Click, but a legacy legal-values Click follows a validated selection change, not a mouse click; recorded under Deviations |
-
-The run adds a row for every other assumption whose check fails.
+| `src/`, `web/` and `docs/` hold no legacy content | `git ls-tree -r --name-only 0b3ff56a -- src web docs` lists no files under `src/` or `web/`, but lists `docs/Home.md`, `docs/Home_EI7Grid.png` and `docs/Rates.docx` | Partly holds (C-25) | Both parity documents were added beside the three legacy files; `git diff --stat 0b3ff56a` for those files was empty. See Repository layout |
 
 ## Seeded schema
 
-- **Check-code column (C-01).** `metaViews.CheckCode` (`ntext NULL`) exists in the seeded schema [testdata/sql/01_metadata_schema.sql:90], and the active SQL Server creator defines it [Epi.Core/Data/Services/MetadataDbProvider.cs:9395-9406]. The dormant `MetadataTableScript.sql` omits it. Column name found in the live database: Pending: recorded by the run.
+- **Check-code column (C-01).** `metaViews.CheckCode` (`ntext NULL`) exists in the seeded schema [testdata/sql/01_metadata_schema.sql:90], and the active SQL Server creator defines it [Epi.Core/Data/Services/MetadataDbProvider.cs:9395-9406]. The dormant `MetadataTableScript.sql` omits it. Live SQL found `CheckCode` (`ntext NULL`) and a nonblank program for each form.
 - **`DataTableName` (C-23).** Every seeded `metaFields.DataTableName` holds the base-table name (`CaseReport` on all 64 CaseReport rows, `FoodHistory` on all 91 FoodHistory rows). Page tables are therefore located as `metaViews.Name` + `PageId` and resolved in `sys.tables`: `CaseReport1`, `FoodHistory2` and `FoodHistory3` [testdata/sql/05_data_tables.sql:16, 74, 123].
 - **Field totals (C-24).** The system rows are `UniqueKey`, `RecStatus` and `GlobalRecordId`, which have no `PageId`; no `ForeignKey` row is seeded. CaseReport rows are [testdata/sql/03_forms.sql:174-239] and FoodHistory rows [testdata/sql/03_forms.sql:240-332].
 
@@ -53,19 +54,19 @@ The run adds a row for every other assumption whose check fails.
 | CaseReport | Text 16, Comment Legal 18, Date 4, Number 2, Phone Number 3 |
 | FoodHistory | Checkbox 40, Date 7, Legal Values 3, Multiline 2, Number 6, Phone Number 1, Text 8, Yes/No 7 |
 
-Live confirmation of the totals by `tests/EpiInfo.Api.Tests/Integration/MetadataReaderTests.cs`: Pending: recorded by the run.
+`MetadataReaderTests.PagesListEveryMetaFieldsRowOfTheirPageInTabIndexOrder` and `ColumnBackedAndDataFieldTotalsMatchSc8` passed for both forms against live SQL: CaseReport 61 page rows, 43 column-backed, 43 data fields; FoodHistory 55 + 33 page rows, 74 column-backed, 67 data fields.
 
 - **Column capacity (C-30).** CaseReport `PhoneNumber` has no metadata `MaxLength` [testdata/sql/03_forms.sql:181] and an `nvarchar(20)` column [testdata/sql/05_data_tables.sql:20], so its effective `maxLength` is 20. The only seeded metadata `MaxLength` above 0 is CaseReport `Zip` (5) [testdata/sql/03_forms.sql:188].
 - **Case-insensitive resolution.** The legal-values `TextColumnName` `LooseStoolsPerDay` [testdata/sql/03_forms.sql:284] resolves to the code-table column `loosestoolsperday` [testdata/sql/04_code_tables.sql:44]. The other two FoodHistory legal-values fields match their code tables ordinally. The `Comment Legal` code tables, whose metadata spellings differ from the catalog by case (for example `codeSex` and `codesex`), are never read, because those fields carry no option list (C-20).
-- **Physical objects.** The seed defines every base and page table [testdata/sql/05_data_tables.sql:5-153]. In the seed scripts each column-backed field has a column of its exact spelling and of the type the mapping table gives (Text `nvarchar(4000)`, Phone Number `nvarchar(20)`, Legal Values and Comment Legal `nvarchar(255)`, Multiline `ntext`, Number `float`, Date `datetime`, Checkbox `bit`, Yes/No `tinyint`), and each page table holds only its fields' columns plus `GlobalRecordId`. Seeded column types that differ from the mapping table, metadata names with no physical object, and ambiguous case-insensitive matches in the live database: Pending: recorded by the run.
+- **Physical objects.** The live `sys.tables` and `sys.columns` matched both base tables, all three page tables, the expected column types and capacities, and the named code-table objects. The only page fields without columns were the 18 CaseReport and 14 FoodHistory non-data rows listed above, including `GetCoordinates`. There were no case-insensitive table or column ambiguities. `MetadataReaderTests.WritesSeededSchemaNotes` reported the expected `DataTableName` differences (C-23), with no unexpected missing physical object or type drift.
 - **Required and read-only flags.** No seeded field sets `IsRequired` (C-28) or `IsEncrypted`. The read-only fields are CaseReport `StateIDNumber`, `CDCIDNumber` and `ReportedToCDCDate`, and FoodHistory `OnsetWeek`, which the FoodHistory `OnsetDate` After block assigns (see Deviations, C-17).
 - **Patterns and bounds (C-37).**
   - Seeded patterns: `MM-DD-YYYY` on every date field (4 CaseReport, 7 FoodHistory); `###` on CaseReport `Age` and `AntibioticUseDays`; `###.#` on FoodHistory `FeverTemp`; `###-###-####` on the three CaseReport phone fields `PhoneNumber`, `PhysicianPhone` and `PersonCompletingFormPhone`.
   - Seeded bounds, all two-sided: CaseReport `Age` 0 to 120 and three dates (`OnsetDate`, `DiagnosisDate`, `ReportDate`) from `01-01-1900`; FoodHistory `FeverTemp` 80 to 110 and six dates from `01-15-2011`. Every date bound is written in the field's `MM-DD-YYYY` pattern.
-  - Date bounds that do not parse, and patterns that are not enforced: Pending: recorded by the run. None is expected.
+  - Live SQL found no unparseable date bounds. `MetadataReaderTests.WritesSeededSchemaNotes` reported no unenforced seeded patterns.
   - A date pattern with a zone specifier (`z`, `zz`, `zzz`) or the standard format `U` formats range-message bounds using the API host's time zone, as legacy `DateField.GetRange` uses the workstation's [Epi.Core/Services/Fields/DateField.cs:329-346]. The browser cannot know the host's time zone, so it leaves that range check to the server and displays the server's message. No seeded pattern uses these formats. Proved by `RecordValidatorTests.DateRangeFailureFormatsBoundsUsingTheHostTimeZone` and the `validateField: date range` tests in `web/src/validation/validateField.test.ts`.
-- **`FKEY`.** The seed inserts write NULL [testdata/sql/06_sample_records.sql:5-7; testdata/sql/07_synthetic_records.sql:4-6]. Live count of non-null `FKEY` per form: Pending: recorded by the run.
-- **`char`/`varchar` columns, and number columns that are not `float`.** None in the seed scripts. Live check: Pending: recorded by the run.
+- **`FKEY`.** The seed inserts write NULL [testdata/sql/06_sample_records.sql:5-7; testdata/sql/07_synthetic_records.sql:4-6]. Live SQL and `MetadataReaderTests.SeededForeignKeysAreNull` found zero non-null `FKEY` values on each form.
+- **`char`/`varchar` columns, and number columns that are not `float`.** Live SQL found zero of either in the three page tables.
 
 ## Field types
 
@@ -89,7 +90,7 @@ Live confirmation of the totals by `tests/EpiInfo.Api.Tests/Integration/Metadata
 
 - No `Option` field is seeded.
 - **List sources (C-26).** Option lists come from `metaFields.List`. Legal values come from `SourceTableName`.`TextColumnName`, keeping the first occurrence of each value, with `ORDER BY` only when `Sort` = 1. Every seeded `Legal Values` and `Comment Legal` field has `Sort` = 0, so the order is unspecified in both legacy and the new application.
-- Live name list from `tests/EpiInfo.Api.Tests/Integration/MetadataReaderTests.cs`: Pending: recorded by the run.
+- `MetadataReaderTests.FieldTypesFollowTheMappingRules` confirmed the 12 non-system `metaFieldTypes` names and mappings in the table against both live forms. The live `metaFields`/`metaFieldTypes` join also returned `UniqueKey`, `RecStatus` and `GlobalRecordId` once per form.
 
 ## Legacy defects
 
@@ -100,7 +101,7 @@ The three scenarios flagged `legacyDefect: true` in `testdata/scenarios/check_co
 | LY-02 | CaseReport `Sex.After` | Given `Sex` "2" and `Pregnant` "1", `Pregnant` is disabled and cleared | The check code enables `Pregnant` only when `Sex = "1"`, but code 1 is Male, so females get `Pregnant` disabled and cleared (`testdata/README.md` finding 1) | Passed: `CheckCodeScenarioTests.FieldEventScenario(scenarioId: "LY-02")`, asserting the legacy behaviour as written |
 | LY-03 | CaseReport `LastName.Before` | Given `Sex` "2" and `Pregnant` "2", `Pregnant` is disabled and cleared | The same rule as LY-02, repeated in the `LastName` Before block (`testdata/README.md` finding 1) | Passed: `CheckCodeScenarioTests.FieldEventScenario(scenarioId: "LY-03")`, asserting the legacy behaviour as written |
 | EC-AGE-03 | FoodHistory `DOB.After` | Given `DOB` 2000-02-29 and `DateofInterview` 2011-02-28, `ASSIGN AGE = YEARS(DOB, DateofInterview)` gives `Age` 11 | `YEARS` converts the elapsed days into a year count from year 1 (`new DateTime((later - earlier).Ticks).Year - 1` [Epi.Core.EnterInterpreter/Rules/Functions/Rule_Years.cs:46-72]), not a birthday age, which would be 10 (`testdata/README.md` finding 2) | Passed: `CheckCodeScenarioTests.FieldEventScenario(scenarioId: "EC-AGE-03")`, asserting the legacy behaviour as written |
-| C-35 (no scenario id) | Any date field with one bound | `DateField.IsInRange` takes the missing bound as `DateTime.MinValue`, so a lower-only date bound rejects every date [Epi.Core/Services/Fields/DateField.cs:112-142] | A bound on one side should leave the other side open. The behaviour is kept because validation is preserved, and no seeded date has a one-sided bound | Pending: recorded by the run. (`tests/EpiInfo.Domain.Tests/Validation/RecordValidatorTests.cs`) |
+| C-35 (no scenario id) | Any date field with one bound | `DateField.IsInRange` takes the missing bound as `DateTime.MinValue`, so a lower-only date bound rejects every date [Epi.Core/Services/Fields/DateField.cs:112-142]. Legacy also skips the check when both bounds have zero ticks, which an explicit `01-01-0001` bound gives; the new code checks that bound (see Deviations, C-35 explicit 0001-01-01 bound) | A bound on one side should leave the other side open. The behaviour is kept because validation is preserved, and no seeded date has a one-sided bound | Passed: both lower-only `OnsetDate` cases (2011-06-01 and 2030-01-01, under the `2011-01-15` lower bound) in `RecordValidatorTests.FailingValueReportsExactlyItsMessagesInCheckOrder`, and the `2011-01-15` lower-only case of `RecordValidatorTests.DateRangeUsesDtoBoundPresence` |
 
 ## Unsupported check code
 
@@ -115,7 +116,7 @@ The messages are those of `src/EpiInfo.CheckCode/Parsing/Ast.cs` and `src/EpiInf
 
 ## Deviations
 
-These rows differ from legacy without being among the eleven intentional changes; each is forced by a more specific rule of the request or by the stateless JSON contract. Rows 1 to 15 follow the order of the second table of AAP 0.9.3. Test paths without a project prefix are under `tests/EpiInfo.Api.Tests/`.
+These rows differ from legacy without being among the eleven intentional changes; each is forced by a more specific rule of the request or by the stateless JSON contract. Rows 1 to 15 follow the order of the second table of AAP 0.9.3; later rows document differences found in this run. Test paths without a project prefix are under `tests/EpiInfo.Api.Tests/`.
 
 | ID | Request rule | Legacy behaviour | Legacy file | New behaviour | Proving test or gap |
 |---|---|---|---|---|---|
@@ -134,6 +135,11 @@ These rows differ from legacy without being among the eleven intentional changes
 | C-33 | The exact DTO carries no group membership (AAP 0.9.2.4) | Group boxes contain the fields named in the group's `List` | `Epi.Core/Services/Fields/GrouplField.cs:229-231`; `Epi.Windows.Enter/PresentationLogic/ControlFactory.cs:612-620` | Positional sections: a group wraps the fields that follow it in `tabIndex` order on its page, up to the next group or the page end. Eight seeded fields differ: CaseReport `StateIDNumber`, `CDCIDNumber`, `ReportedToCDCDate`, `FooterLabel`, `FormBasedonCDC5260Rev052004`, `CenterFooter` and `Page1` render inside the `LaboratoryResults` section, and FoodHistory `BuyLastTenDays` inside `FoodsEaten` | `web/src/fields/FormRenderer.test.tsx` |
 | No undelete | Deleted records are readable but not editable, and no restore is provided (AAP 0.9.2.2) | Deleted records can be undeleted | `Epi.Windows.Enter/Forms/EnterMainForm.cs:815-825` | No restore; PUT on a deleted record gives 409 `record_deleted` | `Contract/ErrorContractTests.cs`; `Contract/OpenApiDocumentTests.cs` (operation set) |
 | Statement shape | The insert, update and delete statements of AAP 0.9.2.8 | Delete rewrites the page rows with unchanged values; insert sets the last-save stamps in a second statement | `Epi.Core/Data/Services/CollectedDataProvider.cs:927-1036`; `Epi.Windows.Enter/PresentationLogic/GuiMediator.Event.Handlers.cs:641-692` | Page rows are not rewritten, and both stamp pairs are written in the `INSERT`; the stored end state is identical | `Integration/StoredDataContractTests.cs` |
+| C-30 text length | Validate effective maximum length on save, with the client repeating the check for feedback (AAP 0.4.4, 0.4.11 and 0.9.2.9) | The single-line `TextBox` restricts input using the field's metadata `MaxLength` | `Epi.Windows.Enter/PresentationLogic/ControlFactory.cs:422-426` | The effective UTF-16 limit is the smaller of positive metadata `MaxLength` and bounded column capacity when both exist, or the available limit alone. Browser text inputs and text areas use the effective limit; on save the API rejects overlength values without writing, with `{prompt} must be at most {maxLength} characters.` (no legacy key, AAP 0.9.2.5) | `tests/EpiInfo.Domain.Tests/Metadata/FormDefinitionBuilderTests.cs::MaxLengthIsTheEffectiveLengthOfTheMetadataAndTheColumn`; `tests/EpiInfo.Api.Tests/Integration/ValidationIntegrationTests.cs::RejectedPostReportsEveryFailedCheckAndWritesNothing`; `web/src/validation/validateField.test.ts::rejects text longer than maxLength` |
+| C-37 text/phone pattern | Validate text against its digit-and-literal pattern on save, with client feedback (AAP 0.4.11 and 0.9.2.9) | An `IPatternable` field gets a `MaskedTextBox` with the mask from `DataPatterns`; a phone field with an empty mask gets `CCCCCCCCCCCCCCCCCCCC` | `Epi.Windows.Enter/PresentationLogic/ControlFactory.cs:379-393`; `Epi.Core/Data/Services/AppData.cs:207` | The browser shows a pattern hint, not a typing mask. For a supported pattern such as `###-###-####`, the API checks non-empty text for the same length, ASCII digits in `#` positions and exact literals; otherwise it rejects the save without writing, with `{prompt} must match the pattern {pattern}.` | `tests/EpiInfo.Api.Tests/Integration/ValidationIntegrationTests.cs::RejectedPostReportsEveryFailedCheckAndWritesNothing`; `web/src/validation/validateField.test.ts::accepts a value with a digit at every slot and the literals in place`; `web/src/validation/validateField.test.ts::rejects a value of another length, a non-digit or a non-ASCII digit` |
+| Permissions | Report `canInsert` and `canUpdate` from `HAS_PERMS_BY_NAME` on the data tables, disable the matching actions, and return 403 for a denied write (AAP 0.9.2.11). `canUpdate` requires UPDATE on the base table and every page table (AAP 0.4.4) | `CheckAndSetPermissions` returns true for null permissions or `FullPermissions`, and false without metadata SELECT. Otherwise INSERT must be granted on the base and every page; UPDATE is checked on the base, but on pages only if INSERT is allowed. SQL Server checks concatenate the unqualified table name | `Epi.Windows.Enter/Forms/EnterMainForm.cs:1458-1505`; `Epi.Data.SqlServer/SqlDatabase.cs:1847-1870` | `PermissionReader` resolves the metadata, binds the quoted, schema-qualified name, and combines UPDATE grants independently of INSERT. The client disables New when INSERT is denied and Save and Delete on existing records when UPDATE is denied; the API rejects denied writes with 403 `permission_denied` | `tests/EpiInfo.Api.Tests/Integration/PermissionTests.cs::FormDefinitionReportsTheLoginsPermissionsOnEveryDataTable` (seeded login); `tests/EpiInfo.Api.Tests/Contract/PermissionContractTests.cs::Update_permission_alone_allows_update_and_delete`; `tests/EpiInfo.Api.Tests/Contract/PermissionContractTests.cs::An_update_or_delete_without_update_permission_is_permission_denied_whatever_the_record_state`; `web/src/state/recordSession.test.ts::disables Save and Delete of an existing record when the form allows no update` (matrix M-47 and M-87) |
+| Go To | A go-to entry that is not an integer shows "Enter a position from 1 to N." and sends nothing; an out-of-range integer is clamped to `1..count` (AAP 0.4.6) | An entry of `0`, or one containing `*`, goes to the last record; an empty entry restores the current record number; any other entry is passed to `int.Parse`, which throws for text that is not an integer | `Epi.Windows.Enter/Forms/EnterMainForm.cs:883-914` | With records available, `0` loads position 1 and an integer above the count loads the last position. Text containing `*`, an empty entry, and malformed text such as `abc` or `1.5` show the message without sending a request | `web/src/state/recordSession.test.ts::rejects a go-to entry that is not an integer and clamps one that is` (matrix M-89) |
+| C-35 explicit 0001-01-01 bound | Date range: no check when both bounds are null; otherwise `lower <= d <= upper`, with a null bound taken as `DateTime.MinValue` (AAP 0.4.11) | `IsInRange` returns true when both bound tick counts are 0, so an explicit `01-01-0001` lower bound with no upper, or two `01-01-0001` bounds, skips the range check | `Epi.Core/Services/Fields/DateField.cs:112-142` | The check is skipped only when both definition bounds are null. An explicit `0001-01-01` bound is compared on the server and in the client: with no upper bound, `2020-01-01` fails with `VALUE_NOT_IN_RANGE`. No seeded date has such a bound | `tests/EpiInfo.Domain.Tests/Validation/RecordValidatorTests.cs::DateRangeUsesDtoBoundPresence`; the `checks DTO date bounds` cases in `web/src/validation/validateField.test.ts` (matrix M-90) |
 
 A passing proving test shows that the new rule holds, not that legacy is matched. Any further difference the run finds is recorded under Gaps or Legacy defects, never accepted silently.
 
@@ -166,69 +172,64 @@ The texts are read from `Epi.Core/SharedStrings.resx` and carried exactly by `sr
 | `MAX_NONE_MASK_DIGITS_EXCEEDED` | 2033-2034 | `Mask digit of type None cannot exceed 40 digits. Please make smaller.` | Exceeded number digit patterns |
 | `INVALID_DROPDOWN_VALUE` | 1278-1279 | `The value entered is invalid. Please click the drop-down arrow or press the down arrow key to see a list of valid choices.` | A value outside `options` |
 
-Keys not found: none at planning; the run's re-check: Pending: recorded by the run.
+Keys not found: none. At `dee8b7f2`, `grep -nA1` in `Epi.Core/SharedStrings.resx` confirmed all six key and value line pairs above.
 
 ## Lockfile review
 
 Outcomes only, from the review of AAP 0.6.3 run after `npm ci` in `web/`.
 
-- Direct dependencies (`web/package.json` equals `packages[""]` of `web/package-lock.json` and the npm pins of AAP 0.6.1): Pending: recorded by the run.
-- Number of resolved packages: Pending: recorded by the run.
-- Flagged packages, each with its path, class and reason: Pending: recorded by the run.
-- Approved exceptions, each with its reason: Pending: recorded by the run.
-- `web/dist` check (no font file; the only stylesheet is built from `tokens.css` and `app.css`): Pending: recorded by the run.
+- Direct dependencies at `dee8b7f2`: `web/package.json` and `packages[""]` of `web/package-lock.json` agree by name and exact version for all 3 dependencies and 10 dev dependencies; all 13 match the AAP 0.6.1 pins.
+- Resolved packages: 250 installed directories with a named `package.json`, counted by walking `web/node_modules` and its nested `node_modules` and expanding scope directories (53 scoped and 12 nested instances, with overlap possible).
+- Flagged packages: `web/node_modules/playwright-core` (`1.65.2`), web-font class, for three Codicon `.ttf` files under `lib/vite/`: `dashboard/assets/codicon-DCmgc-ay.ttf`, `recorder/assets/codicon-DCmgc-ay.ttf` and `traceViewer/codicon.DCmgc-ay.ttf`. No package name or keyword flags, and no other shipped fonts.
+- Approved exception: `npm explain playwright-core` shows only the dev dependency chain `@playwright/test` → `playwright` → `playwright-core`. The Vite production module graph has no Playwright modules, and the built files contain no Playwright or Codicon assets.
+- `web/dist` at `dee8b7f2`: no font files and one stylesheet, `assets/index-BnzrjWqP.css`. The Vite production graph has only `src/styles/tokens.css` and `src/styles/app.css` as CSS inputs; the stylesheet contains `--color-bg` and `--radius-pill` from `tokens.css` and `.forms-list` and `.workspace` from `app.css`.
 
 A flagged package is an approved exception only when it is a transitive dependency of a development tool and the built client neither imports nor contains it; any other flag, or a barred file in `web/dist`, fails the review.
 
 ## Legacy callers of Enter
 
-Result: Pending: recorded by the run. It reads "No difference from section 0.7.1", or lists each extra hit with its solution membership.
+`git grep` repeated the six AAP 0.7.1 selectors over tracked files outside `src/`, `tests/` and `web/`: `Enter.exe` (case-insensitive), `GetProcessesByName("Enter")`, `Epi.Windows.Enter` in `*.csproj`, `*.sln` and `*.vdproj`, `EnterWindowsModule`, `CreateModuleInstance("Enter")` and `AddModulesRow` with `"Enter"`. The documented selectors in this file are not callers.
 
-The selectors, repeated over every tracked file outside `src/`, `tests/` and `web/`:
+The scan confirmed the executable launches, project references, process lookup, module registration and dispatch in AAP 0.7.1. It also found two menu launch configurations that the planning table omits:
 
-- `Enter.exe`;
-- `GetProcessesByName("Enter")`;
-- `Epi.Windows.Enter` in `*.csproj`, `*.sln` and `*.vdproj`;
-- `EnterWindowsModule`;
-- `CreateModuleInstance("Enter")`;
-- `AddModulesRow` with `"Enter"`.
+- `Execute Enter.EXE` [Epi.Core/Resources/Configuration/Measles_CB_GUI.mnu:1590] is embedded in `Epi.Core` [Epi.Core/Epi.Core.csproj:1548].
+- `Execute Enter.exe` [Epi.Core/Resources/Configuration/EpiInfo.mnu.2:86] is a `None` item with no `CopyToOutputDirectory` [Epi.Core/Epi.Core.csproj:1719]. The file specifies a launch but the project item does not copy it into the build output.
 
-Planning result: the callers are `Epi.Menu`, `Epi.Windows.MakeView`, `Epi.Windows.Menu`, `Updater` and the `Epi.Core` module registration, all members of `Epi Info 7.sln`; the other hits are the installer (`Setup/Setup.vdproj`) and the friend-assembly attribute (`InternalsVisibleTo("Enter")`). The new application is reached by URL and modifies none of them.
+Both belong to `Epi.Core` [Epi Info 7.sln:30]. `Setup` [Epi Info 7.sln:102] is packaging, not a caller, including the additional `Enter.exe` entry [Setup/Setup.vdproj:6011-6015]. `InternalsVisibleTo("Enter")` [Epi.Core/Properties/AssemblyInfo.cs:27] grants friend access, not a launch. Hits inside `Epi.Windows.Enter` are self-references; its solution entry [Epi Info 7.sln:15] declares the project, not a caller. No caller was found outside `Epi Info 7.sln`; the web application adds no integration with these callers.
 
 ## Performance (P2)
 
-Source: `web/scripts/latency-report.mjs`, 100 sequential calls per endpoint on CaseReport (SC-11). It is reported, never enforced; a missed target, a failed sample or a missing measurement is a P2 gap.
+`node scripts/latency-report.mjs` exited 0 after 100 sequential calls per endpoint on CaseReport (SC-11). The report launched its own loopback API from the archived HEAD against the isolated rehearsal database. The targets are report-only.
 
 | Endpoint | Attempted | Succeeded | Failed | p95 ms | Target ms | Met |
 |---|---|---|---|---|---|---|
-| `GET /api/forms/{viewId}/records/at/{position}` | not measured | not measured | not measured | not measured | 300 | not measured |
-| `POST /api/forms/{viewId}/records` | not measured | not measured | not measured | not measured | 500 | not measured |
+| `GET /api/forms/{viewId}/records/at/{position}` | 100 | 100 | 0 | 260.8 | 300 | yes |
+| `POST /api/forms/{viewId}/records` | 100 | 100 | 0 | 134.8 | 500 | yes |
 
 ## Coverage (P2)
 
-Line coverage from `coverage.cobertura.xml`, written by `coverlet.collector` 6.0.4 under each test project's `TestResults/` (`dotnet test <project> --collect:"XPlat Code Coverage"`). The figure is reported, never enforced.
+At `dee8b7f2`, `dotnet test <project> --collect:"XPlat Code Coverage"` wrote both `coverage.cobertura.xml` reports with `coverlet.collector` 6.0.4. Both runs exited 0 and exceeded the report-only target.
 
 | Assembly | Line coverage | Target | Source |
 |---|---|---|---|
-| `EpiInfo.Domain` | unavailable | 80% | `tests/EpiInfo.Domain.Tests` report, `line-rate` of the `EpiInfo.Domain` package |
-| `EpiInfo.CheckCode` | unavailable | 80% | `tests/EpiInfo.CheckCode.Tests` report, `line-rate` of the `EpiInfo.CheckCode` package |
+| `EpiInfo.Domain` | 91.17% | 80% | `tests/EpiInfo.Domain.Tests` report, `line-rate` of the `EpiInfo.Domain` package |
+| `EpiInfo.CheckCode` | 96.95% | 80% | `tests/EpiInfo.CheckCode.Tests` report, `line-rate` of the `EpiInfo.CheckCode` package; the assembly-reference guard passed |
 
 ## Gaps
 
-Rows are numbered `G-<nn>`; the run adds further gaps from G-04, and a failing P0 test stays in the suite, unskipped, and is listed here as `failing`.
+The table records unmet criteria and their evidence. Failing P0 tests remain in the suite, unskipped, and are listed as `failing`.
+
+SC-9: data 5 of 5 passed; field events 19 of 19 passed; skipped: none
 
 | Gap | Tier | Item or criterion | What is unmet | Evidence | Status |
 |---|---|---|---|---|---|
 | G-01 | P2 | SQLite `IDataStore` (C-13) | Not built: the request's tests use only `EpiRehearsal`, so a SQLite store could not be verified, and the P2 permissions read SQL Server `HAS_PERMS_BY_NAME`; `Microsoft.Data.Sqlite` is not added | AAP 0.9.1 deliberate deferral | not delivered |
-| G-02 | P2 | Relate fields and child forms | They need a parent-child navigation design and `FKEY` writes that the endpoint table and the stored-data contract do not define; relate fields stay `unsupported` placeholders, and neither seeded form has a relate field | AAP 0.9.1 deliberate deferral; no `Relate` row in the seed scripts; live relate-field count (`FieldTypeId` 20): Pending: recorded by the run. | not delivered |
+| G-02 | P2 | Relate fields and child forms | They need a parent-child navigation design and `FKEY` writes that the endpoint table and the stored-data contract do not define; relate fields stay `unsupported` placeholders, and neither seeded form has a relate field | AAP 0.9.1 deliberate deferral; `SELECT COUNT(*) FROM metaFields WHERE FieldTypeId = 20` returned 0 | not delivered |
 | G-03 | P0 | Constraint: a reserved-word field saves correctly (C-27) | The SQL Server round trip is not run, because no seeded field name is a reserved word and no schema or metadata change is allowed | Covered database-free by `tests/EpiInfo.Data.Tests/SqlIdentifierTests.cs` and `tests/EpiInfo.Data.Tests/StatementBuilderTests.cs`; the seeded round trips use the same statement builders | not verified |
 | G-04 | P2 | `docs/parity-matrix.md` rows M-08 and M-42: two legacy behaviours that no test proves | Both are implemented, but no test exercises them, so neither row can be `matched`: the update's page-row repair, where a page `UPDATE` that affects no row inserts the row [Epi.Core/Data/Services/CollectedDataProvider.cs:1360-1380], implemented in `src/EpiInfo.Data/Records/RecordWriter.cs`; and `FieldClick` on an option (radio) control once it has toggled [Epi.Windows.Enter/PresentationLogic/GuiMediator.Event.Handlers.cs:453-509], implemented in `web/src/checkcode/fieldEvents.ts`. No option field is seeded | `docs/parity-matrix.md` M-08 and M-42, New test id `none` | not verified |
 | G-05 | P0 | `char`/`varchar` writes beyond the column's byte limit (AAP 0.4.4, effective `maxLength`) | AAP 0.4.4 routes byte overflow after the UTF-16 length check through SQL Server's truncation error. `src/EpiInfo.Data/Sql/DbParameters.cs` refuses two cases before the page command because SQL Server would otherwise store changed text without an error: it drops trailing spaces when only those spaces overflow, and substitutes characters the column's code page cannot represent. Both refusals still return 500 after rollback with nothing written; other representable over-width text is bound unchanged for SQL Server to report truncation (2628 in the provider probe) | `tests/EpiInfo.Data.Tests/DbParametersTests.cs`: `AddWrite_refuses_only_a_trailing_space_overflow_sql_server_would_drop` and `AddWrite_rejects_text_the_target_code_page_cannot_represent` (filtered class run: `Passed: 106`). The application round trip against SQL Server is not verified: no `char`/`varchar` form column is seeded and no schema change is allowed | failing |
+| G-06 | P0 | P0-first tier gate (AAP 0.5.3, 0.9.1) | The P1 parser and P2 Dockerfile and latency report landed before P0's `web/index.html`; no commit holds a complete P0-only tree. History is unchanged. | `git log --oneline dee8b7f2`, newest first: #77 `cf1e63f0` parser/evaluator; #37 `e464e323` Dockerfile/latency; #1 `dee8b7f2` Vite entry. Recomposed `dee8b7f220e2d01c390de6de6a31869fc13e4374` outside the checkout: removed the AAP 0.4.1 later-tier-only files, substituted the P0 forms and regenerated OpenAPI. The composition used comment-only `tokens.css` and structural-only `app.css` (field grid, sticky bars, visually hidden class, and layout for field controls, tables and dialogs; no colour, state or motion rules); source and built CSS scans found zero hits. .NET build exit 0 (0 warnings); .NET tests 1,709 passed, 0 failed, 0 skipped; `npm ci`, lint and build exit 0; Vitest 290 passed; Playwright exit 0 (1 passed), `P0 SC-2: passed`, both P1 steps `not-delivered`. | failing |
+| G-07 | P0 | SC-3: stored-data assertions written before the repository code (AAP 0.10.1) | The tracked writer first appears at `18f7de53` and the assertions at `7373c9c6`. No independently frozen pre-writer characterization of the create, update and soft-delete contract was found. History is not rewritten and the direct-SQL assertions stay unchanged in the suite | `git log --format='%h %ad %s' --diff-filter=A` for the two paths: `18f7de53 Wed Dec 9 19:42:38 2026 +0000 Add record endpoints and the transactional record writer`; `7373c9c6 Wed Dec 9 21:30:38 2026 +0000 Add database integration tests for stored-data contract, validation, concurrency, SQL safety and permissions` | failing |
+| G-08 | P0 | SC-5 / matrix M-88: First from a later record (AAP 0.10.1 SC-5) | No test exercises First from a middle or last record, so a move to position 1 with a fresh count of the chosen set is unverified | `web/src/state/recordSession.test.ts::makes no call for previous or first at the start` exercises only the position 1 no-op | failing |
 
-The run appends a row for each of these, with its evidence:
-
-- a P1 smoke-step outcome other than `passed`, quoting its `P1 <step>: <outcome>` line;
-- the P0-only skeleton warning, when the P1 interpreter is absent;
-- every failing P0 criterion;
-- every unmet P2 item, such as `docs/parity-matrix.md`, the coverage report, the Docker image or permission awareness;
-- every `KnownGaps` entry of `tests/EpiInfo.Api.Tests/Infrastructure/ScenarioCatalog.cs`, naming its scenario id in the Item or criterion cell, with status `skipped`. The map is empty while P1 is delivered, so no such row is listed.
+`ScenarioCatalog.KnownGaps` was empty and no SC-9 scenario was skipped. `GET /api/forms/2` returned FoodHistory's `GEOCODE` and `Click` diagnostics in `unsupportedCheckCode`, not the skeleton warning. Both P1 smoke steps and both P2 measurement targets passed, so none requires a gap row.

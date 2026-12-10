@@ -1,10 +1,11 @@
 import { useId, useLayoutEffect, useRef, useState } from 'react';
-import type { FieldDef, FormDefinition } from '../api/contract';
+import type { FieldDef, FormDefinition, PageDef } from '../api/contract';
 import { useFieldEvents } from '../checkcode/fieldEvents';
 import { ActionBar } from '../components/ActionBar';
 import { MessageDialog } from '../components/MessageDialog';
 import { Notice } from '../components/Notice';
-import { PageTabs } from '../components/PageTabs';
+import { PageTabs, pageTabId } from '../components/PageTabs';
+import { fieldPrompt } from '../fields/fieldRegistry';
 import { PageFields } from '../fields/GroupSection';
 import type { FieldHandlers } from '../fields/GroupSection';
 import { canCreate, canDelete, canSave, isFieldEnabled, isRecordReadOnly } from '../state/recordSession';
@@ -134,6 +135,30 @@ async function saveAfterFieldEvents(drain: () => Promise<void>, save: () => Prom
 
 /* ------------------------------------------------------------------------------------ Editor */
 
+// Only the selected page is mounted, so summarize off-page errors rather than leave Save feedback empty;
+// selected-page errors use their own live regions.
+function offPageErrorSummary(
+  pages: PageDef[],
+  selectedPageId: number,
+  errors: RecordSessionState['fieldErrors'],
+): string | null {
+  const parts: string[] = [];
+  for (const page of pages) {
+    if (page.pageId === selectedPageId) {
+      continue;
+    }
+
+    const prompts = page.fields
+      .filter((field) => Object.hasOwn(errors, field.name) && errors[field.name].length > 0)
+      .map(fieldPrompt);
+    if (prompts.length > 0) {
+      parts.push(`${page.name} (${prompts.join(', ')})`);
+    }
+  }
+
+  return parts.length > 0 ? `Errors on other pages: ${parts.join('; ')}.` : null;
+}
+
 /**
  * The open record, a page at a time.
  *
@@ -149,9 +174,28 @@ export function RecordEditor({ definition, state, actions, onRequestDelete }: Re
   const [selectedPageId, setSelectedPageId] = useState<number | null>(() => pages[0]?.pageId ?? null);
   // Pages arrive in position order; a selection that names no page of the definition falls back to the first.
   const selectedPage = pages.find((page) => page.pageId === selectedPageId) ?? pages[0];
+  const panelRef = useRef<HTMLDivElement>(null);
+  const [hasFocusableControl, setHasFocusableControl] = useState(false);
+
+  // Read the rendered controls after every commit: a record or field-state change can disable them on the same page.
+  useLayoutEffect(() => {
+    const panel = panelRef.current;
+    const focusable =
+      'input:not(:disabled), select:not(:disabled), textarea:not(:disabled), button:not(:disabled), [tabindex]:not([tabindex="-1"])';
+    const hasControl = panel !== null && panel.querySelector(focusable) !== null;
+    if (hasControl !== hasFocusableControl) {
+      setHasFocusableControl(hasControl);
+    }
+  });
 
   const fieldEvents = useEditorFieldEvents(definition, state, actions);
   const deleted = isRecordReadOnly(state);
+  const { formError } = state;
+  let message = formError;
+  if (selectedPage !== undefined) {
+    const summary = offPageErrorSummary(pages, selectedPage.pageId, state.fieldErrors);
+    message = formError && summary ? `${formError} ${summary}` : formError || summary;
+  }
 
   // canSave disables Save while a request is in flight, and the session's own guard drops a save that starts while
   // one runs, so a double click saves once.
@@ -176,7 +220,14 @@ export function RecordEditor({ definition, state, actions, onRequestDelete }: Re
             onSelect={setSelectedPageId}
             panelId={panelId}
           />
-          <div className="field-card" id={panelId} role="tabpanel" aria-label={selectedPage.name}>
+          <div
+            className="field-card"
+            id={panelId}
+            ref={panelRef}
+            role="tabpanel"
+            aria-labelledby={pageTabId(panelId, selectedPage.pageId)}
+            tabIndex={hasFocusableControl ? undefined : 0}
+          >
             <PageFields
               page={selectedPage}
               drafts={state.drafts}
@@ -196,7 +247,7 @@ export function RecordEditor({ definition, state, actions, onRequestDelete }: Re
         saveDisabled={!canSave(state)}
         newDisabled={!canCreate(state)}
         deleteDisabled={!canDelete(state)}
-        message={state.formError}
+        message={message}
       />
       {fieldEvents.dialog}
     </div>

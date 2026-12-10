@@ -12,6 +12,7 @@ export function CheckboxInput({
   inputId,
   draft,
   disabled,
+  required,
   invalid,
   describedBy,
   onChange,
@@ -26,6 +27,7 @@ export function CheckboxInput({
       className="field-control"
       checked={draft === true}
       disabled={disabled}
+      aria-required={required ? 'true' : undefined}
       aria-invalid={invalid ? 'true' : undefined}
       aria-describedby={describedBy}
       onChange={(event) => onChange(event.currentTarget.checked)}

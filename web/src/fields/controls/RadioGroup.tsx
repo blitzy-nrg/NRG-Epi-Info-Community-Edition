@@ -13,8 +13,8 @@ function focusStaysInside(event: FocusEvent<HTMLFieldSetElement>): boolean {
  * definition's order. The draft is the stored 0-based option index, taken from the option object and never
  * parsed from the DOM value attribute, so a null draft shows no radio checked.
  *
- * The legend carries the prompt (the field name when the prompt is null), because the registry marks this
- * control as legend-labelled and FieldView renders no label for it. Native radio keyboard handling stands in
+ * The legend carries the resolved prompt, because the registry marks this control as legend-labelled and
+ * FieldView renders no label for it. Native radio keyboard handling stands in
  * for legacy CustomRadioButton, which only made Tab an input key. The legacy column layout of the Vertical and
  * Left patterns, and its disabled "Option 1" stand-in for an empty list, are not carried: an empty or null
  * option list renders the legend alone.
@@ -26,6 +26,7 @@ function focusStaysInside(event: FocusEvent<HTMLFieldSetElement>): boolean {
  */
 export function RadioGroup({
   field,
+  prompt,
   inputId,
   draft,
   disabled,
@@ -41,7 +42,6 @@ export function RadioGroup({
       id={inputId}
       className="field-control"
       disabled={disabled}
-      aria-describedby={describedBy}
       onFocus={(event) => {
         if (!focusStaysInside(event)) {
           onFocus?.();
@@ -53,7 +53,7 @@ export function RadioGroup({
         }
       }}
     >
-      <legend className="field-label">{field.prompt ?? field.name}</legend>
+      <legend className="field-label">{prompt}</legend>
       {(field.options ?? []).map((option, i) => (
         <label key={i}>
           {/* disabled is repeated on each radio, not left to the fieldset alone, so that every radio reports
@@ -66,10 +66,11 @@ export function RadioGroup({
             checked={draft === option.value}
             disabled={disabled}
             aria-invalid={invalid ? 'true' : undefined}
+            aria-describedby={describedBy}
             onChange={() => onChange(option.value)}
             onClick={() => onControlClick?.(option.value, true)}
           />{' '}
-          {option.label}
+          {option.label.trim() === '' ? `Option ${i + 1}` : option.label}
         </label>
       ))}
     </fieldset>

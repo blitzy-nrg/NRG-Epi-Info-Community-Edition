@@ -1,8 +1,9 @@
 import type { FieldDef } from '../../api/contract';
 
 // Declared here rather than imported as StaticFieldProps from ../fieldRegistry: the registry imports this
-// component, and a control imports only the contract and React. The two types are structurally identical,
-// so the registry's ComponentType<StaticFieldProps> accepts this component unchanged.
+// component, and a control imports only the contract and React. The registry also passes the resolved prompt,
+// which this placeholder ignores because FieldView renders it; ComponentType<StaticFieldProps> still accepts a
+// component that takes only the field.
 type UnsupportedPlaceholderProps = { field: FieldDef };
 
 /**

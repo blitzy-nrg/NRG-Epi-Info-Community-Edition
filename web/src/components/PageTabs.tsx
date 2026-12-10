@@ -1,4 +1,4 @@
-import { useMemo, useRef } from 'react';
+import { useId, useMemo, useRef } from 'react';
 import type { KeyboardEvent } from 'react';
 import type { PageDef } from '../api/contract';
 
@@ -6,9 +6,14 @@ export type PageTabsProps = {
   pages: PageDef[];
   selectedPageId: number;
   onSelect: (pageId: number) => void;
-  /** Id of the panel showing the selected page; without it no aria-controls is rendered. */
+  /** Id of the panel showing the selected page, controlled only by the selected tab. */
   panelId?: string;
 };
+
+/** Stable tab ID shared by the tab button and the panel it labels. */
+export function pageTabId(base: string, pageId: number): string {
+  return `${base}-tab-${pageId}`;
+}
 
 /** The index a navigation key moves to from `current`, or null for a key the tablist leaves alone. */
 function moveTarget(key: string, current: number, count: number): number | null {
@@ -35,6 +40,8 @@ function moveTarget(key: string, current: number, count: number): number | null 
  * keyboard move also selects the page it lands on.
  */
 export function PageTabs({ pages, selectedPageId, onSelect, panelId }: PageTabsProps): JSX.Element {
+  const generatedBase = useId();
+  const tabIdBase = panelId ?? generatedBase;
   // Sorted defensively on a copy: the API already sends position order, and the prop is never mutated.
   const ordered = useMemo(() => [...pages].sort((a, b) => a.position - b.position), [pages]);
   const buttons = useRef(new Map<number, HTMLButtonElement>());
@@ -76,11 +83,12 @@ export function PageTabs({ pages, selectedPageId, onSelect, panelId }: PageTabsP
               buttons.current.delete(page.pageId);
             }
           }}
+          id={pageTabId(tabIdBase, page.pageId)}
           type="button"
           role="tab"
           className="page-tab"
           aria-selected={page.pageId === selectedPageId}
-          aria-controls={panelId}
+          aria-controls={page.pageId === selectedPageId ? panelId : undefined}
           tabIndex={index === tabStop ? 0 : -1}
           onClick={() => onSelect(page.pageId)}
         >

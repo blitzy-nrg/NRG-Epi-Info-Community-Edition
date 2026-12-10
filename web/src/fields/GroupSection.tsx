@@ -1,7 +1,7 @@
 import { useId } from 'react';
 import type { FieldDef, PageDef } from '../api/contract';
 import type { FieldDraft } from '../validation/validateField';
-import { fieldRenderer, isGroupField } from './fieldRegistry';
+import { fieldPrompt, fieldRenderer, isGroupField } from './fieldRegistry';
 import { FieldView } from './FieldView';
 
 /** One entry of a rendered page: a field outside any group, or a group heading with the fields that follow it. */
@@ -88,7 +88,9 @@ export function GroupSection({ group, members, ...handlers }: GroupSectionProps)
   const renderer = fieldRenderer(group);
   // groupFields opens a section only for a group field, so the heading always exists in use; the region is named by
   // it only when it does, so the section never points at a missing id.
-  const heading = renderer.kind === 'group' ? <renderer.Heading field={group} headingId={headingId} /> : null;
+  const heading = renderer.kind === 'group'
+    ? <renderer.Heading field={group} prompt={fieldPrompt(group)} headingId={headingId} />
+    : null;
 
   return (
     <section

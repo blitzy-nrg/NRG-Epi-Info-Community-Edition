@@ -16,6 +16,7 @@ export function NumberInput({
   inputId,
   draft,
   disabled,
+  required,
   invalid,
   describedBy,
   onChange,
@@ -38,6 +39,7 @@ export function NumberInput({
       className="field-control"
       value={displayText(draft)}
       disabled={disabled}
+      aria-required={required ? 'true' : undefined}
       aria-invalid={invalid ? 'true' : undefined}
       aria-describedby={describedBy}
       onChange={handleChange}

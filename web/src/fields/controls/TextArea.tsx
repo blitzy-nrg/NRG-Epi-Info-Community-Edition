@@ -14,6 +14,7 @@ export function TextArea({
   inputId,
   draft,
   disabled,
+  required,
   invalid,
   describedBy,
   onChange,
@@ -26,6 +27,7 @@ export function TextArea({
       className="field-control"
       value={typeof draft === 'string' ? draft : ''}
       disabled={disabled}
+      aria-required={required ? 'true' : undefined}
       aria-invalid={invalid ? 'true' : undefined}
       aria-describedby={describedBy}
       maxLength={field.validation.maxLength ?? undefined}

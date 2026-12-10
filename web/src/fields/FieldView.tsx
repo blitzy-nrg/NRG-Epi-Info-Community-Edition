@@ -1,7 +1,7 @@
 import { useId } from 'react';
 import type { FieldDef } from '../api/contract';
 import type { FieldDraft } from '../validation/validateField';
-import { fieldRenderer } from './fieldRegistry';
+import { fieldPrompt, fieldRenderer } from './fieldRegistry';
 import type { FieldControlProps } from './fieldRegistry';
 
 export type FieldViewProps = {
@@ -19,8 +19,8 @@ export type FieldViewProps = {
  * One field of a page that is not a group: its prompt, its control and its error text. Groups are drawn by
  * GroupSection. The control is chosen by `fieldRegistry.ts`; this component only lays out what surrounds it.
  *
- * The prompt is the `<label>` of the control, or the field name when the prompt is null, shown exactly as
- * stored. An option field is labelled by the legend its RadioGroup renders, so it gets no `<label>` here.
+ * The control's `<label>` shows the prompt verbatim, or the field name when the prompt is null or blank.
+ * An option field is labelled by the legend its RadioGroup renders, so it gets no `<label>` here.
  * Each message in `errors` is rendered under the control in the given order and linked to it through
  * `aria-describedby`. The component validates nothing, calls no API and holds no check-code logic: the caller
  * supplies the messages and the disabled verdict, and receives every handler call unchanged.
@@ -36,43 +36,54 @@ export function FieldView({
   onControlClick,
 }: FieldViewProps): JSX.Element {
   const inputId = useId();
-  const prompt = field.prompt ?? field.name;
+  const prompt = fieldPrompt(field);
   const messages = errors ?? [];
   const invalid = messages.length > 0;
   const errorId = (index: number): string => `${inputId}-error-${index}`;
-  const describedBy = invalid ? messages.map((_, index) => errorId(index)).join(' ') : undefined;
   const wrapperClass = invalid ? 'field field--invalid' : 'field';
   const renderer = fieldRenderer(field);
 
   if (renderer.kind === 'input') {
     const { Control } = renderer;
+    // As legacy SetControlProperties does, a read-only field stays disabled whatever the caller decides, so a
+    // check-code ENABLE never opens it; the caller's verdict governs every other field.
+    const controlDisabled = field.validation.readOnly || disabled;
+    const required = field.validation.required && !controlDisabled;
+    const requiredId = required && renderer.describesRequired ? `${inputId}-required` : undefined;
+    const descriptionIds = messages.map((_, index) => errorId(index));
+    if (requiredId !== undefined) {
+      descriptionIds.unshift(requiredId);
+    }
     const controlProps: FieldControlProps = {
       field,
+      prompt,
       inputId,
       draft,
-      // As legacy SetControlProperties does, a read-only field stays disabled whatever the caller decides, so a
-      // check-code ENABLE never opens it; the caller's verdict governs every other field.
-      disabled: field.validation.readOnly || disabled,
+      disabled: controlDisabled,
+      required,
       invalid,
-      describedBy,
+      describedBy: descriptionIds.length > 0 ? descriptionIds.join(' ') : undefined,
       onChange,
       onFocus,
       onBlur,
       onControlClick,
     };
     return (
-      <div className={wrapperClass} data-field={field.name}>
+      <div className={required ? `${wrapperClass} field--required` : wrapperClass} data-field={field.name}>
         {renderer.labelling === 'label' ? (
           <label htmlFor={inputId} className="field-label">
             {prompt}
           </label>
         ) : null}
         <Control {...controlProps} />
-        {messages.map((message, index) => (
-          <p key={errorId(index)} id={errorId(index)} className="field-error">
-            {message}
-          </p>
-        ))}
+        {requiredId !== undefined ? <span id={requiredId} hidden>Required</span> : null}
+        <div className="field-errors" aria-live="polite">
+          {messages.map((message, index) => (
+            <p key={errorId(index)} id={errorId(index)} className="field-error">
+              {message}
+            </p>
+          ))}
+        </div>
       </div>
     );
   }
@@ -81,7 +92,7 @@ export function FieldView({
     const { Component } = renderer;
     return (
       <div className={wrapperClass} data-field={field.name}>
-        <Component field={field} />
+        <Component field={field} prompt={prompt} />
       </div>
     );
   }
@@ -95,7 +106,7 @@ export function FieldView({
     <div className={wrapperClass} data-field={field.name}>
       {/* A span, not a label: no input exists to label, and the placeholder never takes a value. */}
       <span className="field-label">{prompt}</span>
-      {placeholder.kind === 'unsupported' ? <placeholder.Component field={field} /> : null}
+      {placeholder.kind === 'unsupported' ? <placeholder.Component field={field} prompt={prompt} /> : null}
     </div>
   );
 }

@@ -1,9 +1,15 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
-import type { FieldDef, FormDefinition, PageDef } from '../api/contract';
+import { configureApi, resetApi } from '../api/client';
+import type { FieldDef, FormDefinition, PageDef, RecordDto } from '../api/contract';
+import { validateField } from '../validation/validateField';
 import type { FieldDraft } from '../validation/validateField';
 import { PageFields, groupFields } from './GroupSection';
-import { PageTabs } from '../components/PageTabs';
+import { PageTabs, pageTabId } from '../components/PageTabs';
+import { RecordEditor } from '../screens/RecordEditor';
+import { initialSessionState, recordSessionReducer } from '../state/recordSession';
+import { useRecordSession } from '../state/useRecordSession';
+import type { RecordSessionActions } from '../state/useRecordSession';
 
 // SC-8, renderer part: a synthetic form definition rendered through the page tabs and the field registry, holding
 // one field of every supported type, a null prompt, a read-only field, two positional groups and an unsupported
@@ -405,3 +411,748 @@ describe('form renderer', () => {
   });
 });
 
+it('names the first legal-values option without changing its empty value', () => {
+  renderForm({ drafts: { pick: 'Blue' } });
+
+  const pick = screen.getByRole('combobox', { name: 'Pick' });
+  const emptyChoice = screen.getByRole('option', { name: 'No selection' });
+  expect(pick.querySelector('option')).toBe(emptyChoice);
+  expect(emptyChoice.getAttribute('value')).toBe('');
+  expect(emptyChoice.textContent).toBe('No selection');
+});
+
+describe('field error announcements', () => {
+  it('keeps one polite live region mounted across validation updates', () => {
+    const page = { ...page1, fields: [fixtureField('alpha')] };
+    const props = { page, drafts: { alpha: 'Pending edit' }, isDisabled: () => false, onChange: vi.fn() };
+    const { container, rerender } = render(<PageFields {...props} errors={{}} />);
+    const input = asInput(screen.getByLabelText('Alpha text'));
+    const region = container.querySelector('div.field-errors');
+    if (region === null) {
+      throw new Error('Expected a persistent field error region.');
+    }
+
+    expect(region.getAttribute('aria-live')).toBe('polite');
+    expect(region.hasAttribute('role')).toBe(false);
+    expect(region.hasAttribute('aria-atomic')).toBe(false);
+    expect(region.childNodes).toHaveLength(0);
+    expect(input.getAttribute('aria-describedby')).toBeNull();
+
+    const messages = ['First validation message', 'Second validation message'];
+    rerender(<PageFields {...props} errors={{ alpha: messages }} />);
+
+    expect(container.querySelectorAll('[aria-live]')).toHaveLength(1);
+    expect(container.querySelector('[aria-live]')).toBe(region);
+    const paragraphs = Array.from(region.querySelectorAll('p.field-error'));
+    const ids = [`${input.id}-error-0`, `${input.id}-error-1`];
+    expect(paragraphs.map((paragraph) => paragraph.id)).toEqual(ids);
+    expect(paragraphs.map((paragraph) => paragraph.textContent)).toEqual(messages);
+    expect(input.getAttribute('aria-describedby')).toBe(ids.join(' '));
+    expect(input.value).toBe('Pending edit');
+    for (const message of messages) {
+      expect(screen.getAllByText(message)).toHaveLength(1);
+    }
+
+    rerender(<PageFields {...props} errors={{}} />);
+
+    expect(container.querySelector('div.field-errors')).toBe(region);
+    expect(region.childNodes).toHaveLength(0);
+    expect(input.getAttribute('aria-describedby')).toBeNull();
+  });
+
+  it('does not render a live region for labels or unsupported fields', () => {
+    const page = { ...page1, fields: [fixtureField('intro'), fixtureField('image')] };
+    const { container } = render(
+      <PageFields page={page} drafts={{}} errors={{}} isDisabled={() => false} onChange={vi.fn()} />,
+    );
+
+    expect(screen.getByRole('heading', { name: 'Introduction' })).toBeTruthy();
+    expect(screen.getByText('Unsupported field: Image')).toBeTruthy();
+    expect(container.querySelector('[aria-live], [role="status"], [role="alert"]')).toBeNull();
+  });
+});
+
+describe('form renderer edit and static control coverage', () => {
+  it('reports multiline text with its newline and trailing spaces unchanged', () => {
+    const onChange = vi.fn<(field: FieldDef, draft: FieldDraft) => void>();
+    renderForm({ onChange });
+
+    const value = 'Line one\nLine two  ';
+    fireEvent.change(screen.getByLabelText('Notes'), { target: { value } });
+    expect(onChange).toHaveBeenCalledWith(fixtureField('notes'), value);
+  });
+
+  it.each([
+    { action: 'setting', initialDraft: null, value: '2012-05-01', expectedDraft: '2012-05-01' },
+    { action: 'clearing', initialDraft: '2012-03-04', value: '', expectedDraft: null },
+  ])('reports $action a date field to onChange', ({ initialDraft, value, expectedDraft }) => {
+    const onChange = vi.fn<(field: FieldDef, draft: FieldDraft) => void>();
+    renderForm({ drafts: { when: initialDraft }, onChange });
+
+    const when = asInput(screen.getByLabelText('When'));
+    expect(when.value).toBe(initialDraft ?? '');
+    fireEvent.change(when, { target: { value } });
+    expect(onChange).toHaveBeenCalledWith(fixtureField('when'), expectedDraft);
+  });
+
+  it('reports selecting the second radio from an empty draft as option 1', () => {
+    const onChange = vi.fn<(field: FieldDef, draft: FieldDraft) => void>();
+    renderForm({ drafts: { choice: null }, onChange });
+
+    const one = asInput(screen.getByRole('radio', { name: 'One' }));
+    expect(one.checked).toBe(false);
+    fireEvent.click(one);
+    expect(onChange).toHaveBeenCalledWith(fixtureField('choice'), 1);
+  });
+
+  it('reports clearing a legal-values selection as null', () => {
+    const onChange = vi.fn<(field: FieldDef, draft: FieldDraft) => void>();
+    renderForm({ drafts: { pick: 'Blue' }, onChange });
+
+    const pick = asSelect(screen.getByRole('combobox', { name: 'Pick' }));
+    expect(pick.value).toBe('Blue');
+    fireEvent.change(pick, { target: { value: '' } });
+    expect(onChange).toHaveBeenCalledWith(fixtureField('pick'), null);
+  });
+
+  it('uses the field name for the level-3 heading of a label with a null prompt', () => {
+    const labelDefinition: FormDefinition = {
+      viewId: 10,
+      name: 'Label form',
+      pages: [
+        {
+          pageId: 3,
+          name: 'Label page',
+          position: 1,
+          fields: [field({ name: 'UntitledLabel', fieldType: 'label', prompt: null, pageId: 3 })],
+        },
+      ],
+      gridColumns: [],
+      unsupportedCheckCode: [],
+    };
+    render(
+      <PageFields page={labelDefinition.pages[0]} drafts={{}} errors={{}} isDisabled={() => false} onChange={vi.fn()} />,
+    );
+
+    expect(screen.getByRole('heading', { level: 3, name: 'UntitledLabel' })).toBeTruthy();
+  });
+
+  it('keeps the unsupported placeholder out of the tab order and rejects focus', () => {
+    renderForm();
+
+    const placeholder = screen.getByText('Unsupported field: Image');
+    expect(placeholder.hasAttribute('tabindex')).toBe(false);
+    expect(placeholder.tabIndex).toBe(-1);
+
+    const activeInput = screen.getByRole('textbox', { name: 'Alpha text' });
+    activeInput.focus();
+    expect(document.activeElement).toBe(activeInput);
+    placeholder.focus();
+    expect(document.activeElement).toBe(activeInput);
+  });
+});
+
+describe('date control', () => {
+  const invalidDateDraft = 'invalid-date';
+  const dateField = fixtureField('when');
+  const datePage = { ...page1, fields: [dateField] };
+
+  function setBadInput(input: HTMLInputElement, badInput: boolean): void {
+    Object.defineProperty(input, 'validity', { configurable: true, value: { badInput } });
+  }
+
+  function renderDate(draft: FieldDraft) {
+    const onChange = vi.fn<(field: FieldDef, draft: FieldDraft) => void>();
+    const tree = (value: FieldDraft) => (
+      <PageFields page={datePage} drafts={{ when: value }} errors={{}} isDisabled={() => false} onChange={onChange} />
+    );
+    const { rerender } = render(tree(draft));
+    return {
+      input: asInput(screen.getByLabelText('When')),
+      onChange,
+      showDraft: (next: FieldDraft) => rerender(tree(next)),
+    };
+  }
+
+  it('reports an invalid draft when a complete date becomes partial', () => {
+    const { input, onChange } = renderDate('2012-03-04');
+    setBadInput(input, true);
+
+    fireEvent.change(input, { target: { value: '' } });
+
+    expect(onChange.mock.calls).toEqual([[dateField, invalidDateDraft]]);
+    expect(validateField(dateField, datePage.name, invalidDateDraft)).toEqual({
+      ok: false,
+      messages: ['Please enter a valid date.'],
+    });
+  });
+
+  it('reports a partial date on keyup without a change event', () => {
+    const { input, onChange, showDraft } = renderDate(null);
+    setBadInput(input, true);
+
+    fireEvent.keyUp(input, { key: '5' });
+    showDraft(invalidDateDraft);
+    fireEvent.keyUp(input, { key: 'ArrowRight' });
+
+    expect(onChange.mock.calls).toEqual([[dateField, invalidDateDraft]]);
+  });
+
+  it.each(['keyup', 'blur'])('reports null when the last segment is cleared before %s', (event) => {
+    const { input, onChange, showDraft } = renderDate(null);
+    setBadInput(input, true);
+    fireEvent.keyUp(input, { key: '5' });
+    showDraft(invalidDateDraft);
+    setBadInput(input, false);
+
+    if (event === 'keyup') {
+      fireEvent.keyUp(input, { key: 'Backspace' });
+    } else {
+      fireEvent.blur(input);
+    }
+
+    expect(onChange.mock.calls).toEqual([[dateField, invalidDateDraft], [dateField, null]]);
+  });
+
+  it('keeps the invalid draft out of the native date value', () => {
+    const { input } = renderDate(invalidDateDraft);
+
+    expect(input.value).toBe('');
+    expect(input.defaultValue).toBe('');
+  });
+
+  it('clears native bad input when an external draft becomes null', () => {
+    const { input, onChange, showDraft } = renderDate(invalidDateDraft);
+    setBadInput(input, true);
+    const setValue = vi.spyOn(input, 'value', 'set');
+    try {
+      showDraft(null);
+
+      expect(setValue).toHaveBeenCalledWith('');
+      expect(onChange).not.toHaveBeenCalled();
+    } finally {
+      setValue.mockRestore();
+    }
+  });
+
+  it.each(['change', 'blur'])('blocks FieldAfter and Save when a partial replacement is first reported by %s', async (event) => {
+    const dateDefinition = { ...definition, pages: [datePage], gridColumns: ['when'] };
+    const record: RecordDto = {
+      globalRecordId: 'stored-record',
+      uniqueKey: 1,
+      recStatus: 1,
+      position: 1,
+      count: 1,
+      values: { when: '2012-03-04' },
+    };
+    const fetch = vi
+      .fn<(request: Request) => Promise<Response>>()
+      .mockResolvedValueOnce(Response.json({ count: 1 }))
+      .mockResolvedValueOnce(Response.json(record))
+      .mockRejectedValue(new Error('Unexpected request while saving a partial date.'));
+    configureApi({ baseUrl: 'http://api.test', fetch });
+    function DateEditor() {
+      const { state, actions } = useRecordSession(dateDefinition);
+      return <RecordEditor definition={dateDefinition} state={state} actions={actions} onRequestDelete={vi.fn()} />;
+    }
+
+    try {
+      render(<DateEditor />);
+      const input = asInput(await screen.findByDisplayValue('2012-03-04'));
+      setBadInput(input, true);
+      if (event === 'change') {
+        fireEvent.change(input, { target: { value: '' } });
+      } else {
+        input.value = '';
+      }
+      fireEvent.blur(input);
+      fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+      expect(await screen.findByText('Please enter a valid date.')).toBeTruthy();
+      expect(fetch.mock.calls.map(([request]) => [request.method, new URL(request.url).pathname])).toEqual([
+        ['GET', `/api/forms/${definition.viewId}/records/count`],
+        ['GET', `/api/forms/${definition.viewId}/records/at/1`],
+      ]);
+    } finally {
+      resetApi();
+    }
+  });
+
+  it.each(['Backspace', 'Delete'])('keeps a partial date across page switches until %s clears it', async (key) => {
+    const dateDefinition = {
+      ...definition,
+      pages: [{ ...datePage, name: 'Page 1' }, { ...page2, name: 'Page 2' }],
+      gridColumns: ['when'],
+    };
+    const record: RecordDto = {
+      globalRecordId: 'stored-record',
+      uniqueKey: 1,
+      recStatus: 1,
+      position: 1,
+      count: 1,
+      values: { when: '2012-03-04', later: 'Unchanged' },
+    };
+    const formPath = `/api/forms/${dateDefinition.viewId}`;
+    const eventPath = `${formPath}/checkcode/field-event`;
+    const recordPath = `${formPath}/records/${record.globalRecordId}`;
+    const fetch = vi
+      .fn<(request: Request) => Promise<Response>>()
+      .mockResolvedValueOnce(Response.json({ count: 1 }))
+      .mockResolvedValueOnce(Response.json(record))
+      .mockImplementation(async (request) => {
+        const path = new URL(request.url).pathname;
+        if (request.method === 'POST' && path === eventPath) {
+          return Response.json({ enabled: [], disabled: [], cleared: [], assigned: {}, dialogs: [], diagnostics: [] });
+        }
+        if (request.method === 'PUT' && path === recordPath) {
+          return Response.json({ ...record, values: { ...record.values, when: null } });
+        }
+        throw new Error(`Unexpected ${request.method} ${path} in the date editor.`);
+      });
+    const putRequests = () => fetch.mock.calls.map(([request]) => request).filter((request) => request.method === 'PUT');
+    configureApi({ baseUrl: 'http://api.test', fetch });
+    let draft: FieldDraft = null;
+    function DateEditor() {
+      const { state, actions } = useRecordSession(dateDefinition);
+      draft = state.drafts.when;
+      return <RecordEditor definition={dateDefinition} state={state} actions={actions} onRequestDelete={vi.fn()} />;
+    }
+
+    try {
+      render(<DateEditor />);
+      const input = asInput(await screen.findByDisplayValue('2012-03-04'));
+      setBadInput(input, true);
+      fireEvent.change(input, { target: { value: '' } });
+      expect(draft).toBe(invalidDateDraft);
+
+      fireEvent.click(screen.getByRole('tab', { name: 'Page 2' }));
+      expect(screen.queryByLabelText('When')).toBeNull();
+      fireEvent.click(screen.getByRole('tab', { name: 'Page 1' }));
+      const remounted = asInput(screen.getByLabelText('When'));
+      expect(remounted).not.toBe(input);
+      expect(remounted.value).toBe('');
+      expect(remounted.validity.badInput).toBe(false);
+      fireEvent.focus(remounted);
+      fireEvent.keyUp(remounted, { key: 'Tab' });
+      fireEvent.blur(remounted);
+      expect(draft).toBe(invalidDateDraft);
+
+      const save = screen.getByRole('button', { name: 'Save' });
+      fireEvent.click(save);
+      const error = await screen.findByText('Please enter a valid date.');
+      expect(remounted.closest('.field')?.contains(error)).toBe(true);
+      expect(putRequests()).toHaveLength(0);
+      const fieldEventRequests = fetch.mock.calls
+        .map(([request]) => request)
+        .filter((request) => new URL(request.url).pathname === eventPath);
+      expect(await Promise.all(fieldEventRequests.map((request) => request.json()))).toMatchObject([
+        { event: 'FieldBefore', fieldName: 'when' },
+      ]);
+
+      fireEvent.keyDown(remounted, { key });
+      fireEvent.keyUp(remounted, { key });
+      expect(draft).toBeNull();
+      fireEvent.click(save);
+      await vi.waitFor(() => expect(putRequests()).toHaveLength(1));
+      const [put] = putRequests();
+      expect(new URL(put.url).pathname).toBe(recordPath);
+      expect(await put.json()).toEqual({ values: { when: null } });
+    } finally {
+      resetApi();
+    }
+  });
+});
+
+describe('field accessibility semantics', () => {
+  function renderFields(fields: FieldDef[], overrides: RenderOverrides = {}) {
+    return render(
+      <PageFields
+        page={{ pageId: 1, name: 'Field semantics', position: 1, fields }}
+        drafts={overrides.drafts ?? {}}
+        errors={overrides.errors ?? {}}
+        isDisabled={overrides.isDisabled ?? (() => false)}
+        onChange={overrides.onChange ?? vi.fn()}
+      />,
+    );
+  }
+
+  it('uses the field name wherever a whitespace-only prompt would give it no name', () => {
+    const prompt = ' \t\n ';
+    renderFields([
+      field({ name: 'Named group', fieldType: 'group', prompt }),
+      field({ name: 'Named heading', fieldType: 'label', prompt }),
+      field({ name: 'Named text', fieldType: 'text', prompt }),
+      field({ name: 'Named choices', fieldType: 'option', prompt, options: [{ value: 0, label: 'Zero' }] }),
+      field({ name: 'Named placeholder', fieldType: 'unsupported', prompt, unsupported: true }),
+    ]);
+
+    expect(screen.getByRole('heading', { level: 2, name: 'Named group' })).toBeTruthy();
+    expect(screen.getByRole('heading', { level: 3, name: 'Named heading' })).toBeTruthy();
+    expect(screen.getByLabelText('Named text')).toBe(screen.getByRole('textbox', { name: 'Named text' }));
+    expect(screen.getByRole('group', { name: 'Named choices' }).tagName).toBe('FIELDSET');
+    expect(screen.getByText('Named placeholder').tagName).toBe('SPAN');
+  });
+
+  it('keeps meaningful prompt text with surrounding whitespace verbatim in the label', () => {
+    const prompt = '  Enter notes  ';
+    renderFields([field({ name: 'Notes', fieldType: 'text', prompt })]);
+
+    const input = asInput(screen.getByRole('textbox', { name: 'Enter notes' }));
+    expect(input.labels?.[0]?.textContent).toBe(prompt);
+  });
+
+  it.each([
+    { name: 'Option 1', value: 0 },
+    { name: 'Option 2', value: 1 },
+  ])('names a blank radio label $name without changing its integer value', ({ name, value }) => {
+    const choice = field({
+      name: 'Blank choices',
+      fieldType: 'option',
+      options: [
+        { label: '', value: 0 },
+        { label: ' \t ', value: 1 },
+      ],
+    });
+    const onChange = vi.fn<(field: FieldDef, draft: FieldDraft) => void>();
+    renderFields([choice], { onChange });
+
+    fireEvent.click(screen.getByRole('radio', { name }));
+    expect(onChange.mock.calls).toEqual([[choice, value]]);
+  });
+
+  const textControlTypes: FieldDef['fieldType'][] = ['text', 'multiline', 'number'];
+
+  it.each(textControlTypes)('marks an editable required %s control without a redundant description', (fieldType) => {
+    const prompt = 'Required response';
+    renderFields([field({ name: 'Response', fieldType, prompt, validation: { required: true } })]);
+
+    const control = screen.getByLabelText(prompt, { exact: true });
+    const wrapper = control.closest('.field');
+    expect(control.getAttribute('aria-required')).toBe('true');
+    expect(control.getAttribute('aria-describedby')).toBeNull();
+    expect(document.getElementById(`${control.id}-required`)).toBeNull();
+    expect(wrapper?.classList.contains('field--required')).toBe(true);
+    expect(wrapper?.querySelector('label')?.textContent).toBe(prompt);
+  });
+
+  const describedControlTypes: FieldDef['fieldType'][] = ['date', 'checkbox', 'legalValues'];
+
+  it.each(describedControlTypes.flatMap((fieldType) => [
+    { fieldType, state: 'before validation', messages: [] },
+    { fieldType, state: 'with errors', messages: ['First error', 'Second error'] },
+  ]))('describes an editable required $fieldType control $state', ({ fieldType, messages }) => {
+    const prompt = 'Required response';
+    const response = field({ name: 'Response', fieldType, prompt, validation: { required: true } });
+    renderFields([response], { errors: { [response.name]: messages } });
+
+    const control = screen.getByLabelText(prompt, { exact: true });
+    const wrapper = control.closest('.field');
+    const requiredId = `${control.id}-required`;
+    const description = document.getElementById(requiredId);
+    const errorIds = messages.map((message) => screen.getByText(message).id);
+    expect(control.getAttribute('aria-required')).toBe('true');
+    expect(control.getAttribute('aria-invalid')).toBe(messages.length > 0 ? 'true' : null);
+    expect(control.getAttribute('aria-describedby')).toBe([requiredId, ...errorIds].join(' '));
+    expect(description?.textContent).toBe('Required');
+    expect(description?.hasAttribute('hidden')).toBe(true);
+    expect(control.nextElementSibling).toBe(description);
+    expect(description?.nextElementSibling?.classList.contains('field-errors')).toBe(true);
+    expect(wrapper?.classList.contains('field--required')).toBe(true);
+    expect(wrapper?.querySelector('label')?.textContent).toBe(prompt);
+  });
+
+  it.each(describedControlTypes.flatMap((fieldType) => [
+    { fieldType, state: 'read-only', required: true, readOnly: true, disabled: false },
+    { fieldType, state: 'disabled', required: true, readOnly: false, disabled: true },
+    { fieldType, state: 'optional', required: false, readOnly: false, disabled: false },
+  ]))('omits the required description for a $state $fieldType control', ({ fieldType, required, readOnly, disabled }) => {
+    const response = field({ name: 'Response', fieldType, validation: { required, readOnly } });
+    renderFields([response], { isDisabled: () => disabled });
+
+    const control = screen.getByLabelText(response.name);
+    expect(isControlDisabled(control)).toBe(readOnly || disabled);
+    expect(control.getAttribute('aria-required')).toBeNull();
+    expect(control.getAttribute('aria-describedby')).toBeNull();
+    expect(document.getElementById(`${control.id}-required`)).toBeNull();
+  });
+
+  function contactMethod(validation?: FieldOverrides['validation']): FieldDef {
+    return field({
+      name: 'Contact method',
+      fieldType: 'option',
+      validation,
+      options: [
+        { label: 'Phone', value: 0 },
+        { label: 'Email', value: 1 },
+      ],
+    });
+  }
+
+  it('describes every required radio without changing its group name or making it invalid', () => {
+    const choice = contactMethod({ required: true });
+    renderFields([choice]);
+
+    const group = screen.getByRole('group', { name: choice.name });
+    expect(group.closest('.field')?.classList.contains('field--required')).toBe(true);
+    expect(group.querySelector('legend')?.textContent).toBe(choice.name);
+    const requiredId = `${group.id}-required`;
+    const description = document.getElementById(requiredId);
+    expect(description?.textContent).toBe('Required');
+    expect(description?.hasAttribute('hidden')).toBe(true);
+    const radios = screen.getAllByRole('radio');
+    expect(radios).toHaveLength(2);
+    for (const radio of radios) {
+      expect(radio.hasAttribute('required')).toBe(false);
+      expect(radio.getAttribute('aria-invalid')).toBeNull();
+      expect(radio.getAttribute('aria-describedby')).toBe(requiredId);
+    }
+  });
+
+  it.each([
+    { lock: 'read-only', readOnly: true, disabled: false },
+    { lock: 'disabled by the editor', readOnly: false, disabled: true },
+  ])('omits required indicators when the required field is $lock', ({ readOnly, disabled }) => {
+    const validation = { required: true, readOnly };
+    const text = field({ name: 'Response', fieldType: 'text', validation });
+    const choice = contactMethod(validation);
+    renderFields([text, choice], { isDisabled: () => disabled });
+
+    const input = asInput(screen.getByLabelText(text.name));
+    expect(input.disabled).toBe(true);
+    expect(input.getAttribute('aria-required')).toBeNull();
+    expect(input.closest('.field')?.classList.contains('field--required')).toBe(false);
+    const group = screen.getByRole('group', { name: choice.name });
+    expect(group.closest('.field')?.classList.contains('field--required')).toBe(false);
+    expect(document.getElementById(`${group.id}-required`)).toBeNull();
+    for (const radio of screen.getAllByRole('radio')) {
+      expect(isControlDisabled(radio)).toBe(true);
+      expect(radio.hasAttribute('required')).toBe(false);
+      expect(radio.getAttribute('aria-describedby')).toBeNull();
+    }
+  });
+
+  it('links every invalid radio directly to each field error in order', () => {
+    const choice = contactMethod();
+    const messages = ['Select a contact method.', 'The stored selection is unavailable.'];
+    renderFields([choice], { errors: { [choice.name]: messages } });
+
+    const ids = messages.map((message) => screen.getByText(message).id);
+    expect(ids).not.toContain('');
+    expect(screen.getByRole('group', { name: choice.name }).getAttribute('aria-describedby')).toBeNull();
+    for (const radio of screen.getAllByRole('radio')) {
+      expect(radio.getAttribute('aria-invalid')).toBe('true');
+      expect(radio.getAttribute('aria-describedby')).toBe(ids.join(' '));
+    }
+  });
+});
+
+describe('page tab and panel linkage', () => {
+  it.each([true, false])('keeps stable, unique tab IDs (panel ID supplied: %s)', (withPanel) => {
+    const panelId = 'record-panel';
+    const onSelect = vi.fn<(pageId: number) => void>();
+    const tabs = (selectedPageId: number) => (
+      <>
+        <PageTabs
+          pages={[page2, page1]}
+          selectedPageId={selectedPageId}
+          onSelect={onSelect}
+          panelId={withPanel ? panelId : undefined}
+        />
+        {withPanel ? <div id={panelId} role="tabpanel" aria-labelledby={pageTabId(panelId, selectedPageId)} /> : null}
+      </>
+    );
+
+    const { rerender } = render(tabs(page1.pageId));
+    const first = screen.getByRole('tab', { name: page1.name });
+    const second = screen.getByRole('tab', { name: page2.name });
+    const ids = [first.id, second.id];
+    expect(ids).not.toContain('');
+    expect(new Set(ids).size).toBe(ids.length);
+    expect([first.tabIndex, second.tabIndex]).toEqual([0, -1]);
+    expect(first.getAttribute('aria-controls')).toBe(withPanel ? panelId : null);
+    expect(second.getAttribute('aria-controls')).toBeNull();
+    if (withPanel) {
+      expect(ids).toEqual([`${panelId}-tab-${page1.pageId}`, `${panelId}-tab-${page2.pageId}`]);
+      expect(screen.getByRole('tabpanel', { name: page1.name }).id).toBe(panelId);
+    }
+
+    rerender(tabs(page2.pageId));
+
+    expect(screen.getAllByRole('tab').map((tab) => tab.id)).toEqual(ids);
+    expect([first.tabIndex, second.tabIndex]).toEqual([-1, 0]);
+    expect(first.getAttribute('aria-controls')).toBeNull();
+    expect(second.getAttribute('aria-controls')).toBe(withPanel ? panelId : null);
+    if (withPanel) {
+      expect(screen.getByRole('tabpanel', { name: page2.name }).id).toBe(panelId);
+    }
+  });
+
+  const command = vi.fn<() => void>();
+  const promiseCommand = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+  const actions: RecordSessionActions = {
+    first: command,
+    previous: command,
+    next: command,
+    last: command,
+    goTo: command,
+    newRecord: command,
+    edit: command,
+    save: promiseCommand,
+    remove: promiseCommand,
+    open: promiseCommand,
+    setIncludeDeleted: command,
+    retry: promiseCommand,
+    checkAgain: promiseCommand,
+    saveAsNew: promiseCommand,
+    patchFields: command,
+    dismissNotice: command,
+  };
+
+  it.each([
+    { content: 'a label only', onlyField: fixtureField('intro') },
+    { content: 'a read-only field', onlyField: fixtureField('locked') },
+    { content: 'an empty radio group', onlyField: { ...fixtureField('choice'), options: [] } },
+  ])('adds a panel tab stop for $content but not for an editable page', ({ onlyField }) => {
+    const editorDefinition = { ...definition, pages: [{ ...page1, fields: [onlyField] }, page2], gridColumns: ['later'] };
+    const state = recordSessionReducer(initialSessionState(editorDefinition), { type: 'enteredNew', seq: 1, count: 0 });
+    render(<RecordEditor definition={editorDefinition} state={state} actions={actions} onRequestDelete={command} />);
+
+    const first = screen.getByRole('tab', { name: page1.name });
+    const second = screen.getByRole('tab', { name: page2.name });
+    const panel = screen.getByRole('tabpanel', { name: page1.name });
+    expect(panel.getAttribute('aria-labelledby')).toBe(first.id);
+    expect(panel.getAttribute('tabindex')).toBe('0');
+    expect(document.activeElement).toBe(document.body);
+
+    fireEvent.click(second);
+
+    expect(screen.getByRole('tabpanel', { name: page2.name })).toBe(panel);
+    expect(panel.getAttribute('aria-labelledby')).toBe(second.id);
+    expect(panel.getAttribute('tabindex')).toBeNull();
+    expect(asInput(screen.getByRole('textbox', { name: 'Later field' })).disabled).toBe(false);
+
+    fireEvent.click(first);
+
+    expect(screen.getByRole('tabpanel', { name: page1.name }).getAttribute('tabindex')).toBe('0');
+  });
+
+  it('adds a tab stop to the same named panel when a deleted record loads', () => {
+    const editorDefinition = { ...definition, pages: [page2], gridColumns: ['later'] };
+    const loadRecord = (recStatus: 0 | 1, state = initialSessionState(editorDefinition, true)) =>
+      recordSessionReducer(state, {
+        type: 'recordLoaded',
+        seq: state.requestSeq + 1,
+        record: { globalRecordId: 'record-1', uniqueKey: 1, recStatus, position: 1, count: 1, values: { later: null } },
+        position: 1,
+        count: 1,
+        notice: null,
+      });
+    const active = loadRecord(1);
+    const { rerender } = render(
+      <RecordEditor definition={editorDefinition} state={active} actions={actions} onRequestDelete={command} />,
+    );
+    const panel = screen.getByRole('tabpanel', { name: page2.name });
+    expect(panel.getAttribute('tabindex')).toBeNull();
+
+    rerender(
+      <RecordEditor definition={editorDefinition} state={loadRecord(0, active)} actions={actions} onRequestDelete={command} />,
+    );
+
+    expect(screen.getByRole('tabpanel', { name: page2.name })).toBe(panel);
+    expect(asInput(screen.getByRole('textbox', { name: 'Later field' })).disabled).toBe(true);
+    expect(panel.getAttribute('tabindex')).toBe('0');
+  });
+});
+
+describe('off-page save errors', () => {
+  const command = vi.fn<() => void>();
+  const promiseCommand = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+  const actions: RecordSessionActions = {
+    first: command,
+    previous: command,
+    next: command,
+    last: command,
+    goTo: command,
+    newRecord: command,
+    edit: command,
+    save: promiseCommand,
+    remove: promiseCommand,
+    open: promiseCommand,
+    setIncludeDeleted: command,
+    retry: promiseCommand,
+    checkAgain: promiseCommand,
+    saveAsNew: promiseCommand,
+    patchFields: command,
+    dismissNotice: command,
+  };
+
+  function newSession(editorDefinition: FormDefinition) {
+    return recordSessionReducer(initialSessionState(editorDefinition), { type: 'enteredNew', seq: 1, count: 0 });
+  }
+
+  function editor(state: ReturnType<typeof initialSessionState>) {
+    return <RecordEditor definition={state.definition} state={state} actions={actions} onRequestDelete={command} />;
+  }
+
+  it('alerts for an off-page-only failure until the field is visible and described by its own error', () => {
+    const state = newSession(definition);
+    const { rerender } = render(editor(state));
+    expect(screen.queryByRole('alert')).toBeNull();
+
+    const message = 'Enter a value for the later field.';
+    const failed = recordSessionReducer(state, { type: 'localValidationFailed', errors: { later: [message] } });
+    rerender(editor(failed));
+
+    expect(screen.getByRole('alert').textContent).toBe('Errors on other pages: Page Two (Later field).');
+    const currentPanel = screen.getByRole('tabpanel', { name: page1.name });
+    const regions = Array.from(currentPanel.querySelectorAll('.field-errors'));
+    expect(regions.length).toBeGreaterThan(0);
+    expect(regions.every((region) => region.textContent === '')).toBe(true);
+    expect(screen.queryByText(message)).toBeNull();
+
+    fireEvent.click(screen.getByRole('tab', { name: page2.name }));
+
+    expect(screen.queryByRole('alert')).toBeNull();
+    const error = screen.getByText(message);
+    expect(error.id).not.toBe('');
+    expect(error.closest('.field-errors')?.getAttribute('aria-live')).toBe('polite');
+    expect(screen.getByRole('textbox', { name: 'Later field' }).getAttribute('aria-describedby')).toBe(error.id);
+  });
+
+  it('lists only off-page fields with messages in definition order, using the name for a blank prompt', () => {
+    const details = field({ name: 'details', fieldType: 'text', prompt: 'Additional details', pageId: 2 });
+    const optional = field({ name: 'optional', fieldType: 'text', prompt: 'Optional detail', pageId: 2 });
+    const blank = field({ name: 'ReviewNote', fieldType: 'text', prompt: ' \t\n ', pageId: 3 });
+    const thirdPage = { pageId: 3, name: 'Page Three', position: 3, fields: [blank] };
+    const editorDefinition = { ...definition, pages: [page1, { ...page2, fields: [...page2.fields, details, optional] }, thirdPage] };
+    const failed = recordSessionReducer(newSession(editorDefinition), {
+      type: 'localValidationFailed',
+      errors: {
+        ReviewNote: ['Enter a review note.'],
+        details: ['Add details.'],
+        missingField: ['This key names no field in the form.'],
+        optional: [],
+        alpha: ['Update the current field.'],
+        later: ['Enter a value.', 'Use a shorter value.'],
+      },
+    });
+    render(editor(failed));
+
+    expect(screen.getByRole('alert').textContent).toBe(
+      'Errors on other pages: Page Two (Later field, Additional details); Page Three (ReviewNote).',
+    );
+    expect(screen.getByText('Update the current field.').closest('.field-errors')?.getAttribute('aria-live')).toBe('polite');
+  });
+
+  it.each([
+    { pages: definition.pages, form: 'with pages', suffix: ' Errors on other pages: Page Two (Later field).' },
+    { pages: [], form: 'without pages', suffix: '' },
+  ])('preserves the form error $form', ({ pages, suffix }) => {
+    const state = newSession({ ...definition, pages });
+    const failed = recordSessionReducer(state, { type: 'localValidationFailed', errors: { later: ['Enter a value.'] } });
+    const formError = 'Review the invalid entries.';
+    render(editor({ ...failed, formError }));
+
+    expect(screen.getByRole('alert').textContent).toBe(`${formError}${suffix}`);
+  });
+});

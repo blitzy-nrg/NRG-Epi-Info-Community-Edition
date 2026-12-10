@@ -15,8 +15,9 @@ function toDraft(value: string): string | null {
  *
  * The options keep the order the form definition gives them. The server sorts them only when the field asks for
  * sorted values, and the client never re-sorts them. A stored value that is not among the options is shown as one
- * extra choice, so loading a record never blanks it. The control does not judge that value: validateField reports
- * it when the record is saved.
+ * extra choice, so loading a record never blanks it. If the field is not dirty, Save omits it from PUT and the
+ * stored value stays unchanged. On Save, validateField checks option membership only for nonempty values that
+ * would be sent on PUT or POST, and the server checks membership for those values if submitted.
  *
  * The native `<select>` supplies keyboard type-ahead. The label, validation and check-code rules belong to the
  * caller. A click passes the current value, and whether the `<select>` itself was the click target. That flag is
@@ -27,6 +28,7 @@ export function SelectInput({
   inputId,
   draft,
   disabled,
+  required,
   invalid,
   describedBy,
   onChange,
@@ -52,6 +54,7 @@ export function SelectInput({
       className="field-control"
       value={current}
       disabled={disabled}
+      aria-required={required ? 'true' : undefined}
       aria-invalid={invalid ? 'true' : undefined}
       aria-describedby={describedBy}
       onChange={handleChange}
@@ -59,7 +62,7 @@ export function SelectInput({
       onFocus={onFocus}
       onBlur={onBlur}
     >
-      <option value={EMPTY_CHOICE} />
+      <option value={EMPTY_CHOICE}>No selection</option>
       {options.map((option, index) => (
         <option key={index} value={String(option.value)}>
           {option.label}
