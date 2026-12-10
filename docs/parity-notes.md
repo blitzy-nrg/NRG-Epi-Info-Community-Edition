@@ -148,6 +148,7 @@ A passing proving test shows that the new rule holds, not that legacy is matched
 Under the legacy disposition rule of AAP 0.4.10, a legacy behaviour is carried only when the request's scope list or contract tables name it.
 
 - **Restore of deleted records (undelete):** no restore is provided, and a PUT on a deleted record returns 409.
+- **Save on navigation:** Before each move and before closing the form, legacy saves a dirty record if it is not an empty new record and passes required-field validation; a failed required-field check cancels the move [Epi.Windows.Enter/PresentationLogic/GuiMediator.Event.Handlers.cs:144-152, 237-247; Epi.Windows.Enter/Forms/EnterMainForm.cs:2056-2077; Epi.Windows.Enter/PresentationLogic/GuiMediator.cs:350-371]. The web client requires an explicit Save for draft values; when a move, Open, New, Forms or a load Retry would replace unsaved values, it offers **Keep editing** or **Discard changes** without saving, with a separate warning that the save may have completed if the create outcome is unknown (see `web/src/startup/launchParams.test.tsx`: `keeps the draft until discarding from %s`, `keeps Find results available when discarding is canceled`, `does not retry a position load over edits without confirmation` and `warns before leaving an uncertain create and never posts again on discard`).
 - **View, page, record and navigation events:** only Field Before, After and Click run.
 - **Check-code commands beyond the subset:** diagnosed and skipped, never executed.
 - **Repeat-last:** no scope item or contract names it.

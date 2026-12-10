@@ -28,11 +28,17 @@ type SearchableField = FieldDef & { fieldType: SearchableType };
 /** One criterion row; each field appears in at most one row. */
 type Criterion = { field: SearchableField; operator: Operator; operand: string };
 
-type Failure = { kind: 'connection'; detail: string } | { kind: 'notice'; message: string };
+type SearchOutcome = (
+  | { kind: 'results'; response: SearchResponse }
+  | { kind: 'validation'; rowErrors: Readonly<Record<string, string[]>>; aboveRows: string[] }
+  | { kind: 'connection'; detail: string }
+  | { kind: 'notice'; message: string }
+) & { revision: number };
 
-type SentSearch = { viewId: number; request: SearchRequest };
+type SentSearch = { viewId: number; request: SearchRequest; revision: number };
 
 const NO_MATCH = 'No records match.';
+const STALE_RESULTS = 'The criteria have changed; search again to update the results.';
 const SEARCH_FAILED = 'The search failed; try again.';
 
 function isSearchable(field: FieldDef): field is SearchableField {
@@ -116,8 +122,36 @@ function formatCell(field: FieldDef | undefined, value: Scalar | undefined): str
   return String(value);
 }
 
-function withoutKey(map: Readonly<Record<string, string[]>>, key: string): Record<string, string[]> {
-  return Object.fromEntries(Object.entries(map).filter(([name]) => name !== key));
+function failureOutcome(error: unknown, { request, revision }: SentSearch): SearchOutcome {
+  if (!(error instanceof ApiError)) {
+    return { kind: 'notice', message: SEARCH_FAILED, revision };
+  }
+  if (error.status === 400) {
+    // Request-shape keys such as `criteria` can also be real field names; only field errors use the sent names.
+    const namesField =
+      error.code === 'invalid_criteria' || error.code === 'unknown_field' || error.code === 'unsupported_field';
+    const sentFields = new Set(namesField ? request.criteria.map(({ field }) => field) : []);
+    const fieldEntries: [string, string[]][] = [];
+    const aboveRows: string[] = [];
+    for (const [key, messages] of Object.entries(error.errors ?? {})) {
+      if (messages.length === 0) {
+        continue;
+      }
+      if (sentFields.has(key)) {
+        fieldEntries.push([key, messages]);
+      } else {
+        aboveRows.push(...messages);
+      }
+    }
+    if (fieldEntries.length === 0 && aboveRows.length === 0) {
+      aboveRows.push(error.detail);
+    }
+    return { kind: 'validation', rowErrors: Object.fromEntries(fieldEntries), aboveRows, revision };
+  }
+  if (error.status === 503 || error.network) {
+    return { kind: 'connection', detail: error.detail, revision };
+  }
+  return { kind: 'notice', message: error.detail, revision };
 }
 
 /** Own keys only, so a field named like an Object.prototype member (`constructor`) never reads the prototype. */
@@ -321,14 +355,9 @@ export function FindRecordDialog({ definition, includeDeleted, onOpen, onClose }
     return byName;
   }, [definition]);
 
-  const [rows, setRows] = useState<Criterion[]>([]);
+  const [{ rows, revision }, setCriteria] = useState<{ rows: Criterion[]; revision: number }>({ rows: [], revision: 0 });
   const [selected, setSelected] = useState('');
-  // Messages keyed as the API sends them (a field name or `criteria`), or by field name for the local block.
-  const [errors, setErrors] = useState<Readonly<Record<string, string[]>>>({});
-  // The 400 detail shown above the rows when the problem names no key.
-  const [problemDetail, setProblemDetail] = useState<string | null>(null);
-  const [failure, setFailure] = useState<Failure | null>(null);
-  const [response, setResponse] = useState<SearchResponse | null>(null);
+  const [outcome, setOutcome] = useState<SearchOutcome | null>(null);
   const [searching, setSearching] = useState(false);
   const lastSearch = useRef<SentSearch | null>(null);
   const activeSearch = useRef<AbortController | null>(null);
@@ -345,13 +374,28 @@ export function FindRecordDialog({ definition, includeDeleted, onOpen, onClose }
   const pickerValue = available.some((field) => field.name === selected) ? selected : (available.at(0)?.name ?? '');
   const noneLeft = available.length === 0;
 
-  // A key naming a current row shows under that row; `criteria` and every other key show above the rows.
-  const aboveRows = [
-    ...(problemDetail === null ? [] : [problemDetail]),
-    ...Object.entries(errors)
-      .filter(([key]) => !chosen.has(key))
-      .flatMap(([, messages]) => messages),
-  ];
+  const currentOutcome = outcome?.revision === revision ? outcome : null;
+  const validation = currentOutcome?.kind === 'validation' ? currentOutcome : null;
+  const rowErrors = validation?.rowErrors ?? {};
+  const aboveRows = validation?.aboveRows ?? [];
+  const response = currentOutcome?.kind === 'results' ? currentOutcome.response : null;
+  const staleResults = outcome?.kind === 'results' && currentOutcome === null;
+  // A connection failure still offers Retry for the exact request, even after the criteria change.
+  const connectionFailure = outcome?.kind === 'connection' ? outcome : null;
+
+  let status = '';
+  if (searching && connectionFailure === null) {
+    status = 'Searching…';
+  } else if (staleResults) {
+    status = STALE_RESULTS;
+  } else if (response !== null && response.items.length > 0 && !response.truncated) {
+    status = response.total === 1 ? '1 record matches.' : `${response.total} records match.`;
+  } else if (validation !== null) {
+    status = rows.flatMap(({ field }) => {
+      const messages = messagesFor(rowErrors, field.name);
+      return messages.length === 0 ? [] : [`${promptOf(field)}: ${messages.join(' ')}`];
+    }).join(' ');
+  }
 
   function addCriterion(): void {
     const field = available.find((candidate) => candidate.name === pickerValue);
@@ -360,43 +404,22 @@ export function FindRecordDialog({ definition, includeDeleted, onOpen, onClose }
     }
     const row: Criterion = { field, operator: '=', operand: initialOperand(field) };
     const next = [...rows, row];
-    setRows(next);
+    setCriteria((previous) => ({ rows: next, revision: previous.revision + 1 }));
     setSelected(nextAvailable(searchable, next, field.name));
   }
 
   function removeCriterion(name: string): void {
     const next = rows.filter((row) => row.field.name !== name);
-    setRows(next);
+    setCriteria((previous) => ({ rows: next, revision: previous.revision + 1 }));
     // With every field chosen the picker was empty, so the returned field becomes the selection.
     setSelected(nextAvailable(searchable, next, pickerValue === '' ? name : pickerValue));
-    setErrors((previous) => withoutKey(previous, name));
   }
 
   function updateRow(name: string, change: RowChange): void {
-    setRows((previous) => previous.map((row) => (row.field.name === name ? { ...row, ...change } : row)));
-  }
-
-  function showFailure(error: unknown): void {
-    if (!(error instanceof ApiError)) {
-      setFailure({ kind: 'notice', message: SEARCH_FAILED });
-      return;
-    }
-    if (error.status === 400) {
-      const map: Readonly<Record<string, string[]>> = error.errors ?? {};
-      const keyed = Object.entries(map).filter(([, messages]) => messages.length > 0);
-      if (keyed.length === 0) {
-        setProblemDetail(error.detail);
-      } else {
-        setErrors(Object.fromEntries(keyed));
-      }
-      setFailure(null);
-      return;
-    }
-    if (error.status === 503 || error.network) {
-      setFailure({ kind: 'connection', detail: error.detail });
-      return;
-    }
-    setFailure({ kind: 'notice', message: error.detail });
+    setCriteria((previous) => ({
+      rows: previous.rows.map((row) => (row.field.name === name ? { ...row, ...change } : row)),
+      revision: previous.revision + 1,
+    }));
   }
 
   async function send(search: SentSearch): Promise<void> {
@@ -408,12 +431,11 @@ export function FindRecordDialog({ definition, includeDeleted, onOpen, onClose }
     try {
       const result = await api.searchRecords(search.viewId, search.request, { signal });
       if (!signal.aborted) {
-        setFailure(null);
-        setResponse(result);
+        setOutcome({ kind: 'results', response: result, revision: search.revision });
       }
     } catch (error) {
       if (!signal.aborted) {
-        showFailure(error);
+        setOutcome(failureOutcome(error, search));
       }
     } finally {
       if (!signal.aborted) {
@@ -424,21 +446,23 @@ export function FindRecordDialog({ definition, includeDeleted, onOpen, onClose }
   }
 
   function search(): void {
-    setErrors({});
-    setProblemDetail(null);
-    setFailure(null);
-    setResponse(null);
     const blocked = rows.filter(isBlocked);
     if (blocked.length > 0) {
-      setErrors(Object.fromEntries(blocked.map((row): [string, string[]] => [row.field.name, [FindMessages.NUMBER]])));
+      setOutcome({
+        kind: 'validation',
+        rowErrors: Object.fromEntries(blocked.map((row): [string, string[]] => [row.field.name, [FindMessages.NUMBER]])),
+        aboveRows: [],
+        revision,
+      });
       return;
     }
     const request: SearchRequest = {
       criteria: rows.map((row) => ({ field: row.field.name, value: serialise(row) })),
       includeDeleted,
     };
-    const sent: SentSearch = { viewId: definition.viewId, request };
+    const sent: SentSearch = { viewId: definition.viewId, request, revision };
     lastSearch.current = sent;
+    setOutcome(null);
     void send(sent);
   }
 
@@ -462,6 +486,7 @@ export function FindRecordDialog({ definition, includeDeleted, onOpen, onClose }
         onKeyDown={onKeyDown}
       >
         <h2 id={titleId}>Find record</h2>
+        <p role="status" className="visually-hidden">{status}</p>
         <label htmlFor={pickerId} className="field-label">
           Field
         </label>
@@ -496,7 +521,7 @@ export function FindRecordDialog({ definition, includeDeleted, onOpen, onClose }
             key={row.field.name}
             row={row}
             id={`${rowIdBase}-row${index}`}
-            messages={messagesFor(errors, row.field.name)}
+            messages={messagesFor(rowErrors, row.field.name)}
             onChange={(change) => updateRow(row.field.name, change)}
             onRemove={() => removeCriterion(row.field.name)}
           />
@@ -512,10 +537,11 @@ export function FindRecordDialog({ definition, includeDeleted, onOpen, onClose }
         <button type="button" className="button" onClick={onClose}>
           Close
         </button>
-        {failure?.kind === 'connection' ? (
-          <ConnectionBanner detail={failure.detail} onRetry={retry} busy={searching} />
+        {connectionFailure !== null ? (
+          <ConnectionBanner detail={connectionFailure.detail} onRetry={retry} busy={searching} />
         ) : null}
-        {failure?.kind === 'notice' ? <Notice tone="error" message={failure.message} /> : null}
+        {outcome?.kind === 'notice' ? <Notice tone="error" message={outcome.message} /> : null}
+        {staleResults ? <p>{STALE_RESULTS}</p> : null}
         {response !== null && response.items.length === 0 ? <Notice message={NO_MATCH} /> : null}
         {response?.truncated ? (
           <p role="status">{`Showing the first 200 of ${response.total} matches; refine the search.`}</p>

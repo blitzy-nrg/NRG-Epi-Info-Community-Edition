@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { RefObject } from 'react';
 import { ApiError, api } from '../api/client';
 import type { FormDefinition, FormSummary, SearchResult } from '../api/contract';
 import { ConfirmDialog } from '../components/ConfirmDialog';
@@ -15,6 +16,7 @@ import {
   UNCERTAIN_SAVE_MESSAGE,
   canGoTo,
   canMove,
+  hasUnsavedChanges,
   permissionsOf,
   positionText,
 } from '../state/recordSession';
@@ -69,6 +71,9 @@ export function FormWorkspace({ form, initialPosition, onClose }: FormWorkspaceP
   const [attempt, setAttempt] = useState(0);
   const [result, setResult] = useState<DefinitionResult | null>(null);
   const [retrying, setRetrying] = useState(false);
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  useWorkspaceEntryFocus(headingRef);
+  const returnFocusTo = useFocusReturn(!retrying, headingRef);
 
   useEffect(() => {
     // Cleanup aborts the earlier request on a StrictMode re-run, a form change, or a retry.
@@ -100,6 +105,7 @@ export function FormWorkspace({ form, initialPosition, onClose }: FormWorkspaceP
       <WorkspaceSession
         key={viewId}
         definition={current.definition}
+        headingRef={headingRef}
         initialPosition={initialPosition}
         onClose={onClose}
       />
@@ -109,6 +115,7 @@ export function FormWorkspace({ form, initialPosition, onClose }: FormWorkspaceP
   // The banner stays up while the retry is in flight, showing its own progress, so the failure is replaced only by
   // the retry's outcome.
   const retry = (): void => {
+    returnFocusTo(document.activeElement);
     setRetrying(true);
     setAttempt((previous) => previous + 1);
   };
@@ -124,7 +131,7 @@ export function FormWorkspace({ form, initialPosition, onClose }: FormWorkspaceP
 
   return (
     <main className="workspace">
-      <h1>{form.name}</h1>
+      <h1 ref={headingRef} tabIndex={-1}>{form.name}</h1>
       {status}
       <button type="button" className="button" onClick={onClose}>
         Forms
@@ -138,7 +145,10 @@ export function FormWorkspace({ form, initialPosition, onClose }: FormWorkspaceP
 type WorkspaceView = 'editor' | 'grid';
 
 /** A record to open once the session is idle: the controller drops a command that arrives while a request runs. */
-type QueuedOpen = { id: string; candidate: number | undefined };
+type QueuedOpen = { id: string; candidate: number | undefined; opener: Element | null };
+
+/** A draft-replacing action waiting for the user to discard the unsaved draft or keep editing; `run` performs it. */
+type DraftExit = { run: () => void; message: string };
 
 /** Session notices that report where the shown record stands; every other notice is an error detail. */
 const NAVIGATION_NOTICES: ReadonlySet<string> = new Set([DELETED_NOTICE, POSITION_CHANGED_NOTICE, RECORD_GONE_NOTICE]);
@@ -146,31 +156,55 @@ const NAVIGATION_NOTICES: ReadonlySet<string> = new Set([DELETED_NOTICE, POSITIO
 const DELETE_TITLE = 'Delete record';
 const DELETE_MESSAGE =
   'Mark this record as deleted? Deleted records are hidden unless Show deleted records is on, and cannot be restored.';
+const DISCARD_TITLE = 'Discard unsaved changes?';
+const DISCARD_MESSAGE = 'Your unsaved changes to this record will be lost.';
+const UNCERTAIN_DISCARD_MESSAGE =
+  'The save may have completed. The values on screen will be lost if you leave this draft.';
+
+// The previous screen or loading heading can unmount and leave focus on the page.
+function useWorkspaceEntryFocus(headingRef: RefObject<HTMLHeadingElement>): void {
+  useEffect(() => {
+    const active = document.activeElement;
+    if (active === null || active === document.body) {
+      headingRef.current?.focus();
+    }
+  }, [headingRef]);
+}
 
 /**
- * Returns focus to the control that started a request once the session is idle again. The workspace disables its
- * controls while a request runs, and a focused control that is disabled drops focus to the document body; focus
- * the user has moved elsewhere in the meantime stays where it is.
+ * Returns focus to the request's control, or the form heading if the control is gone or disabled. Focus the user
+ * has moved elsewhere stays there; focus parked on the heading by a closing dialog can return to the control.
  */
-function useFocusReturn(idle: boolean): (control: Element | null) => void {
-  const pending = useRef<HTMLElement | null>(null);
+function useFocusReturn(idle: boolean, fallback: RefObject<HTMLHeadingElement>): (control: Element | null) => void {
+  const pending = useRef<HTMLElement | null | undefined>(undefined);
 
   useEffect(() => {
     const control = pending.current;
-    if (!idle || control === null) {
+    if (!idle || control === undefined) {
       return;
     }
 
-    pending.current = null;
+    pending.current = undefined;
     const active = document.activeElement;
-    if ((active === null || active === document.body) && control.isConnected && !control.matches(':disabled')) {
+    if (active !== null && active !== document.body && active !== fallback.current) {
+      return;
+    }
+
+    if (control?.isConnected && !control.matches(':disabled')) {
       control.focus();
     }
-  }, [idle]);
+    if (document.activeElement === active) {
+      fallback.current?.focus();
+    }
+  }, [idle, fallback]);
 
-  return (control) => {
-    pending.current = control instanceof HTMLElement ? control : null;
-  };
+  return useCallback((control: Element | null) => {
+    // Only restore focus to a button or the go-to input, where Enter starts a move. Do not restore focus to
+    // any other element, such as a data field: focusing a field fires FieldBefore check code.
+    pending.current = control instanceof HTMLElement && control.matches('button, .top-bar-go-to input')
+      ? control
+      : null;
+  }, []);
 }
 
 type RequestFailureProps = {
@@ -281,6 +315,7 @@ function SaveOutcomePanel({
 
 type WorkspaceSessionProps = {
   definition: FormDefinition;
+  headingRef: RefObject<HTMLHeadingElement>;
   initialPosition: number | undefined;
   onClose: () => void;
 };
@@ -294,17 +329,19 @@ type WorkspaceSessionProps = {
  * disabled while one runs, as legacy EnableDisableNavigationButtons kept the toolbar in step with the record, and an
  * open chosen from the list, Find or the save-outcome panel waits for the request in flight instead of being lost.
  */
-function WorkspaceSession({ definition, initialPosition, onClose }: WorkspaceSessionProps): JSX.Element {
+function WorkspaceSession({ definition, headingRef, initialPosition, onClose }: WorkspaceSessionProps): JSX.Element {
   const { state, actions } = useRecordSession(definition, { initialPosition });
   const [view, setView] = useState<WorkspaceView>('editor');
   const [findOpen, setFindOpen] = useState(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
+  const [draftExit, setDraftExit] = useState<DraftExit | null>(null);
   const [queuedOpen, setQueuedOpen] = useState<QueuedOpen | null>(null);
   const [dismissedFailure, setDismissedFailure] = useState<PendingError | null>(null);
   const deleteOpener = useRef<HTMLElement | null>(null);
 
+  useWorkspaceEntryFocus(headingRef);
   const idle = state.busy === null;
-  const returnFocusTo = useFocusReturn(idle);
+  const returnFocusTo = useFocusReturn(idle, headingRef);
 
   useEffect(() => {
     if (queuedOpen === null || !idle) {
@@ -312,38 +349,73 @@ function WorkspaceSession({ definition, initialPosition, onClose }: WorkspaceSes
     }
 
     setQueuedOpen(null);
+    returnFocusTo(queuedOpen.opener);
     void actions.open(queuedOpen.id, queuedOpen.candidate);
-  }, [queuedOpen, idle, actions]);
+  }, [queuedOpen, idle, actions, returnFocusTo]);
+
+  const hasUncertainSave = state.uncertainSave !== null;
+  const needsDiscard = hasUnsavedChanges(state) || hasUncertainSave;
+  const leaveDraft = useCallback((run: (opener: Element | null) => void): void => {
+    const opener = document.activeElement;
+    if (!needsDiscard) {
+      run(opener);
+      return;
+    }
+
+    setDraftExit({
+      run: () => run(opener),
+      message: hasUncertainSave ? UNCERTAIN_DISCARD_MESSAGE : DISCARD_MESSAGE,
+    });
+  }, [hasUncertainSave, needsDiscard]);
+
+  const editorActions = useMemo(() => ({
+    ...actions,
+    newRecord: () => leaveDraft(actions.newRecord),
+  }), [actions, leaveDraft]);
 
   /** Every record move shows the editor, as legacy navigation always showed the record. */
   const move = (run: () => void): void => {
-    returnFocusTo(document.activeElement);
-    setView('editor');
-    run();
+    leaveDraft((opener) => {
+      returnFocusTo(opener);
+      setView('editor');
+      run();
+    });
   };
 
   const goTo = (position: number): void => {
     if (canGoTo(state)) {
       move(() => {
+        // The session clamps against a fresh count, not the one in the toolbar.
         actions.goTo(String(position));
       });
     }
   };
 
   /** Opens a record by id; `candidate` is the ordinal the session verifies when deleted records are shown. */
-  const openRecord = (id: string, candidate: number | undefined): void => {
-    setView('editor');
-    setQueuedOpen({ id, candidate });
+  const openRecord = (id: string, candidate: number | undefined, beforeOpen?: () => void): void => {
+    leaveDraft((opener) => {
+      beforeOpen?.();
+      setView('editor');
+      setQueuedOpen({ id, candidate, opener });
+    });
   };
 
   const openFound = (found: SearchResult): void => {
-    setFindOpen(false);
-    openRecord(found.globalRecordId, found.position);
+    openRecord(found.globalRecordId, found.position, () => setFindOpen(false));
   };
 
-  const runFromControl = (run: () => Promise<void>): void => {
-    returnFocusTo(document.activeElement);
+  const runFromControl = (run: () => Promise<void>, opener = document.activeElement): void => {
+    returnFocusTo(opener);
     void run();
+  };
+
+  const retry = (): void => {
+    const request = state.pendingError?.retry;
+    if (request?.kind === 'mount' || request?.kind === 'loadAt' || (request?.kind === 'open' && !request.keepDrafts)) {
+      leaveDraft((opener) => runFromControl(actions.retry, opener));
+    } else {
+      runFromControl(actions.retry);
+    }
   };
 
   const requestDelete = (): void => {
@@ -354,7 +426,7 @@ function WorkspaceSession({ definition, initialPosition, onClose }: WorkspaceSes
 
   const confirmDelete = (): void => {
     setConfirmOpen(false);
-    // The dialog hands focus back to the Delete button, which is disabled while the delete runs.
+    // The dialog can park focus on the heading while Delete is disabled.
     returnFocusTo(deleteOpener.current);
     void actions.remove();
   };
@@ -373,6 +445,7 @@ function WorkspaceSession({ definition, initialPosition, onClose }: WorkspaceSes
     <main className="workspace">
       <TopBar
         formName={definition.name}
+        headingRef={headingRef}
         positionText={positionText(state)}
         count={state.count}
         canMove={moves}
@@ -391,7 +464,7 @@ function WorkspaceSession({ definition, initialPosition, onClose }: WorkspaceSes
         onGoTo={goTo}
         goToDisabled={!idle}
       >
-        <button type="button" className="button" onClick={onClose}>
+        <button type="button" className="button" onClick={() => leaveDraft(onClose)}>
           Forms
         </button>
         <button
@@ -399,7 +472,8 @@ function WorkspaceSession({ definition, initialPosition, onClose }: WorkspaceSes
           className="button"
           aria-pressed={view === 'grid'}
           onClick={() => {
-            setView('grid');
+            // Toggle back to the editor with the draft intact.
+            setView((current) => (current === 'grid' ? 'editor' : 'grid'));
           }}
         >
           Records
@@ -419,9 +493,7 @@ function WorkspaceSession({ definition, initialPosition, onClose }: WorkspaceSes
         <RequestFailure
           pending={pending}
           busy={!idle}
-          onRetry={() => {
-            runFromControl(actions.retry);
-          }}
+          onRetry={retry}
           onDismiss={() => {
             setDismissedFailure(pending);
           }}
@@ -451,7 +523,7 @@ function WorkspaceSession({ definition, initialPosition, onClose }: WorkspaceSes
         />
       ) : null}
       {view === 'editor' ? (
-        <RecordEditor definition={definition} state={state} actions={actions} onRequestDelete={requestDelete} />
+        <RecordEditor definition={definition} state={state} actions={editorActions} onRequestDelete={requestDelete} />
       ) : (
         <RecordGrid
           definition={definition}
@@ -478,10 +550,25 @@ function WorkspaceSession({ definition, initialPosition, onClose }: WorkspaceSes
           message={DELETE_MESSAGE}
           confirmLabel="Delete"
           cancelLabel="Cancel"
+          returnFocusRef={headingRef}
           onConfirm={confirmDelete}
           onCancel={() => {
             setConfirmOpen(false);
           }}
+        />
+      ) : null}
+      {draftExit !== null ? (
+        <ConfirmDialog
+          title={DISCARD_TITLE}
+          message={draftExit.message}
+          confirmLabel="Discard changes"
+          cancelLabel="Keep editing"
+          returnFocusRef={headingRef}
+          onConfirm={() => {
+            setDraftExit(null);
+            draftExit.run();
+          }}
+          onCancel={() => setDraftExit(null)}
         />
       ) : null}
     </main>

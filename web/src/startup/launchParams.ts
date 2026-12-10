@@ -14,8 +14,9 @@ const DIGITS = /^[0-9]+$/;
  * Reads the launch parameters from a location search string, with or without its leading `?`.
  *
  * Names match ignoring case and values are trimmed, as CommandLine lower-cases switch names and trims values.
- * A name given more than once, counting case variants, yields null for that member: legacy GetArgument throws
- * on a repeated switch, so nothing is opened.
+ * Legacy GetArgument throws on a repeated switch and aborts startup. Here only the repeated member becomes null
+ * (counting case variants): a repeated `view` leaves the forms list visible, while a repeated `record` still lets
+ * a valid `view` open at position 1.
  */
 export function readLaunchParams(search: string): LaunchParams {
   const views: string[] = [];

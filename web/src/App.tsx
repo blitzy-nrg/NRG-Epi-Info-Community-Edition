@@ -1,5 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
-import { api } from './api/client';
+import { useState } from 'react';
 import type { FormSummary } from './api/contract';
 import { FormWorkspace } from './screens/FormWorkspace';
 import { FormsList } from './screens/FormsList';
@@ -7,8 +6,8 @@ import { findLaunchForm, readLaunchParams } from './startup/launchParams';
 
 // The client's screen controller, the web counterpart of the legacy EnterMainForm view flow: Open View shows the
 // forms list, choosing a form opens it (OpenView), and Close View returns to the list. EntryPoint.Main's
-// open-a-view-by-name start is the launch-parameter lookup below. There is no router: the current screen is held
-// here in state, and every data load belongs to the screens.
+// open-a-view-by-name start uses the loaded forms list. There is no router: the current screen is held here in
+// state, and every data load belongs to the screens.
 
 export type AppProps = {
   /** The location search string holding the launch parameters; `window.location.search` when omitted. */
@@ -45,46 +44,25 @@ function closeForm(state: AppState): AppState {
 export function App(props: AppProps): JSX.Element {
   const [state, setState] = useState<AppState>(INITIAL_STATE);
   const { screen } = state;
-  const launchLookup = useRef<AbortController | null>(null);
 
   // Launch parameters are read once, at start-up, as legacy read its command line once; a later `search` prop
   // does not reopen anything.
-  useEffect(() => {
-    const { view, record } = readLaunchParams(props.search ?? window.location.search);
+  const [{ view, record }] = useState(() => readLaunchParams(props.search ?? window.location.search));
+
+  const openFromLaunch = (forms: FormSummary[]): void => {
     if (view === null) {
       return;
     }
-
-    // StrictMode re-runs this effect in development; cleanup aborts the earlier lookup.
-    const controller = new AbortController();
-    const { signal } = controller;
-    launchLookup.current = controller;
-    void api.listForms({ signal }).then(
-      (forms) => {
-        if (signal.aborted) {
-          return;
-        }
-        const form = findLaunchForm(forms, view);
-        if (form === null) {
-          // An unknown view leaves the forms list on screen.
-          return;
-        }
-        // The forms list stays usable while this lookup runs, so a form the user opened first wins over the
-        // launch result, even after the user has gone back to the list.
-        setState((current) => (current.opens === 0 ? openForm(current, form, record ?? 1) : current));
-      },
-      () => {
-        // The forms list loads the same list and shows its own failure with Retry; the launch is not retried.
-      },
-    );
-    return () => {
-      controller.abort();
-      launchLookup.current = null;
-    };
-  }, []);
+    const form = findLaunchForm(forms, view);
+    if (form === null) {
+      // An unknown view leaves the forms list on screen.
+      return;
+    }
+    // A form the user opened first wins over the launch result, even after the user has gone back to the list.
+    setState((current) => (current.opens === 0 ? openForm(current, form, record ?? 1) : current));
+  };
 
   const openFromList = (form: FormSummary): void => {
-    launchLookup.current?.abort();
     setState((current) => openForm(current, form, 1));
   };
 
@@ -105,7 +83,7 @@ export function App(props: AppProps): JSX.Element {
         // The workspace root is the page's main landmark, so the forms list gets one here too; no style targets
         // the element, so the wrapper changes nothing visible.
         <main>
-          <FormsList onOpen={openFromList} />
+          <FormsList onOpen={openFromList} onLoaded={openFromLaunch} />
         </main>
       )}
     </div>

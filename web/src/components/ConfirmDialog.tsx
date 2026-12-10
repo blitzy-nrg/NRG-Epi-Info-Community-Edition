@@ -64,12 +64,39 @@ function canFocus(element: Element | null): element is HTMLElement {
   return element.checkVisibility({ visibilityProperty: true });
 }
 
-function tabbableWithin(container: HTMLElement): HTMLElement[] {
+function tabOrder(tabIndex: number): number {
   // Positive tabindex values precede the implicit and explicit zeroes.
-  const order = (element: HTMLElement): number => element.tabIndex || Number.POSITIVE_INFINITY;
-  return Array.from(container.querySelectorAll<HTMLElement>(TABBABLE))
-    .filter((element) => element.tabIndex >= 0 && canFocus(element))
-    .sort((left, right) => order(left) - order(right));
+  return tabIndex || Number.POSITIVE_INFINITY;
+}
+
+function candidatesInTabOrder(candidates: NodeListOf<HTMLElement>): HTMLElement[] {
+  return Array.from(candidates)
+    .filter((element) => element.tabIndex >= 0)
+    .sort((left, right) => tabOrder(left.tabIndex) - tabOrder(right.tabIndex));
+}
+
+function hasTabStopBeyond(candidates: NodeListOf<HTMLElement>, active: HTMLElement, backwards: boolean): boolean {
+  const activeOrder = tabOrder(active.tabIndex);
+  const direction = backwards ? Node.DOCUMENT_POSITION_PRECEDING : Node.DOCUMENT_POSITION_FOLLOWING;
+  const edge = backwards ? 0 : candidates.length - 1;
+  const step = backwards ? 1 : -1;
+  // One usable stop beyond the active control is enough to leave movement native.
+  // Start at the relevant DOM edge so the usual zero-tabindex case finds it quickly.
+  for (let index = edge; index >= 0 && index < candidates.length; index += step) {
+    const candidate = candidates[index];
+    const tabIndex = candidate.tabIndex;
+    if (tabIndex < 0) {
+      continue;
+    }
+    const order = tabOrder(tabIndex);
+    const beyond = order === activeOrder
+      ? (active.compareDocumentPosition(candidate) & direction) !== 0
+      : (backwards ? order < activeOrder : order > activeOrder);
+    if (beyond && canFocus(candidate)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function tryFocus(element: HTMLElement | null): boolean {
@@ -92,7 +119,7 @@ function recoverFocus(modal: ModalEntry): void {
   if (focusInside(modal, modal.lastFocused) || focusInside(modal, modal.initialFocusRef.current)) {
     return;
   }
-  if (!tabbableWithin(modal.dialog).some(tryFocus)) {
+  if (!candidatesInTabOrder(modal.dialog.querySelectorAll<HTMLElement>(TABBABLE)).some(tryFocus)) {
     tryFocus(modal.dialog);
   }
 }
@@ -190,24 +217,37 @@ function handleKeyDown(modal: ModalEntry, event: ModalKey, fromOutside = false):
   if (event.key !== 'Tab') {
     return;
   }
-  const tabbable = tabbableWithin(modal.dialog);
+  const { dialog } = modal;
+  const candidates = dialog.querySelectorAll<HTMLElement>(TABBABLE);
   const active = document.activeElement;
-  const index = active instanceof HTMLElement ? tabbable.indexOf(active) : -1;
+  if (
+    !fromOutside &&
+    active instanceof HTMLElement &&
+    active !== dialog &&
+    dialog.contains(active) &&
+    active.tabIndex >= 0 &&
+    active.matches(TABBABLE) &&
+    canFocus(active) &&
+    hasTabStopBeyond(candidates, active, event.shiftKey)
+  ) {
+    return;
+  }
+
+  event.preventDefault();
+  const ordered = candidatesInTabOrder(candidates);
+  const index = canFocus(active) ? ordered.indexOf(active) : -1;
   const step = event.shiftKey ? -1 : 1;
   const next = index + step;
-  const count = tabbable.length;
-  if (fromOutside || index < 0 || next < 0 || next >= count) {
-    event.preventDefault();
-    const wrap = event.shiftKey ? count - 1 : 0;
-    const target = index < 0 || next < 0 || next >= count ? wrap : next;
-    for (let attempt = 0, candidate = target; attempt < count; attempt += 1) {
-      if (tryFocus(tabbable[candidate] ?? null)) {
-        return;
-      }
-      candidate = (candidate + step + count) % count;
+  const count = ordered.length;
+  const wrap = event.shiftKey ? count - 1 : 0;
+  const target = index < 0 || next < 0 || next >= count ? wrap : next;
+  for (let attempt = 0, candidate = target; attempt < count; attempt += 1) {
+    if (tryFocus(ordered[candidate] ?? null)) {
+      return;
     }
-    tryFocus(modal.dialog);
+    candidate = (candidate + step + count) % count;
   }
+  tryFocus(dialog);
 }
 
 function onDocumentKeyDown(event: globalThis.KeyboardEvent): void {

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api, ApiError } from '../api/client';
 import type { FormSummary } from '../api/contract';
 import { ConnectionBanner } from '../components/ConnectionBanner';
@@ -7,6 +7,8 @@ import { Notice } from '../components/Notice';
 export type FormsListProps = {
   /** Opens the workspace of the chosen form. */
   onOpen: (form: FormSummary) => void;
+  /** Receives the list after a successful initial load or Retry. */
+  onLoaded?: (forms: FormSummary[]) => void;
 };
 
 /**
@@ -33,12 +35,18 @@ function pageCountText(pageCount: number): string {
  * form hands it to `onOpen`; the list itself only reads. It loads once on mount, and again only when the
  * user retries after a connection failure.
  */
-export function FormsList({ onOpen }: FormsListProps): JSX.Element {
+export function FormsList({ onOpen, onLoaded }: FormsListProps): JSX.Element {
   // Each increment runs the load effect once more; nothing else re-requests the list.
   const [attempt, setAttempt] = useState(0);
   const [forms, setForms] = useState<FormSummary[] | null>(null);
   const [failure, setFailure] = useState<LoadFailure | null>(null);
   const [loading, setLoading] = useState(true);
+  const loadedCallback = useRef(onLoaded);
+
+  // A new callback receives future results without triggering another load.
+  useEffect(() => {
+    loadedCallback.current = onLoaded;
+  }, [onLoaded]);
 
   useEffect(() => {
     // Cleanup aborts the earlier request when StrictMode re-runs the effect or a retry replaces it.
@@ -52,6 +60,7 @@ export function FormsList({ onOpen }: FormsListProps): JSX.Element {
         setForms(result);
         setFailure(null);
         setLoading(false);
+        loadedCallback.current?.(result);
       },
       (caught: unknown) => {
         if (signal.aborted) {

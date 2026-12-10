@@ -1555,9 +1555,10 @@ export function createSessionController(
       }
 
       // The entry is clamped to the fresh count, not to the count shown when it was typed.
+      // Keep it unclamped for Retry if that count cannot be read.
       const seq = begin('loading');
       await settle(seq, () =>
-        loadNear(seq, () => entry, null, loadAtRetry, clampPosition(entry, state.count), false),
+        loadNear(seq, () => entry, null, loadAtRetry, entry, false),
       );
     },
 

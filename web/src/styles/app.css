@@ -27,6 +27,19 @@
   color-scheme: light dark;
 }
 
+/* Add clearance to the measured bar sizes for native focus targets, such as
+   date segments, that do not use the input's scroll margin. Without a bar
+   measurement, the corresponding padding stays auto. */
+html {
+  scroll-padding-block-start: calc(var(--top-bar-block-size) + var(--space-4));
+  scroll-padding-block-end: calc(var(--action-bar-block-size) + var(--space-4));
+}
+
+/* Include both the focus outline and its offset in the scroll target. */
+:where(button, input, select, textarea, a[href], [tabindex]) {
+  scroll-margin-block: calc(2 * var(--focus-ring-width));
+}
+
 body {
   margin: 0;
   font-family: var(--font-family);
@@ -580,6 +593,8 @@ fieldset:has(input[type="radio"][aria-invalid="true"]) {
   border-style: dashed;
 }
 
+/* Pointer feedback stays below invalid borders and keyboard focus rings.
+   Native checkboxes and radios use outlines because their borders are native. */
 @media (hover: hover) {
   :is(button, .button, .page-tab):not(:disabled, [aria-disabled="true"]):hover {
     border-color: var(--color-accent);
@@ -590,9 +605,25 @@ fieldset:has(input[type="radio"][aria-invalid="true"]) {
     border-color: var(--color-danger);
   }
 
+  :where(:is(input:not([type="checkbox"], [type="radio"]), select, textarea):enabled:not([aria-disabled="true"], [data-deleted="true"] *):hover) {
+    border-color: var(--color-text-muted);
+  }
+
+  :where(input:is([type="checkbox"], [type="radio"]):enabled:not([aria-disabled="true"], [data-deleted="true"] *):hover) {
+    outline: var(--focus-ring-width) solid var(--color-text-muted);
+  }
+
   .record-grid tbody tr:hover {
     background: var(--color-bg);
   }
+}
+
+:where(:is(input:not([type="checkbox"], [type="radio"]), select, textarea):enabled:not([aria-disabled="true"], [data-deleted="true"] *):active) {
+  border-color: var(--color-accent);
+}
+
+:where(input:is([type="checkbox"], [type="radio"]):enabled:not([aria-disabled="true"], [data-deleted="true"] *):active) {
+  outline: var(--focus-ring-width) solid var(--color-accent);
 }
 
 /* Touch has no hover; use an inset ring for the active state. */

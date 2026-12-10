@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { StrictMode } from 'react';
 import { App } from '../App';
 import { configureApi, resetApi } from '../api/client';
@@ -17,6 +17,7 @@ import type { LaunchParams } from './launchParams';
 // Node's Request, which openapi-fetch builds every call on, rejects relative URLs, so the client uses an absolute base.
 const BASE = 'http://api.test';
 const RECORD_COUNT = 5;
+const FORMS_UNAVAILABLE = 'The database is unavailable.';
 
 /* ---------------------------------------------------------------------------------------------- Fixtures */
 
@@ -54,25 +55,34 @@ const caseReport: FormDefinitionWithPermissions = {
   canUpdate: true,
 };
 
-const count: CountResponse = { count: RECORD_COUNT };
-
 function recordAt(position: number): RecordDto {
   return {
     globalRecordId: `rec-${position}`,
     uniqueKey: position * 10,
-    recStatus: 1,
+    recStatus: position === deletedPosition ? 0 : 1,
     position,
-    count: RECORD_COUNT,
+    count: recordCount,
     values: { LastName: `Name ${position}` },
   };
 }
 
 /* ------------------------------------------------------------------------------------------ Stub transport */
 
+/** The current record count reported by the stub. */
+let recordCount = RECORD_COUNT;
+/** The position marked as deleted, or null when none is deleted. */
+let deletedPosition: number | null = null;
+/** Whether the next forms list request returns a 503. */
+let failNextFormsRequest = false;
+/** The path of the next GET to fail at the transport layer, or null. */
+let failNextLoad: string | null = null;
+/** Whether the records list returns rows instead of a 404. */
+let serveRecordList = false;
 /** Every request the client sent, as "<METHOD> <pathname><search>". */
 let requests: string[] = [];
 
 const AT_PATH = /^\/api\/forms\/1\/records\/at\/([0-9]+)$/;
+const RECORD_PATH = /^\/api\/forms\/1\/records\/rec-([0-9]+)$/;
 const FORM_REQUEST = /^[A-Z]+ \/api\/forms\//;
 
 function json(status: number, body: unknown, contentType = 'application/json'): Response {
@@ -94,22 +104,49 @@ function notFound(): Response {
 }
 
 function route(method: string, path: string): Response {
+  if (method === 'POST' && path === '/api/forms/1/records/search') {
+    return json(200, { items: [recordAt(2)], total: 1, truncated: false });
+  }
+  const byId = RECORD_PATH.exec(path);
+  if (method === 'DELETE' && byId !== null) {
+    deletedPosition = Number(byId[1]);
+    return new Response(null, { status: 204 });
+  }
   if (method !== 'GET') {
     return notFound();
   }
   if (path === '/api/forms') {
+    if (failNextFormsRequest) {
+      failNextFormsRequest = false;
+      return json(
+        503,
+        {
+          type: 'about:blank',
+          title: 'Service Unavailable',
+          status: 503,
+          detail: FORMS_UNAVAILABLE,
+          code: 'database_unavailable',
+        },
+        'application/problem+json',
+      );
+    }
     return json(200, forms);
   }
   if (path === '/api/forms/1') {
     return json(200, caseReport);
   }
   if (path === '/api/forms/1/records/count') {
+    const count: CountResponse = { count: recordCount };
     return json(200, count);
   }
-  const at = AT_PATH.exec(path);
-  if (at !== null) {
-    const position = Number(at[1]);
-    if (position >= 1 && position <= RECORD_COUNT) {
+  if (path === '/api/forms/1/records' && serveRecordList) {
+    const items = Array.from({ length: recordCount }, (_, index) => recordAt(index + 1));
+    return json(200, { items, total: items.length, page: 1, pageSize: 50 });
+  }
+  const record = AT_PATH.exec(path) ?? byId;
+  if (record !== null) {
+    const position = Number(record[1]);
+    if (position >= 1 && position <= recordCount) {
       return json(200, recordAt(position));
     }
   }
@@ -121,6 +158,13 @@ function stubFetch(overrideGet?: (url: URL) => Response | Promise<Response> | un
   return (request) => {
     const url = new URL(request.url);
     requests.push(`${request.method} ${url.pathname}${url.search}`);
+    if (request.method === 'GET' && url.pathname === failNextLoad) {
+      failNextLoad = null;
+      return Promise.reject(new TypeError('Network unavailable'));
+    }
+    if (request.method === 'POST' && url.pathname === '/api/forms/1/records') {
+      return Promise.reject(new TypeError('Create response lost'));
+    }
     const response = request.method === 'GET' ? overrideGet?.(url) : undefined;
     return Promise.resolve(response ?? route(request.method, url.pathname));
   };
@@ -165,7 +209,12 @@ async function expectFormsList(): Promise<void> {
 }
 
 beforeEach(() => {
+  recordCount = RECORD_COUNT;
+  deletedPosition = null;
+  failNextLoad = null;
+  serveRecordList = false;
   requests = [];
+  failNextFormsRequest = false;
   configureApi({ baseUrl: BASE, fetch: stubFetch() });
 });
 
@@ -187,6 +236,56 @@ describe('App launch parameters', () => {
     // The record is loaded directly, not reached by navigating from the first one.
     expect(requestedPaths()).toContain('GET /api/forms/1/records/at/2');
     expect(requestedPaths()).not.toContain('GET /api/forms/1/records/at/1');
+  });
+
+  it.each([
+    { startup: 'healthy startup', failFirst: false, attempts: 1 },
+    { startup: 'startup with a 503 then Retry', failFirst: true, attempts: 2 },
+  ])('opens the requested record with one forms GET per attempt: $startup', async ({ failFirst, attempts }) => {
+    failNextFormsRequest = failFirst;
+    render(<App search="?view=CaseReport&record=2" />);
+
+    if (failFirst) {
+      const banner = await screen.findByRole('alert');
+      expect(banner.textContent).toContain(FORMS_UNAVAILABLE);
+      expect(requestedPaths()).toEqual(['GET /api/forms']);
+      const retry = screen.getByRole('button', { name: 'Retry' });
+      retry.focus();
+      fireEvent.click(retry);
+    }
+
+    await expectCaseReportAt('[2] of 5');
+    expect(shownLastName()).toBe('Name 2');
+    expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'CaseReport' }));
+    const paths = requestedPaths();
+    expect(paths.filter((path) => path === 'GET /api/forms')).toHaveLength(attempts);
+    expect(paths).toContain('GET /api/forms/1/records/at/2');
+    expect(paths).not.toContain('GET /api/forms/1/records/at/1');
+  });
+
+  it.each([false, true])('places focus when opening from the forms list (focus moved elsewhere: %s)', async (focusElsewhere) => {
+    render(
+      <>
+        <button type="button">Outside workspace</button>
+        <App search="" />
+      </>,
+    );
+
+    const open = await screen.findByRole('button', { name: 'CaseReport' });
+    open.focus();
+    fireEvent.click(open);
+    const loadingHeading = screen.getByRole('heading', { name: 'CaseReport' });
+    expect(document.activeElement).toBe(loadingHeading);
+
+    const otherControl = screen.getByRole('button', { name: 'Outside workspace' });
+    if (focusElsewhere) {
+      otherControl.focus();
+    }
+
+    await expectCaseReportAt('[1] of 5');
+    const heading = screen.getByRole('heading', { name: 'CaseReport' });
+    expect(heading).not.toBe(loadingHeading);
+    expect(document.activeElement).toBe(focusElsewhere ? otherControl : heading);
   });
 
   it('matches the view name ignoring case', async () => {
@@ -231,6 +330,302 @@ describe('App launch parameters', () => {
 
     await expectCaseReportAt('[2] of 5');
     expect(requestedPaths()).toContain('GET /api/forms/1/records/at/2');
+  });
+
+  it('lets a form opened from the list win over the launch parameters', async () => {
+    render(<App search="?view=CaseReport&record=2" />);
+    await expectCaseReportAt('[2] of 5');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Forms' }));
+    await expectFormsList();
+    // The list read again on return does not reopen the launch form.
+    expect(requestedPaths().filter((path) => path === 'GET /api/forms')).toHaveLength(2);
+    expect(screen.queryByLabelText('Record position')).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'CaseReport' }));
+    await expectCaseReportAt('[1] of 5');
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+});
+
+describe('App workspace', () => {
+  it.each<[string, number]>([
+    ['10', 10],
+    ['20', 12],
+  ])('loads Go to entry %s at position %i using the fresh count', async (entry, position) => {
+    render(<App search="?view=CaseReport" />);
+
+    await expectCaseReportAt('[1] of 5');
+    recordCount = 12;
+    const before = requestedPaths().length;
+    fireEvent.change(screen.getByLabelText('Go to record'), { target: { value: entry } });
+    fireEvent.click(screen.getByRole('button', { name: 'Go' }));
+
+    await expectCaseReportAt(`[${position}] of 12`);
+    expect(shownLastName()).toBe(`Name ${position}`);
+    expect(requestedPaths().slice(before)).toEqual([
+      'GET /api/forms/1/records/count',
+      `GET /api/forms/1/records/at/${position}`,
+    ]);
+  });
+
+  it('retries a failed Go to count without losing the entered position', async () => {
+    render(<App search="?view=CaseReport" />);
+
+    await expectCaseReportAt('[1] of 5');
+    recordCount = 12;
+    failNextLoad = '/api/forms/1/records/count';
+    const before = requestedPaths().length;
+    const goTo = screen.getByLabelText('Go to record');
+    fireEvent.change(goTo, { target: { value: '10' } });
+    fireEvent.keyDown(goTo, { key: 'Enter' });
+
+    const banner = await screen.findByRole('alert');
+    expect(banner.textContent).toContain('The server could not be reached.');
+    expect(shownLastName()).toBe('Name 1');
+    expect(requestedPaths().slice(before)).toEqual(['GET /api/forms/1/records/count']);
+    fireEvent.click(within(banner).getByRole('button', { name: 'Retry' }));
+
+    await waitFor(() => {
+      expect(requestedPaths().slice(before)).toEqual([
+        'GET /api/forms/1/records/count',
+        'GET /api/forms/1/records/count',
+        'GET /api/forms/1/records/at/10',
+      ]);
+    });
+    await expectCaseReportAt('[10] of 12');
+    expect(shownLastName()).toBe('Name 10');
+  });
+
+  it('shows the current range and sends nothing for a non-integer Go to entry', async () => {
+    render(<App search="?view=CaseReport" />);
+
+    await expectCaseReportAt('[1] of 5');
+    const before = requests.length;
+    fireEvent.change(screen.getByLabelText('Go to record'), { target: { value: '2.5' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Go' }));
+
+    expect(screen.getByRole('alert').textContent).toBe('Enter a position from 1 to 5.');
+    expect(requests).toHaveLength(before);
+  });
+
+  it.each(['Next record', 'Forms', 'New'])('keeps the draft until discarding from %s', async (action) => {
+    render(<App search="?view=CaseReport" />);
+
+    await expectCaseReportAt('[1] of 5');
+    fireEvent.change(screen.getByLabelText('Last Name'), { target: { value: 'Draft name' } });
+    const trigger = screen.getByRole('button', { name: action });
+    const before = requests.length;
+
+    trigger.focus();
+    fireEvent.click(trigger);
+    const dialog = screen.getByRole('dialog', { name: 'Discard unsaved changes?' });
+    const cancel = within(dialog).getByRole('button', { name: 'Keep editing' });
+    expect(document.activeElement).toBe(cancel);
+    expect(requests).toHaveLength(before);
+    fireEvent.click(cancel);
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(shownLastName()).toBe('Draft name');
+    await expectCaseReportAt('[1] of 5');
+    expect(requests).toHaveLength(before);
+
+    fireEvent.click(trigger);
+    expect(requests).toHaveLength(before);
+    fireEvent.click(screen.getByRole('button', { name: 'Discard changes' }));
+    switch (action) {
+      case 'Next record':
+        await expectCaseReportAt('[2] of 5');
+        expect(shownLastName()).toBe('Name 2');
+        break;
+      case 'Forms':
+        await expectFormsList();
+        break;
+      case 'New':
+        await expectCaseReportAt('New of 5');
+        expect(shownLastName()).toBe('');
+        break;
+    }
+    expect(requests.slice(before).every((request) => request.startsWith('GET '))).toBe(true);
+  });
+
+  it('keeps Find results available when discarding is canceled', async () => {
+    render(<App search="?view=CaseReport" />);
+
+    await expectCaseReportAt('[1] of 5');
+    fireEvent.change(screen.getByLabelText('Last Name'), { target: { value: 'Draft name' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Find' }));
+    const find = screen.getByRole('dialog', { name: 'Find record' });
+    fireEvent.click(within(find).getByRole('button', { name: 'Add criterion' }));
+    fireEvent.change(within(find).getByRole('textbox', { name: 'Last Name' }), { target: { value: 'Name 2' } });
+    fireEvent.click(within(find).getByRole('button', { name: 'Search' }));
+    const open = await within(find).findByRole('button', { name: 'Open' });
+    const before = requestedPaths().length;
+
+    open.focus();
+    fireEvent.click(open);
+    const discard = screen.getByRole('dialog', { name: 'Discard unsaved changes?' });
+    expect(find.isConnected).toBe(true);
+    fireEvent.click(within(discard).getByRole('button', { name: 'Keep editing' }));
+    expect(within(find).getByRole('button', { name: 'Open' })).toBe(open);
+    expect(requests).toHaveLength(before);
+
+    fireEvent.click(open);
+    fireEvent.click(screen.getByRole('button', { name: 'Discard changes' }));
+    await expectCaseReportAt('[2] of 5');
+    expect(shownLastName()).toBe('Name 2');
+    expect(find.isConnected).toBe(false);
+    expect(requestedPaths().slice(before)).toEqual(['GET /api/forms/1/records/rec-2']);
+  });
+
+  it('does not retry a position load over edits without confirmation', async () => {
+    render(<App search="?view=CaseReport" />);
+
+    await expectCaseReportAt('[1] of 5');
+    failNextLoad = '/api/forms/1/records/at/2';
+    fireEvent.click(screen.getByRole('button', { name: 'Next record' }));
+    const retry = await screen.findByRole('button', { name: 'Retry' });
+    fireEvent.change(screen.getByLabelText('Last Name'), { target: { value: 'Draft after failure' } });
+    const before = requestedPaths().length;
+
+    retry.focus();
+    fireEvent.click(retry);
+    fireEvent.click(screen.getByRole('button', { name: 'Keep editing' }));
+    expect(shownLastName()).toBe('Draft after failure');
+    expect(requests).toHaveLength(before);
+
+    fireEvent.click(retry);
+    fireEvent.click(screen.getByRole('button', { name: 'Discard changes' }));
+    await expectCaseReportAt('[2] of 5');
+    expect(shownLastName()).toBe('Name 2');
+    expect(requestedPaths().slice(before)).toEqual(['GET /api/forms/1/records/count', 'GET /api/forms/1/records/at/2']);
+    expect(retry.isConnected).toBe(false);
+    expect(document.activeElement).toBe(screen.getByRole('heading', { level: 1, name: 'CaseReport' }));
+  });
+
+  it('warns before leaving an uncertain create and never posts again on discard', async () => {
+    render(<App search="?view=CaseReport" />);
+
+    await expectCaseReportAt('[1] of 5');
+    fireEvent.click(screen.getByRole('button', { name: 'New' }));
+    fireEvent.change(screen.getByLabelText('Last Name'), { target: { value: 'Uncertain draft' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    const saveOutcome = await screen.findByRole('alert', { name: 'Save outcome' });
+    fireEvent.click(within(saveOutcome).getByRole('button', { name: 'Check again' }));
+    await within(saveOutcome).findByText('No new record has been found yet.');
+    expect(shownLastName()).toBe('Uncertain draft');
+    recordCount = 6;
+    fireEvent.click(within(saveOutcome).getByRole('button', { name: 'Check again' }));
+    const open = await within(saveOutcome).findByRole('button', { name: 'Open record 6' });
+    const before = requests.length;
+
+    open.focus();
+    fireEvent.click(open);
+    const discard = screen.getByRole('dialog', { name: 'Discard unsaved changes?' });
+    expect(discard.textContent).toContain('The save may have completed. The values on screen will be lost');
+    fireEvent.click(within(discard).getByRole('button', { name: 'Keep editing' }));
+    expect(shownLastName()).toBe('Uncertain draft');
+    expect(requests).toHaveLength(before);
+
+    fireEvent.click(open);
+    fireEvent.click(screen.getByRole('button', { name: 'Discard changes' }));
+    await expectCaseReportAt('[6] of 6');
+    expect(shownLastName()).toBe('Name 6');
+    expect(requestedPaths().filter((request) => request.startsWith('POST '))).toEqual(['POST /api/forms/1/records']);
+    expect(document.activeElement).toBe(screen.getByRole('heading', { level: 1, name: 'CaseReport' }));
+  });
+
+  it.each([false, true])('focuses the heading after opening a grid row (dirty draft: %s)', async (dirty) => {
+    serveRecordList = true;
+    render(<App search="?view=CaseReport" />);
+
+    await expectCaseReportAt('[1] of 5');
+    if (dirty) {
+      fireEvent.change(screen.getByLabelText('Last Name'), { target: { value: 'Draft name' } });
+    }
+    fireEvent.click(screen.getByRole('button', { name: 'Records' }));
+    const row = await screen.findByRole('row', { name: 'Name 2 Open' });
+    const open = within(row).getByRole('button', { name: 'Open' });
+    open.focus();
+    fireEvent.click(open);
+    if (dirty) {
+      fireEvent.click(screen.getByRole('button', { name: 'Discard changes' }));
+    }
+
+    await expectCaseReportAt('[2] of 5');
+    expect(open.isConnected).toBe(false);
+    expect(document.activeElement).toBe(screen.getByRole('heading', { level: 1, name: 'CaseReport' }));
+  });
+
+  it('focuses the heading after the definition Retry button disappears', async () => {
+    failNextLoad = '/api/forms/1';
+    render(<App search="?view=CaseReport" />);
+
+    const retry = await screen.findByRole('button', { name: 'Retry' });
+    retry.focus();
+    fireEvent.click(retry);
+    await expectCaseReportAt('[1] of 5');
+    expect(retry.isConnected).toBe(false);
+    expect(document.activeElement).toBe(screen.getByRole('heading', { level: 1, name: 'CaseReport' }));
+  });
+
+  it('focuses the heading after Delete when the opener stays disabled', async () => {
+    serveRecordList = true;
+    render(<App search="?view=CaseReport" />);
+
+    await expectCaseReportAt('[1] of 5');
+    fireEvent.click(screen.getByRole('button', { name: 'Records' }));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Show deleted records' }));
+    const row = await screen.findByRole('row', { name: 'Name 1 Open' });
+    fireEvent.click(within(row).getByRole('button', { name: 'Open' }));
+    const remove = screen.getByRole('button', { name: 'Delete' });
+    await waitFor(() => expect(remove.hasAttribute('disabled')).toBe(false));
+    remove.focus();
+    fireEvent.click(remove);
+    const dialog = screen.getByRole('dialog', { name: 'Delete record' });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }));
+
+    await screen.findByText('Deleted', { exact: true });
+    expect(remove.hasAttribute('disabled')).toBe(true);
+    expect(requestedPaths()).toContain('DELETE /api/forms/1/records/rec-1');
+    expect(document.activeElement).toBe(screen.getByRole('heading', { level: 1, name: 'CaseReport' }));
+  });
+
+  it('leaves focus on another control if the user moves it during navigation', async () => {
+    render(<App search="?view=CaseReport" />);
+
+    await expectCaseReportAt('[1] of 5');
+    const next = screen.getByRole('button', { name: 'Next record' });
+    next.focus();
+    fireEvent.click(next);
+    const find = screen.getByRole('button', { name: 'Find' });
+    find.focus();
+
+    await expectCaseReportAt('[2] of 5');
+    expect(document.activeElement).toBe(find);
+  });
+});
+
+describe('App workspace: Records toggle', () => {
+  it('returns from a failed grid to the same record and its unsaved draft', async () => {
+    render(<App search="?view=CaseReport" />);
+
+    await expectCaseReportAt('[1] of 5');
+    fireEvent.change(screen.getByLabelText('Last Name'), { target: { value: 'Edited Last Name' } });
+    const records = screen.getByRole('button', { name: 'Records' });
+    expect(records.getAttribute('aria-pressed')).toBe('false');
+    const requestCount = requests.length;
+
+    fireEvent.click(records);
+    expect(records.getAttribute('aria-pressed')).toBe('true');
+    expect((await screen.findByRole('alert')).textContent).toBe('No resource matches the request path.');
+    expect(screen.queryByLabelText('Last Name')).toBeNull();
+
+    fireEvent.click(records);
+    expect(records.getAttribute('aria-pressed')).toBe('false');
+    expect(shownLastName()).toBe('Edited Last Name');
+    await expectCaseReportAt('[1] of 5');
+    expect(screen.getByRole('button', { name: 'New' }).hasAttribute('disabled')).toBe(false);
+    expect(requestedPaths().slice(requestCount)).toEqual(['GET /api/forms/1/records']);
   });
 });
 
@@ -317,10 +712,10 @@ describe('screen read cancellation', () => {
   it.each([
     ...retryableScreens.map((entry) => ({ ...entry, readsPerMount: 1 })),
     {
-      name: 'App launch lookup',
+      name: 'App launch',
       element: <App search="?view=CaseReport&record=2" />,
       path: '/api/forms',
-      readsPerMount: 2, // The forms list and the launch lookup each read the list.
+      readsPerMount: 1, // The launch uses the forms list's own read.
       ready: () => expectCaseReportAt('[2] of 5'),
     },
   ])('$name aborts reads on StrictMode replay and unmount without reporting a failure', async ({ element, path, readsPerMount, ready }) => {
@@ -360,24 +755,6 @@ describe('screen read cancellation', () => {
     expect(second?.url).toBe(`${BASE}${path}`);
     expect(first?.signal.aborted).toBe(true);
     expect(second?.signal.aborted).toBe(false);
-    expect(screen.queryByRole('alert')).toBeNull();
-  });
-
-  it('aborts the App launch lookup when a form is opened from the list', async () => {
-    const transport = vi.fn<FetchLike>(stubFetch())
-      .mockResolvedValueOnce(json(200, forms))
-      .mockImplementationOnce(pendingUntilAborted);
-    configureApi({ baseUrl: BASE, fetch: transport });
-    render(<App search="?view=FoodHistory&record=2" />);
-
-    const open = await screen.findByRole('button', { name: 'CaseReport' });
-    const lookup = transport.mock.calls[1]?.[0];
-    expect(lookup?.url).toBe(`${BASE}/api/forms`);
-    expect(lookup?.signal.aborted).toBe(false);
-    fireEvent.click(open);
-
-    await expectWorkspace();
-    expect(lookup?.signal.aborted).toBe(true);
     expect(screen.queryByRole('alert')).toBeNull();
   });
 

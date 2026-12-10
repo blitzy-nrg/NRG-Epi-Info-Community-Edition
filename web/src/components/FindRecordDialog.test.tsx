@@ -16,8 +16,11 @@ const SEARCH_URL = `${BASE}/api/forms/7/records/search`;
 const NETWORK_DETAIL = 'The server could not be reached. Check the connection and try again.';
 
 type ContentType = 'application/json' | 'application/problem+json';
-/** One queued answer: a response to build, or the rejection fetch raises when no response arrives. */
-type Reply = { status: number; contentType: ContentType; body: unknown } | { failure: Error };
+/** One queued answer: a response to build, a fetch rejection, or an answer held by the test. */
+type Reply =
+  | { status: number; contentType: ContentType; body: unknown }
+  | { failure: Error }
+  | { deferred: Promise<Reply> };
 type SentCall = { url: string; method: string; body: unknown };
 
 let replies: Reply[] = [];
@@ -25,9 +28,12 @@ let calls: SentCall[] = [];
 
 const stub: FetchLike = async (request) => {
   calls.push({ url: request.url, method: request.method, body: JSON.parse(await request.text()) as unknown });
-  const reply = replies.shift();
+  let reply = replies.shift();
   if (reply === undefined) {
     throw new Error('No answer is queued for this request.');
+  }
+  while ('deferred' in reply) {
+    reply = await reply.deferred;
   }
   if ('failure' in reply) {
     throw reply.failure;
@@ -56,7 +62,25 @@ function problem(
   };
 }
 
+function holdReply(): (reply: Reply) => void {
+  let release: ((reply: Reply) => void) | undefined;
+  const deferred = new Promise<Reply>((resolve) => { release = resolve; });
+  if (release === undefined) {
+    throw new Error('The held reply has no resolver.');
+  }
+  replies.push({ deferred });
+  return release;
+}
+
 const NO_MATCHES: SearchResponse = { items: [], total: 0, truncated: false };
+const SMITH_MATCH: SearchResult = {
+  globalRecordId: '00000000-0000-4000-8000-000000000001',
+  uniqueKey: 12,
+  recStatus: 1,
+  position: 3,
+  values: { Surname: 'Smith', AgeYears: 40 },
+};
+const STALE_NOTE = 'The criteria have changed; search again to update the results.';
 
 function field(
   pageId: number,
@@ -118,6 +142,19 @@ const definition: FormDefinition = {
     },
   ],
   gridColumns: ['Surname', 'AgeYears'],
+  unsupportedCheckCode: [],
+};
+
+const collisionDefinition: FormDefinition = {
+  viewId: 8,
+  name: 'Collision',
+  pages: [{
+    pageId: 81,
+    name: 'Details',
+    position: 1,
+    fields: [field(81, 'criteria', 'text', 'Search criteria', 1), field(81, 'Other', 'text', 'Other', 2)],
+  }],
+  gridColumns: ['criteria', 'Other'],
   unsupportedCheckCode: [],
 };
 
@@ -253,16 +290,28 @@ describe('FindRecordDialog', () => {
   });
 
   it.each([
-    { name: 'AgeYears', kind: 'number' },
-    { name: 'Outcome', kind: 'option' },
-  ])('blocks an empty $kind operand under its row and sends nothing', ({ name }) => {
+    { name: 'AgeYears', kind: 'number', prompt: 'Age in years', corrected: '5' },
+    { name: 'Outcome', kind: 'option', prompt: 'Outcome', corrected: '1' },
+  ])('blocks an empty $kind operand under its row and sends nothing', ({ name, prompt, corrected }) => {
     renderDialog();
+    const status = screen.getByRole('status');
 
     addCriterion(name);
     clickSearch();
 
-    expect(screen.getByText(FindMessages.NUMBER).closest(`[data-criterion="${name}"]`)).not.toBeNull();
+    const message = screen.getByText(FindMessages.NUMBER);
+    const operand = screen.getByLabelText(prompt);
+    expect(message.closest(`[data-criterion="${name}"]`)).not.toBeNull();
+    expect(operand.getAttribute('aria-invalid')).toBe('true');
+    expect(operand.getAttribute('aria-describedby')).toBe(message.parentElement?.id);
+    expect(status.textContent).toBe(`${prompt}: Enter a number.`);
+    expect(screen.queryByRole('alert')).toBeNull();
     expect(calls).toHaveLength(0);
+
+    setControl(prompt, corrected);
+    expect(operand.hasAttribute('aria-invalid')).toBe(false);
+    expect(screen.queryByText(FindMessages.NUMBER)).toBeNull();
+    expect(status.textContent).toBe('');
   });
 
   it('shows a 400 message keyed by a field under that field row', async () => {
@@ -278,9 +327,12 @@ describe('FindRecordDialog', () => {
     clickSearch();
 
     const message = await screen.findByText(FindMessages.NUMBER);
+    const operand = screen.getByLabelText('Age in years');
     expect(message.closest('[data-criterion="AgeYears"]')).not.toBeNull();
-    expect(screen.getByLabelText('Age in years').getAttribute('aria-invalid')).toBe('true');
+    expect(operand.getAttribute('aria-invalid')).toBe('true');
+    expect(operand.getAttribute('aria-describedby')).toBe(message.parentElement?.id);
     expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByRole('status').textContent).toBe('Age in years: Enter a number.');
   });
 
   it('shows a 400 message keyed criteria above the rows', async () => {
@@ -298,6 +350,33 @@ describe('FindRecordDialog', () => {
     const message = await screen.findByText('Add at least one criterion.');
     expect(message.closest('[data-criterion]')).toBeNull();
     expect(message.closest('[role="alert"]')).not.toBeNull();
+  });
+
+  it.each([
+    { code: 'invalid_criteria', message: FindMessages.TOO_LONG, fieldError: true },
+    { code: 'unknown_field', message: 'Unknown field.', fieldError: true },
+    { code: 'unsupported_field', message: 'The field type is not supported here.', fieldError: true },
+    { code: 'bad_request', message: 'criteria must be a list.', fieldError: false },
+  ])('routes a $code error for a submitted field literally named criteria', async ({ code, message, fieldError }) => {
+    replies.push(problem(400, 'Bad Request', code, 'The search criteria are not valid.', { criteria: [message] }));
+    render(<FindRecordDialog definition={collisionDefinition} includeDeleted={false} onOpen={vi.fn()} onClose={vi.fn()} />);
+
+    addCriterion('criteria');
+    setControl('Search criteria', 'Smith');
+    clickSearch();
+
+    const feedback = await screen.findByText(message);
+    const operand = screen.getByLabelText('Search criteria');
+    if (fieldError) {
+      expect(feedback.closest('[data-criterion="criteria"]')).toBe(operand.closest('[data-criterion]'));
+      expect(operand.getAttribute('aria-invalid')).toBe('true');
+      expect(screen.queryByRole('alert')).toBeNull();
+    } else {
+      expect(feedback.closest('[role="alert"]')).toBe(screen.getByRole('alert'));
+      expect(feedback.closest('[data-criterion]')).toBeNull();
+      expect(operand.hasAttribute('aria-invalid')).toBe(false);
+      expect(screen.getByRole('status').textContent).toBe('');
+    }
   });
 
   it.each([
@@ -323,7 +402,10 @@ describe('FindRecordDialog', () => {
     replies.push(ok(NO_MATCHES));
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
 
-    await screen.findByText('No records match.');
+    await screen.findByText(STALE_NOTE, { selector: 'p:not(.visually-hidden)' });
+    expect(screen.getByRole('status').textContent).toBe(STALE_NOTE);
+    expect(screen.queryByRole('table')).toBeNull();
+    expect(screen.queryByText('No records match.')).toBeNull();
     expect(calls).toHaveLength(2);
     expect(calls[0].body).toEqual({ criteria: [{ field: 'AgeYears', value: '<=64' }], includeDeleted: false });
     expect(calls[1]).toEqual(calls[0]);
@@ -393,16 +475,23 @@ describe('FindRecordDialog', () => {
     expect(request?.signal.aborted).toBe(true);
   });
 
-  it('reports no match', async () => {
+  it('reports no match without repeating the Notice announcement', async () => {
     replies.push(ok(NO_MATCHES));
     renderDialog();
+    const status = screen.getByRole('status');
 
     addCriterion('Surname');
     setControl('Surname', 'Nobody');
     clickSearch();
 
-    await screen.findByText('No records match.');
+    const noMatch = await screen.findByText('No records match.');
+    expect(noMatch.closest('[role="status"]')).not.toBeNull();
+    expect(status.textContent).toBe('');
     expect(screen.queryByRole('table')).toBeNull();
+
+    addCriterion('Febrile');
+    expect(screen.queryByText('No records match.')).toBeNull();
+    expect(status.textContent).toBe(STALE_NOTE);
   });
 
   it('reports a truncated result and lists the 200 items returned', async () => {
@@ -418,24 +507,25 @@ describe('FindRecordDialog', () => {
     );
     replies.push(ok({ items, total: 250, truncated: true }));
     renderDialog();
+    const status = screen.getByRole('status');
 
     addCriterion('Surname');
     setControl('Surname', 'Surname*');
     clickSearch();
 
-    await screen.findByText('Showing the first 200 of 250 matches; refine the search.');
+    const truncation = await screen.findByText('Showing the first 200 of 250 matches; refine the search.');
+    expect(truncation.getAttribute('role')).toBe('status');
+    expect(status.textContent).toBe('');
     expect(screen.getAllByRole('button', { name: 'Open' })).toHaveLength(200);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Remove Surname' }));
+    expect(truncation.isConnected).toBe(false);
+    expect(screen.queryByRole('button', { name: 'Open' })).toBeNull();
+    expect(status.textContent).toBe(STALE_NOTE);
   });
 
   it('shows each result with its position and grid values, and Open hands the result to the caller', async () => {
-    const result: SearchResult = {
-      globalRecordId: '00000000-0000-4000-8000-000000000001',
-      uniqueKey: 12,
-      recStatus: 1,
-      position: 3,
-      values: { Surname: 'Smith', AgeYears: 40 },
-    };
-    replies.push(ok({ items: [result], total: 1, truncated: false }));
+    replies.push(ok({ items: [SMITH_MATCH], total: 1, truncated: false }));
     const { onOpen } = renderDialog();
 
     addCriterion('Surname');
@@ -449,11 +539,216 @@ describe('FindRecordDialog', () => {
     }
     expect(Array.from(row.cells, (cell) => cell.textContent)).toEqual(['3', 'Smith', '40', 'Open']);
     expect(screen.queryByText('No records match.')).toBeNull();
+    expect(screen.getByRole('status').textContent).toBe('1 record matches.');
 
     fireEvent.click(open);
 
     expect(onOpen).toHaveBeenCalledTimes(1);
-    expect(onOpen).toHaveBeenCalledWith(result);
+    expect(onOpen).toHaveBeenCalledWith(SMITH_MATCH);
+  });
+
+  it('announces progress and the match total through the same status region', async () => {
+    const release = holdReply();
+    renderDialog();
+    const status = screen.getByRole('status');
+    expect(status.classList.contains('visually-hidden')).toBe(true);
+    expect(status.textContent).toBe('');
+
+    addCriterion('Surname');
+    setControl('Surname', 'Smith');
+    clickSearch();
+    await waitFor(() => expect(calls).toHaveLength(1));
+    expect(status.textContent).toBe('Searching…');
+
+    const second = { ...SMITH_MATCH, globalRecordId: '00000000-0000-4000-8000-000000000002', position: 4 };
+    release(ok({ items: [SMITH_MATCH, second], total: 2, truncated: false }));
+
+    await screen.findByRole('table', { name: 'Matching records' });
+    expect(screen.getByRole('status')).toBe(status);
+    expect(status.textContent).toBe('2 records match.');
+  });
+
+  it.each(['edit', 'remove'] as const)('withholds a held success after the user changes criteria by %s', async (change) => {
+    const release = holdReply();
+    renderDialog();
+
+    addCriterion('Surname');
+    setControl('Surname', 'Smith');
+    clickSearch();
+    await waitFor(() => expect(calls).toHaveLength(1));
+
+    if (change === 'edit') {
+      setControl('Surname', 'Jones');
+    } else {
+      fireEvent.click(screen.getByRole('button', { name: 'Remove Surname' }));
+    }
+    release(ok({ items: [SMITH_MATCH], total: 1, truncated: false }));
+
+    await screen.findByText(STALE_NOTE, { selector: 'p:not(.visually-hidden)' });
+    expect(screen.queryByRole('table')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Open' })).toBeNull();
+    expect(screen.getByRole('status').textContent).toBe(STALE_NOTE);
+    expect(screen.getByRole('button', { name: 'Search' })).toHaveProperty('disabled', change === 'remove');
+  });
+
+  it.each(['correct', 'replace'] as const)('withholds a held field error after the user opts to %s the row', async (change) => {
+    const release = holdReply();
+    renderDialog();
+
+    addCriterion('AgeYears');
+    setControl('Age in years', '5');
+    clickSearch();
+    await waitFor(() => expect(calls).toHaveLength(1));
+
+    if (change === 'correct') {
+      setControl('Age in years', '6');
+    } else {
+      fireEvent.click(screen.getByRole('button', { name: 'Remove Age in years' }));
+      addCriterion('AgeYears');
+      setControl('Age in years', '5');
+    }
+    release(problem(400, 'Bad Request', 'invalid_criteria', 'The search criteria are not valid.', {
+      AgeYears: [FindMessages.NUMBER],
+    }));
+
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Search' })).toHaveProperty('disabled', false));
+    const operand = screen.getByLabelText('Age in years');
+    expect(operand.hasAttribute('aria-invalid')).toBe(false);
+    expect(operand.hasAttribute('aria-describedby')).toBe(false);
+    expect(screen.queryByText(FindMessages.NUMBER)).toBeNull();
+    expect(screen.getByRole('status').textContent).toBe('');
+  });
+
+  it('withholds a held bad_request detail after the user edits the criteria', async () => {
+    const release = holdReply();
+    const detail = 'The search could not be completed.';
+    renderDialog();
+
+    addCriterion('Surname');
+    setControl('Surname', 'Smith');
+    clickSearch();
+    await waitFor(() => expect(calls).toHaveLength(1));
+
+    setControl('Surname', 'Jones');
+    release(problem(400, 'Bad Request', 'bad_request', detail));
+
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Search' })).toHaveProperty('disabled', false));
+    expect(screen.queryByText(detail)).toBeNull();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByRole('status').textContent).toBe('');
+  });
+
+  it('shows a held internal_error after the user edits the criteria until the next search', async () => {
+    const release = holdReply();
+    const detail = 'The search could not be completed.';
+    renderDialog();
+
+    addCriterion('Surname');
+    setControl('Surname', 'Smith');
+    clickSearch();
+    await waitFor(() => expect(calls).toHaveLength(1));
+
+    setControl('Surname', 'Jones');
+    release(problem(500, 'Internal Server Error', 'internal_error', detail));
+
+    const notice = await screen.findByRole('alert');
+    expect(notice.textContent).toBe(detail);
+    expect(notice.classList.contains('notice--error')).toBe(true);
+    expect(screen.getByLabelText('Surname')).toHaveProperty('value', 'Jones');
+    expect(screen.queryByRole('table')).toBeNull();
+    expect(screen.queryByText(STALE_NOTE)).toBeNull();
+    expect(screen.getByRole('button', { name: 'Search' })).toHaveProperty('disabled', false);
+
+    replies.push(ok(NO_MATCHES));
+    clickSearch();
+    expect(screen.queryByRole('alert')).toBeNull();
+    await screen.findByText('No records match.');
+  });
+});
+
+describe('FindRecordDialog keyboard focus', () => {
+  function renderWithCriterion(): void {
+    renderDialog();
+    addCriterion('Surname');
+    setControl('Surname', '*');
+  }
+
+  async function searchWithResults(count: number): Promise<HTMLElement[]> {
+    const items = Array.from({ length: count }, (_, index): SearchResult => ({
+      globalRecordId: `00000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`,
+      uniqueKey: index + 1,
+      recStatus: 1,
+      position: index + 1,
+      values: { Surname: `Surname ${index + 1}`, AgeYears: index },
+    }));
+    const truncated = count === 200;
+    replies.push(ok({ items, total: truncated ? 250 : count, truncated }));
+    clickSearch();
+
+    if (truncated) {
+      await screen.findByText('Showing the first 200 of 250 matches; refine the search.');
+    }
+    const buttons = await screen.findAllByRole('button', { name: 'Open' });
+    expect(buttons).toHaveLength(count);
+    return buttons;
+  }
+
+  function middleTabStyleReads(buttons: HTMLElement[]): number {
+    const middle = buttons[Math.floor(buttons.length / 2)];
+    middle.focus();
+    expect(document.activeElement).toBe(middle);
+    const styles = vi.spyOn(window, 'getComputedStyle');
+    try {
+      expect(fireEvent.keyDown(middle, { key: 'Tab' })).toBe(true);
+      // jsdom does not move focus for a native Tab.
+      expect(document.activeElement).toBe(middle);
+      return styles.mock.calls.length;
+    } finally {
+      styles.mockRestore();
+    }
+  }
+
+  it('leaves an interior Tab native with bounded style reads for 200 results', async () => {
+    renderWithCriterion();
+    const few = middleTabStyleReads(await searchWithResults(3));
+    const many = middleTabStyleReads(await searchWithResults(200));
+
+    expect(many).toBeGreaterThan(0);
+    expect(many).toBeLessThan(40);
+    expect(many).toBe(few);
+  });
+
+  it.each([
+    { keyName: 'Tab', shiftKey: false },
+    { keyName: 'Shift+Tab', shiftKey: true },
+  ])('wraps $keyName between the field picker and the last Open button with bounded style reads', async ({ shiftKey }) => {
+    renderWithCriterion();
+    const buttons = await searchWithResults(200);
+    const last = buttons[buttons.length - 1];
+    const first = screen.getByLabelText('Field');
+    const source = shiftKey ? first : last;
+    const destination = shiftKey ? last : first;
+
+    source.focus();
+    expect(document.activeElement).toBe(source);
+    const styles = vi.spyOn(window, 'getComputedStyle');
+    try {
+      expect(fireEvent.keyDown(source, { key: 'Tab', shiftKey })).toBe(false);
+      expect(document.activeElement).toBe(destination);
+      expect(styles.mock.calls.length).toBeLessThan(80);
+    } finally {
+      styles.mockRestore();
+    }
+  });
+
+  it('recovers to the field picker when Tab starts on the dialog itself', () => {
+    renderDialog();
+    const dialog = screen.getByRole('dialog', { name: 'Find record' });
+
+    dialog.focus();
+    expect(document.activeElement).toBe(dialog);
+    expect(fireEvent.keyDown(dialog, { key: 'Tab' })).toBe(false);
+    expect(document.activeElement).toBe(screen.getByLabelText('Field'));
   });
 });
 

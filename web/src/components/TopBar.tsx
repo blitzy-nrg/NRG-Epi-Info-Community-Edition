@@ -1,11 +1,42 @@
-import { useId, useState } from 'react';
-import type { ChangeEvent, KeyboardEvent, ReactNode } from 'react';
+import { useId, useLayoutEffect, useRef, useState } from 'react';
+import type { ChangeEvent, KeyboardEvent, ReactNode, RefObject } from 'react';
+
+/** Publish a sticky bar's border-box block size for the document scrollport. */
+export function useStickyBarBlockSize<T extends HTMLElement>(
+  property: '--top-bar-block-size' | '--action-bar-block-size',
+): RefObject<T> {
+  const ref = useRef<T>(null);
+
+  useLayoutEffect(() => {
+    const bar = ref.current;
+    if (bar === null || typeof ResizeObserver === 'undefined') {
+      return undefined;
+    }
+
+    const rootStyle = document.documentElement.style;
+    const observer = new ResizeObserver(([entry]) => {
+      // Older observers omit borderBoxSize; the bars use horizontal writing mode.
+      const blockSize = entry?.borderBoxSize?.[0]?.blockSize ?? bar.getBoundingClientRect().height;
+      rootStyle.setProperty(property, `${blockSize}px`);
+    });
+    observer.observe(bar, { box: 'border-box' });
+
+    return () => {
+      observer.disconnect();
+      rootStyle.removeProperty(property);
+    };
+  }, [property]);
+
+  return ref;
+}
 
 /** Which record moves are available; the record session decides them. */
 export type TopBarMoves = { first: boolean; previous: boolean; next: boolean; last: boolean };
 
 export type TopBarProps = {
   formName: string;
+  /** Programmatic focus target when a workspace control is removed or disabled. */
+  headingRef?: RefObject<HTMLHeadingElement>;
   /** The session's position display ("[p] of N", "New of N", "– of N"), shown as given. */
   positionText: string;
   /** N, the size of the navigation set, for the go-to range message. */
@@ -38,6 +69,7 @@ const INTEGER = /^[+-]?\d+$/;
  */
 export function TopBar({
   formName,
+  headingRef,
   positionText,
   count,
   canMove,
@@ -49,6 +81,7 @@ export function TopBar({
   goToDisabled = false,
   children,
 }: TopBarProps): JSX.Element {
+  const barRef = useStickyBarBlockSize<HTMLElement>('--top-bar-block-size');
   const inputId = useId();
   const messageId = `${inputId}-message`;
   const [draft, setDraft] = useState('');
@@ -86,8 +119,8 @@ export function TopBar({
   }
 
   return (
-    <header className="top-bar">
-      <h1>{formName}</h1>
+    <header className="top-bar" ref={barRef}>
+      <h1 ref={headingRef} tabIndex={headingRef === undefined ? undefined : -1}>{formName}</h1>
       {children}
       <output aria-label="Record position">{positionText}</output>
       <button type="button" className="button" disabled={!canMove.first} onClick={onFirst}>

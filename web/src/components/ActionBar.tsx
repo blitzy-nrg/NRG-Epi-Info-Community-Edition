@@ -1,3 +1,5 @@
+import { useStickyBarBlockSize } from './TopBar';
+
 type PageWithErrors = { pageId: number; name: string };
 
 export type ActionBarProps = {
@@ -29,8 +31,9 @@ export function ActionBar({
   pageErrors,
   onShowPage,
 }: ActionBarProps): JSX.Element {
+  const barRef = useStickyBarBlockSize<HTMLDivElement>('--action-bar-block-size');
   return (
-    <div className="action-bar">
+    <div className="action-bar" ref={barRef}>
       <button type="button" className="button button--primary" disabled={saveDisabled} onClick={onSave}>
         Save
       </button>
