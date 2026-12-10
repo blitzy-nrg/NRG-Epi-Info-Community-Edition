@@ -623,7 +623,8 @@ async function main() {
     requireConnectionString();
   } catch {
     notMeasured(
-      'no database connection is configured (set ConnectionStrings__EpiInfo, or MSSQL_SA_PASSWORD with SQL_HOST)',
+      'no valid database connection is configured (set ConnectionStrings__EpiInfo to a valid connection string, ' +
+        'or leave it unset and set MSSQL_SA_PASSWORD with SQL_HOST)',
     );
     return;
   }

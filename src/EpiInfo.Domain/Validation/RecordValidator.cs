@@ -7,9 +7,11 @@ namespace EpiInfo.Domain.Validation;
 
 // The one server-side validator of record saves. It reads only the form definition, through FormIndex, because
 // that is all the store hands the API, and it touches no database, configuration or log. The client's
-// web/src/validation/validateField.ts applies the same per-field checks in the same order, so its feedback never
-// disagrees with the server. No message, exception text or key carries a submitted value: keys are stored field
-// names, or for unknown_field the name exactly as the caller supplied it.
+// web/src/validation/validateField.ts mirrors these per-field rules, check order and messages for feedback before
+// a save. It sees the draft, not the raw JSON token or values only the store has, so outcomes can differ. For
+// a number with pattern None, the client counts draft characters and the server counts raw token characters.
+// No message, exception text or key carries a submitted value: keys are stored field names, or for unknown_field
+// the name exactly as the caller supplied it.
 
 /// <summary>
 /// Validates the <c>values</c> of a record create (POST) or update (PUT) against a form definition, and types the
@@ -217,9 +219,7 @@ public static class RecordValidator
             return messages.AsReadOnly();
         }
 
-        // The codec already rejects dates before the legacy floor; the second test keeps that rule here even for a
-        // decoded value that bypassed it.
-        if (!decoded.HasValue || (decoded.Value is DateTime early && early < FieldValueCodec.MinimumDate))
+        if (!decoded.HasValue)
         {
             messages.Add(ValidationMessages.TypeMessage(field));
             return messages.AsReadOnly();
@@ -323,19 +323,17 @@ public static class RecordValidator
     private static bool TryReadNumberBound(object? bound, out double number) =>
         FieldValueCodec.TryWidenToDouble(bound, out number) && double.IsFinite(number);
 
-    // Legacy DateField.IsInRange: when both bounds have zero ticks every date is in range; otherwise the date must
-    // lie between them, with an unset or unreadable bound read as DateTime.MinValue. Two null bounds therefore
-    // skip the check, and a lower-only bound rejects every date, a legacy defect kept on purpose.
+    // Skip the date range check only when both bounds are null. Otherwise compare inclusively, using
+    // DateTime.MinValue for a null or unreadable bound as legacy DateField.IsInRange does for an unset bound.
+    // An explicit 0001-01-01 is checked; a lower-only bound rejects every valid input date, preserving a legacy defect.
     private static bool IsInDateRange(FieldValidation validation, DateTime date)
     {
-        var lower = ReadDateBound(validation.Lower);
-        var upper = ReadDateBound(validation.Upper);
-        if (lower.Ticks == 0 && upper.Ticks == 0)
+        if (validation.Lower is null && validation.Upper is null)
         {
             return true;
         }
 
-        return lower <= date && date <= upper;
+        return ReadDateBound(validation.Lower) <= date && date <= ReadDateBound(validation.Upper);
     }
 
     // The definition carries a YYYY-MM-DD string; the date part alone counts, as in the range message.

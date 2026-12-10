@@ -5,8 +5,9 @@
 // playwright.config.js, and therefore this file, through `playwright test --list` with no database and no
 // variables set. Invalid settings are reported only when a caller requires a value.
 //
-// The connection rule is the one tests/EpiInfo.Api.Tests/Infrastructure/TestDatabase.cs implements, with the
-// same precedence, defaults and messages. A change to one belongs in the other.
+// As in tests/EpiInfo.Api.Tests/Infrastructure/TestDatabase.cs, only an absent ConnectionStrings__EpiInfo
+// selects the fallback. An empty or whitespace-only setting is rejected; a nonblank setting is passed
+// unchanged to SqlClient for validation.
 //
 // No message built here holds the sa secret, a connection string, or the supplied E2E_BASE_URL value.
 // Database errors show only a diagnostic label for SQL_HOST; URL errors name only the setting.
@@ -46,6 +47,9 @@ const validatedBaseURL = (() => {
     return null;
   }
 })();
+
+/** The validated loopback origin, or null when no server should be started. */
+export const validBaseURL = validatedBaseURL?.origin ?? null;
 
 /**
  * Returns the normalised HTTP loopback origin with a usable fixed port, or throws without exposing the
@@ -98,40 +102,51 @@ function csQuote(value) {
   return '"' + value.replaceAll('"', '""') + '"';
 }
 
+/** @returns {{ kind: 'resolved', value: string } | { kind: 'invalid' } | { kind: 'unset' }} */
+function resolveConnectionString() {
+  const explicit = process.env.ConnectionStrings__EpiInfo;
+  if (explicit !== undefined) {
+    return isBlank(explicit) ? { kind: 'invalid' } : { kind: 'resolved', value: explicit };
+  }
+
+  const saSecret = process.env.MSSQL_SA_PASSWORD;
+  if (!saSecret) return { kind: 'unset' };
+
+  const dataSource = /["'=;\s\p{Cc}]/u.test(sqlHost) ? csQuote(sqlHost) : sqlHost;
+  const value = `Server=${dataSource};Database=EpiRehearsal;User Id=sa;Password=${csQuote(saSecret)};TrustServerCertificate=True`;
+  return { kind: 'resolved', value };
+}
+
 /**
- * Applies the connection rule without throwing: `ConnectionStrings__EpiInfo` unchanged when it is not blank,
- * otherwise a string in the testdata/README.md form built from {@link sqlHost} and `MSSQL_SA_PASSWORD`, quoting
- * the data source as needed to keep it one value. Returns null when neither variable is set.
+ * As in TestDatabase.cs, builds the fallback from {@link sqlHost} and `MSSQL_SA_PASSWORD` only when
+ * `ConnectionStrings__EpiInfo` is absent. A nonblank explicit setting is returned unchanged for SqlClient
+ * to validate. Returns null without throwing for an empty or whitespace-only explicit setting or an
+ * unconfigured database.
  *
  * @returns {string | null}
  */
 export function tryConnectionString() {
-  const explicit = process.env.ConnectionStrings__EpiInfo;
-  if (!isBlank(explicit)) {
-    return explicit;
-  }
-
-  const saSecret = process.env.MSSQL_SA_PASSWORD;
-  if (!saSecret) return null;
-
-  const dataSource = /["'=;\s\p{Cc}]/u.test(sqlHost) ? csQuote(sqlHost) : sqlHost;
-  return `Server=${dataSource};Database=EpiRehearsal;User Id=sa;Password=${csQuote(saSecret)};TrustServerCertificate=True`;
+  const result = resolveConnectionString();
+  return result.kind === 'resolved' ? result.value : null;
 }
 
 /**
- * Returns the connection string of {@link tryConnectionString}, or throws the message TestDatabase.cs reports when
- * neither variable is set.
+ * Returns the connection selected by {@link tryConnectionString}, or throws a redacted diagnostic that
+ * distinguishes an empty or whitespace-only explicit setting from an unconfigured database.
  *
  * @returns {string}
  */
 export function requireConnectionString() {
-  const connectionString = tryConnectionString();
-  if (connectionString === null) {
+  const result = resolveConnectionString();
+  if (result.kind === 'invalid') {
+    throw new Error(`ConnectionStrings__EpiInfo is not a valid connection string (SQL_HOST=${hostLabel(sqlHost)})`);
+  }
+  if (result.kind === 'unset') {
     throw new Error(
       `Integration database not configured: set ConnectionStrings__EpiInfo or MSSQL_SA_PASSWORD (SQL_HOST=${hostLabel(sqlHost)})`,
     );
   }
-  return connectionString;
+  return result.value;
 }
 
 // The .NET environment providers match keys case-insensitively, rewrite connection-string prefixes and
@@ -152,14 +167,16 @@ function apiConfigurationKey(key) {
  * while any of them holds a value. If no connection string resolves, only inherited aliases are cleared.
  *
  * @param {number} [port] The loopback port to listen on; defaults to {@link apiPort}.
+ * @param {string} [clientDistPath] The built client directory to pin for the smoke server only.
  * @returns {Record<string, string>}
  */
-export function apiEnvironment(port = apiPort) {
+export function apiEnvironment(port = apiPort, clientDistPath) {
   const connectionString = tryConnectionString();
   const urls = `http://127.0.0.1:${port}`;
   const env = {
     Urls: urls,
     ...(connectionString === null ? {} : { ConnectionStrings__EpiInfo: connectionString }),
+    ...(clientDistPath === undefined ? {} : { Client__DistPath: clientDistPath }),
     ASPNETCORE_HTTP_PORTS: '',
     ASPNETCORE_HTTPS_PORTS: '',
     DOTNET_HTTP_PORTS: '',
@@ -173,6 +190,7 @@ export function apiEnvironment(port = apiPort) {
     const normalized = apiConfigurationKey(key);
     if (normalized === 'urls') env[key] = urls;
     else if (normalized === 'connectionstrings:epiinfo') env[key] = connectionString ?? '';
+    else if (normalized === 'client:distpath' && clientDistPath !== undefined) env[key] = clientDistPath;
     // LoopbackGuard also checks the full host-prefixed port keys.
     else if (/^(?:(?:aspnetcore|dotnet)_)?https?_ports$/.test(normalized)) env[key] = '';
   }

@@ -88,6 +88,60 @@ public class RecordValidatorTests
         Assert.False(ValidationMessages.ResxTexts.ContainsKey("INVALID_DATE_RANGE"));
     }
 
+    // Keep these rows in sync with the range message cases in validateField.test.ts.
+    [Theory]
+    [InlineData(FieldType.Number, null, -2.5, 1e2,
+        "Value is not in the given range. Minimum Range: 2.5  Maximum Range: 100")]
+    [InlineData(FieldType.Date, "YYYY-MM-DDK", "2011-01-15", null,
+        "Value is not in the given range. Minimum Range: 2011-01-15  Maximum Range: ")]
+    [InlineData(FieldType.Date, "MM-DD-YYYY", "2011-01-15", "2012-12-31",
+        "Value is not in the given range. Minimum Range: 01-15-2011  Maximum Range: 12-31-2012")]
+    public void RangeMessageFormatsBoundsFromTheDefinition(
+        FieldType type, string? pattern, object lower, object? upper, string expected)
+    {
+        var field = Field("Field", type, null, 1, 1, Rules(lower: lower, upper: upper, pattern: pattern));
+
+        Assert.Equal(expected, ValidationMessages.Range(field));
+    }
+
+    [Theory]
+    [InlineData("MM-DD-YYYY zzz")]
+    [InlineData("U")]
+    public void DateRangeFailureFormatsBoundsUsingTheHostTimeZone(string pattern)
+    {
+        const int pageId = 1;
+        var lower = new DateTime(2011, 1, 15);
+        var upper = new DateTime(2012, 7, 1);
+        var culture = CultureInfo.InvariantCulture;
+        var field = Field("VisitDate", FieldType.Date, "Visit date", 1, pageId, Rules(
+            lower: lower.ToString("yyyy-MM-dd", culture), upper: upper.ToString("yyyy-MM-dd", culture), pattern: pattern));
+        var definition = new FormDefinition(99, "DateRangeForm",
+            [new PageDef(pageId, "Page 1", 0, [field])], [field.Name], []);
+
+        var outcome = RecordValidator.ValidateCreate(new FormIndex(definition), Pairs((field.Name, Str("2013-01-01"))));
+
+        Assert.Equal("validation_failed", outcome.Code);
+        var error = Assert.Single(outcome.Errors);
+        Assert.Equal(field.Name, error.Key);
+        Assert.Equal(
+            $"Value is not in the given range. Minimum Range: {ExpectedBound(lower)}  Maximum Range: {ExpectedBound(upper)}",
+            Assert.Single(error.Messages));
+        Assert.Empty(outcome.Values);
+
+        string ExpectedBound(DateTime date)
+        {
+            var zone = TimeZoneInfo.Local;
+            if (pattern == "U")
+            {
+                return TimeZoneInfo.ConvertTimeToUtc(date, zone).ToString("dddd, dd MMMM yyyy HH:mm:ss", culture);
+            }
+
+            var offset = zone.GetUtcOffset(date);
+            var sign = offset < TimeSpan.Zero ? "-" : "+";
+            return date.ToString("MM-dd-yyyy", culture) + " " + sign + offset.Duration().ToString(@"hh\:mm", culture);
+        }
+    }
+
     // ---- Fixture ---------------------------------------------------------------------------------------------------
 
     [Fact]
@@ -394,6 +448,52 @@ public class RecordValidatorTests
         Assert.Equal(expected, error.Messages);
         Assert.Empty(outcome.Values);
     }
+
+    [Theory]
+    [MemberData(nameof(DateRangeBoundPresenceCases))]
+    public void DateRangeUsesDtoBoundPresence(string? lower, string? upper, string date, string[] expected)
+    {
+        const int pageId = 1;
+        var field = Field("VisitDate", FieldType.Date, "Visit date", 1, pageId,
+            Rules(lower: lower, upper: upper, pattern: "MM-DD-YYYY"));
+        var definition = new FormDefinition(99, "DateRangeForm",
+            [new PageDef(pageId, "Page 1", 0, [field])], [field.Name], []);
+        var outcome = RecordValidator.ValidateCreate(new FormIndex(definition), Pairs((field.Name, Str(date))));
+
+        if (expected.Length == 0)
+        {
+            Assert.Equal(field.Name, Assert.Single(AssertValid(outcome).Values).Key);
+            return;
+        }
+
+        Assert.Equal("validation_failed", outcome.Code);
+        var error = Assert.Single(outcome.Errors);
+        Assert.Equal(field.Name, error.Key);
+        Assert.Equal(expected, error.Messages);
+        Assert.Empty(outcome.Values);
+    }
+
+    public static TheoryData<string?, string?, string, string[]> DateRangeBoundPresenceCases => new()
+    {
+        { null, null, "2020-01-01", [] },
+        {
+            "0001-01-01", null, "2020-01-01",
+            ["Value is not in the given range. Minimum Range: 01-01-0001  Maximum Range: "]
+        },
+        {
+            null, "0001-01-01", "2020-01-01",
+            ["Value is not in the given range. Minimum Range:   Maximum Range: 01-01-0001"]
+        },
+        {
+            "0001-01-01", "0001-01-01", "1800-01-01",
+            ["Value is not in the given range. Minimum Range: 01-01-0001  Maximum Range: 01-01-0001"]
+        },
+        { "0001-01-01", "2012-12-31", "2012-01-01", [] },
+        {
+            "2011-01-15", null, "2020-01-01",
+            ["Value is not in the given range. Minimum Range: 01-15-2011  Maximum Range: "]
+        },
+    };
 
     public static TheoryData<string, string> PassingValues => new()
     {

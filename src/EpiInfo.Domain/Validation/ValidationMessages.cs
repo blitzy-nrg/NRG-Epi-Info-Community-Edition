@@ -12,9 +12,9 @@ namespace EpiInfo.Domain.Validation;
 /// </summary>
 /// <remarks>
 /// <para>
-/// The client's <c>web/src/validation/messages.ts</c> carries the same texts byte for byte and applies the same
-/// formatting rules, so client feedback never disagrees with the server. Every format uses the invariant
-/// culture, whatever the current culture of the process.
+/// The client's <c>web/src/validation/messages.ts</c> carries the same texts byte for byte. The client defers
+/// date range messages that need the server's time zone. Every format uses the invariant culture, whatever
+/// the current culture of the process.
 /// </para>
 /// <para>
 /// The six legacy texts are constants copied from <c>Epi.Core/SharedStrings.resx</c>, never read from a resource
@@ -225,14 +225,14 @@ public static class ValidationMessages
     /// <item><description>A null bound gives an empty string.</description></item>
     /// <item><description>
     /// A number bound of a type accepted by <see cref="FieldValueCodec.TryWidenToDouble"/> (the definition carries
-    /// a boxed <see cref="double"/>) is written as its canonical decimal, with a leading <c>-</c> for a negative
-    /// bound because the canonical decimal carries no sign: <c>0</c>, <c>120</c>, <c>80</c>, <c>110</c>. A string,
-    /// boolean or character bound on a number field is not a number and gives an empty string.
+    /// a boxed <see cref="double"/>) is written as its unsigned canonical decimal: a bound of <c>-2.5</c> reads
+    /// <c>2.5</c>. A string, boolean or character bound on a number field is not a number and gives an empty string.
     /// </description></item>
     /// <item><description>
     /// A date field's bound, a <c>YYYY-MM-DD</c> string or a <see cref="DateTime"/>, is written with the field's
     /// pattern converted as legacy <c>DateField.GetRange</c> converts it, or as <c>yyyy-MM-dd</c> when the field
-    /// has no pattern: the bound 2011-01-15 of a <c>MM-DD-YYYY</c> field reads <c>01-15-2011</c>.
+    /// has no pattern: the bound 2011-01-15 of a <c>MM-DD-YYYY</c> field reads <c>01-15-2011</c>. A zone specifier
+    /// or the standard format <c>U</c> uses the API host's time zone, as legacy uses the workstation's.
     /// </description></item>
     /// <item><description>
     /// A bound that cannot be converted, a non-finite number, a pattern that is not a valid date format, and any
@@ -270,7 +270,7 @@ public static class ValidationMessages
             return string.Empty;
         }
 
-        return (number < 0 ? "-" : string.Empty) + FieldValueCodec.CanonicalDecimal(Math.Abs(number));
+        return FieldValueCodec.CanonicalDecimal(number);
     }
 
     private static string FormatDateBound(object bound, string? pattern)
@@ -294,7 +294,7 @@ public static class ValidationMessages
         }
         catch (FormatException)
         {
-            // A one-character pattern that is not a standard .NET date format makes the format itself invalid.
+            // Invalid .NET date formats, such as an unrecognized one-character specifier, give an empty bound.
             return string.Empty;
         }
     }

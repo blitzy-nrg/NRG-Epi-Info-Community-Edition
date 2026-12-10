@@ -40,12 +40,12 @@ public sealed class IntegrationCollection : ICollectionFixture<IntegrationFixtur
 /// starts, that it is the loaded <c>EpiRehearsal</c> database holding both seeded forms.
 /// </summary>
 /// <remarks>
-/// xUnit runs <see cref="InitializeAsync"/> before the first test of the collection. An exception there fails
-/// every test of the collection and skips none, so an unconfigured, unreachable or wrong database is always a
-/// failure. Failure messages use <see cref="TestDatabase.HostLabel"/> for the data source and never print the
-/// secret or the connection string.
+/// xUnit constructs this fixture before the first test of the collection. A constructor exception fails every
+/// test of the collection and skips none, so an unconfigured, unreachable or wrong database is always a failure.
+/// Failure messages use <see cref="TestDatabase.HostLabel"/> for the data source and never print the secret or the
+/// connection string.
 /// </remarks>
-public sealed class IntegrationFixture : IAsyncLifetime
+public sealed class IntegrationFixture
 {
     private const string ExpectedDatabaseName = "EpiRehearsal";
 
@@ -53,38 +53,34 @@ public sealed class IntegrationFixture : IAsyncLifetime
     private static readonly FrozenDictionary<string, int> EmptyViewIds =
         FrozenDictionary.Create<string, int>(StringComparer.OrdinalIgnoreCase, []);
 
-    private TestDatabase? database;
-    private FrozenDictionary<string, int>? viewIds;
-
     /// <summary>The resolved and verified test database.</summary>
-    /// <exception cref="InvalidOperationException">The fixture has not been initialised.</exception>
-    public TestDatabase Database => database ?? throw NotInitialised();
+    public TestDatabase Database { get; }
 
     /// <summary>
     /// An immutable snapshot mapping the <c>metaViews.Name</c> of each seeded form (<c>CaseReport</c> and
     /// <c>FoodHistory</c>) to its <c>ViewId</c>, with case-insensitive lookups.
     /// </summary>
-    /// <exception cref="InvalidOperationException">The fixture has not been initialised.</exception>
-    public IReadOnlyDictionary<string, int> ViewIds => viewIds ?? throw NotInitialised();
+    public IReadOnlyDictionary<string, int> ViewIds { get; }
 
     /// <summary>
-    /// Applies the connection rule of <see cref="TestDatabase"/>, then checks the database identity and the two
-    /// seeded forms over one connection.
+    /// Applies the connection rule of <see cref="TestDatabase"/>, then opens and disposes one connection to check
+    /// the database identity and the two seeded forms.
     /// </summary>
     /// <exception cref="InvalidOperationException">
-    /// The database is not configured (the exception of <see cref="TestDatabase.Resolve"/>, unchanged), or it is
-    /// unreachable, is not <c>EpiRehearsal</c>, or lacks a seeded form.
+    /// The configuration is missing or invalid (from <see cref="TestDatabase.Resolve"/>), the database is
+    /// unreachable or not <c>EpiRehearsal</c>, or either seeded form is missing or duplicated.
     /// </exception>
-    public async Task InitializeAsync()
+    public IntegrationFixture()
     {
-        // Outside the try block: the not-configured message is fixed by the connection rule and reaches every
-        // test unchanged.
+        // Configuration failures reach every test unchanged.
         var resolved = TestDatabase.Resolve();
 
         IdentityCheck check;
         try
         {
-            check = await CheckIdentityAsync(resolved);
+            using var connection = new SqlConnection(resolved.ConnectionString);
+            connection.Open();
+            check = CheckIdentity(connection);
         }
         catch (Exception e)
         {
@@ -96,22 +92,17 @@ public sealed class IntegrationFixture : IAsyncLifetime
             throw Unavailable(TestDatabase.HostLabel(resolved.DataSource), string.Join("; ", check.Failures));
         }
 
-        viewIds = check.ViewIds;
-        database = resolved;
+        ViewIds = check.ViewIds;
+        Database = resolved;
     }
 
-    /// <summary>The fixture holds no open resource; its one connection is closed inside <see cref="InitializeAsync"/>.</summary>
-    public Task DisposeAsync() => Task.CompletedTask;
-
-    private static async Task<IdentityCheck> CheckIdentityAsync(TestDatabase candidate)
+    private static IdentityCheck CheckIdentity(SqlConnection connection)
     {
         var failures = new List<string>();
 
-        await using var connection = await candidate.OpenAsync();
-
         // The count subquery makes a database without the Epi Info metadata tables fail here, as an exception,
         // before any name is compared; its value is not needed beyond that.
-        var (databaseName, _) = await connection.QuerySingleAsync<(string? DatabaseName, int ViewCount)>(
+        var (databaseName, _) = connection.QuerySingle<(string? DatabaseName, int ViewCount)>(
             "SELECT DB_NAME() AS [DatabaseName], (SELECT COUNT(*) FROM [dbo].[metaViews]) AS [ViewCount]");
 
         // Match the identity policy in web/e2e/support/sql-probe.cs: require exact database and form names.
@@ -122,7 +113,7 @@ public sealed class IntegrationFixture : IAsyncLifetime
         }
 
         // Read all names so the catalog collation cannot hide case-insensitive duplicates.
-        var rows = await connection.QueryAsync<(int ViewId, string Name)>(
+        var rows = connection.Query<(int ViewId, string Name)>(
             "SELECT [ViewId], [Name] FROM [dbo].[metaViews]");
 
         var ids = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
@@ -155,8 +146,6 @@ public sealed class IntegrationFixture : IAsyncLifetime
 
     private static InvalidOperationException Unavailable(string hostLabel, string reason) =>
         new($"SQL Server at SQL_HOST={hostLabel} is unreachable, is not EpiRehearsal, or EpiRehearsal is not loaded ({reason})");
-
-    private static InvalidOperationException NotInitialised() => new("IntegrationFixture not initialised");
 
     private sealed record IdentityCheck(IReadOnlyList<string> Failures, FrozenDictionary<string, int> ViewIds);
 }

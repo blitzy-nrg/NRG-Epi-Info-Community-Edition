@@ -14,8 +14,8 @@ import {
 } from './validateField';
 import type { FieldCheck } from './validateField';
 
-// The client mirror of the server's per-field rules (src/EpiInfo.Domain/Validation/RecordValidator.cs). Every
-// expectation is the server's: the same outcome, the same messages and the same order for the same value.
+// The client mirrors the server's per-field rules (src/EpiInfo.Domain/Validation/RecordValidator.cs) and defers
+// date range errors when only the server can format their bounds.
 
 type FieldType = FieldDef['fieldType'];
 
@@ -100,6 +100,27 @@ describe('canonical decimal (vectors shared with FieldValueCodecTests)', () => {
     expect(parseNumberDraft('1,5')).toBeNull();
     expect(parseNumberDraft('0x10')).toBeNull();
     expect(parseNumberDraft('1e400')).toBeNull();
+  });
+
+  it.each([
+    '1', '12.', '.25', '1.5', '+1', '-1', '1e5', '1E+5', '1.e3', '+.5e-2',
+    '.e3', '.', ' \t ', '+', '-+1', '1..2', '1.2.3', 'e5', '1e', '1e+', '1e--2',
+    '\t7\n', '1\n2', '0b10', '1_5', '\u0661', '-1e309',
+  ])('parseNumberDraft agrees with the number grammar for %j', (draft) => {
+    const trimmed = draft.trim();
+    const accepted = NUMBER_DRAFT.test(trimmed) && Number.isFinite(Number(trimmed));
+
+    expect(parseNumberDraft(draft) !== null).toBe(accepted);
+  });
+
+  it.each(['x', 'e'])('quickly rejects a long digit run followed by %j', (suffix) => {
+    const draft = `${'1'.repeat(50_000)}${suffix}`;
+    const start = performance.now();
+    const result = parseNumberDraft(draft);
+    const elapsed = performance.now() - start;
+
+    expect(result).toBeNull();
+    expect(elapsed).toBeLessThan(1_000);
   });
 });
 
@@ -401,8 +422,11 @@ describe('validateField: number range and digit pattern', () => {
 
   it('formats a negative or exponent bound as the server does', () => {
     const offset = makeField({ fieldType: 'number', validation: { lower: -2.5, upper: 1e2 } });
+    const message = 'Value is not in the given range. Minimum Range: 2.5  Maximum Range: 100';
 
-    expect(rangeMessage(offset)).toBe('Value is not in the given range. Minimum Range: -2.5  Maximum Range: 100');
+    expect(rangeMessage(offset)).toBe(message);
+    expect(validateField(offset, PAGE, -2.5)).toEqual({ ok: true, value: -2.5 });
+    expect(validateField(offset, PAGE, -3)).toEqual({ ok: false, messages: [message] });
   });
 
   const fever = makeField({
@@ -491,11 +515,19 @@ describe('validateField: date range', () => {
   const bounds = { pattern: 'MM-DD-YYYY', lower: '2011-01-15', upper: '2012-12-31' };
   const interview = makeField({ fieldType: 'date', name: 'Interview', prompt: 'Interview date', validation: bounds });
 
-  it('reports a date outside the bounds, written with the field pattern', () => {
-    expect(validateField(interview, PAGE, '2013-01-01')).toEqual({
+  it.each([
+    ['MM-DD-YYYY zzz', { ok: true, value: '2013-01-01' }],
+    ['MM-DD-YYYY', {
       ok: false,
       messages: ['Value is not in the given range. Minimum Range: 01-15-2011  Maximum Range: 12-31-2012'],
-    });
+    }],
+  ] as const)('checks an out-of-range draft locally only when the bounds can be formatted: %s', (pattern, expected) => {
+    const field = makeField({ fieldType: 'date', validation: { ...bounds, pattern } });
+
+    expect(validateField(field, PAGE, '2013-01-01')).toEqual(expected);
+  });
+
+  it('accepts a date within the bounds', () => {
     expect(validateField(interview, PAGE, '2012-06-01')).toEqual({ ok: true, value: '2012-06-01' });
   });
 
@@ -517,6 +549,33 @@ describe('validateField: date range', () => {
     ]);
   });
 
+  it.each([
+    [null, null, '2020-01-01', []],
+    [
+      '0001-01-01', null, '2020-01-01',
+      ['Value is not in the given range. Minimum Range: 01-01-0001  Maximum Range: '],
+    ],
+    [
+      null, '0001-01-01', '2020-01-01',
+      ['Value is not in the given range. Minimum Range:   Maximum Range: 01-01-0001'],
+    ],
+    [
+      '0001-01-01', '0001-01-01', '1800-01-01',
+      ['Value is not in the given range. Minimum Range: 01-01-0001  Maximum Range: 01-01-0001'],
+    ],
+    ['0001-01-01', '2012-12-31', '2012-01-01', []],
+    [
+      '2011-01-15', null, '2020-01-01',
+      ['Value is not in the given range. Minimum Range: 01-15-2011  Maximum Range: '],
+    ],
+  ] as const)('checks DTO date bounds %s to %s against %s', (lower, upper, date, messages) => {
+    const field = makeField({ fieldType: 'date', validation: { ...bounds, lower, upper } });
+
+    expect(validateField(field, PAGE, date)).toEqual(
+      messages.length === 0 ? { ok: true, value: date } : { ok: false, messages },
+    );
+  });
+
   it('writes the bounds as YYYY-MM-DD when the field has no pattern', () => {
     const plain = makeField({ fieldType: 'date', validation: { ...bounds, pattern: null } });
     const plainRange = 'Value is not in the given range. Minimum Range: 2011-01-15  Maximum Range: 2012-12-31';
@@ -529,6 +588,42 @@ describe('validateField: date range', () => {
     expect(formatDateWithPattern('2011-01-15', 'MM-DD-YYYY')).toBe('01-15-2011');
     expect(formatDateWithPattern('2011-01-15', null)).toBe('2011-01-15');
     expect(formatDateWithPattern('2011-02-30', 'MM-DD-YYYY')).toBe('');
+  });
+
+  // Keep these rows in sync with RangeMessageFormatsBoundsFromTheDefinition in RecordValidatorTests.cs.
+  it.each([
+    ['number', null, -2.5, 1e2,
+      'Value is not in the given range. Minimum Range: 2.5  Maximum Range: 100'],
+    ['date', 'YYYY-MM-DDK', '2011-01-15', null,
+      'Value is not in the given range. Minimum Range: 2011-01-15  Maximum Range: '],
+    ['date', 'MM-DD-YYYY', '2011-01-15', '2012-12-31',
+      'Value is not in the given range. Minimum Range: 01-15-2011  Maximum Range: 12-31-2012'],
+  ] as const)('formats %s range bounds with pattern %j', (fieldType, pattern, lower, upper, expected) => {
+    const field = makeField({ fieldType, validation: { pattern, lower, upper } });
+
+    expect(rangeMessage(field)).toBe(expected);
+  });
+
+  it.each(['YYYY-MM-DD z', 'YYYY-MM-DD zz', 'YYYY-MM-DD zzz', '%z', 'U'])(
+    'defers bound text and the range message for pattern %j',
+    (pattern) => {
+      const lowerOnly = makeField({ fieldType: 'date', validation: { ...bounds, pattern, upper: null } });
+      const upperOnly = makeField({ fieldType: 'date', validation: { ...bounds, pattern, lower: null } });
+
+      expect(formatDateWithPattern(bounds.lower, pattern)).toBeNull();
+      expect(rangeMessage(lowerOnly)).toBeNull();
+      expect(rangeMessage(upperOnly)).toBeNull();
+    },
+  );
+
+  it.each([
+    ['%K', ''],
+    ['o', '2011-01-15T00:00:00.0000000'],
+    ['O', '2011-01-15T00:00:00.0000000'],
+    ["YYYY 'zzz' \\z", '2011 zzz z'],
+    ['YYYY zzz ffffffff', ''],
+  ] as const)('formats Unspecified date text without a host-zone lookup for %j', (pattern, expected) => {
+    expect(formatDateWithPattern(bounds.lower, pattern)).toBe(expected);
   });
 });
 
@@ -596,4 +691,3 @@ describe('classifyPattern', () => {
     expect(classifyPattern('text', 'AAA')).toBe('unenforced');
   });
 });
-

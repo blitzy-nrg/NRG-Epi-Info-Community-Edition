@@ -94,24 +94,21 @@ public sealed class ValidationContractTests
             required.Select(field => field.PageId).Distinct().Count() >= 2,
             "The required fields of the synthetic form must span two pages, or the page order is not exercised.");
 
-        // One valid optional value keeps the record non-empty; without an optional field the last required field
-        // carries it and is left out of the expected list.
-        var entries = new List<(string Name, string Json)>();
-        var missing = required.ToList();
-        if (OptionalFieldOrNull(definition) is { } optional)
+        // One valid writable value keeps the record non-empty. Prefer an optional field so every required
+        // field is missing; otherwise use the last writable required field.
+        var missingWritable = WritableRequiredFields(definition).ToList();
+        var carrier = OptionalFieldOrNull(definition);
+        if (carrier is null)
         {
-            entries.Add((optional.Name, ValidJson(optional)));
-        }
-        else
-        {
-            var carrier = missing[^1];
-            entries.Add((carrier.Name, ValidJson(carrier)));
-            missing.RemoveAt(missing.Count - 1);
+            carrier = missingWritable[^1];
+            missingWritable.RemoveAt(missingWritable.Count - 1);
         }
 
+        var entries = new List<(string Name, string Json)> { (carrier.Name, ValidJson(carrier)) };
+
         // Supplied in reverse order, so the report order cannot be an echo of the request.
-        Assert.NotEmpty(missing);
-        foreach (var field in Enumerable.Reverse(missing))
+        Assert.NotEmpty(missingWritable);
+        foreach (var field in Enumerable.Reverse(missingWritable))
         {
             switch (missingAs)
             {
@@ -141,12 +138,13 @@ public sealed class ValidationContractTests
 
         var problem = await ProblemAssert.AssertProblemAsync(
             response, StatusCodes.Status400BadRequest, ProblemCodes.ValidationFailed);
-        var expected = ExpectedRequired(definition, missing.Select(field => field.Name));
-        Assert.Equal(missing.Count, expected.Count);
+        var missingRequired = required.Where(field => field.Name != carrier.Name).ToArray();
+        var expected = ExpectedRequired(definition, missingRequired.Select(field => field.Name));
+        Assert.Equal(missingRequired.Length, expected.Count);
         ProblemAssert.AssertErrors(problem, [.. expected]);
 
         // A field without a prompt is named by its stored name.
-        foreach (var field in missing.Where(field => field.Prompt is null))
+        foreach (var field in missingRequired.Where(field => field.Prompt is null))
         {
             var message = problem.GetProperty("errors").GetProperty(field.Name)[0].GetString();
             Assert.StartsWith(field.Name + " is a required field", message, StringComparison.Ordinal);
@@ -160,7 +158,7 @@ public sealed class ValidationContractTests
     public static TheoryData<string> RequiredFieldNames()
     {
         var data = new TheoryData<string>();
-        foreach (var field in RequiredFields(FakeForms.Required().Definition))
+        foreach (var field in WritableRequiredFields(FakeForms.Required().Definition))
         {
             data.Add(field.Name);
         }
@@ -178,7 +176,7 @@ public sealed class ValidationContractTests
         Assert.Empty(store.WriteCalls);
         await using var host = await StartAsync(store);
 
-        var supplied = RequiredFields(definition).Where(field => field.Name != omitted).ToList();
+        var supplied = WritableRequiredFields(definition).Where(field => field.Name != omitted).ToList();
         if (OptionalFieldOrNull(definition) is { } optional)
         {
             supplied.Add(optional);
@@ -210,7 +208,7 @@ public sealed class ValidationContractTests
     public static TheoryData<string, string> RequiredFieldEmptyUpdates()
     {
         var data = new TheoryData<string, string>();
-        foreach (var field in RequiredFields(FakeForms.Required().Definition))
+        foreach (var field in WritableRequiredFields(FakeForms.Required().Definition))
         {
             data.Add(field.Name, "null");
             if (ReadsEmptyStringAsEmpty(field.FieldType))
@@ -246,13 +244,93 @@ public sealed class ValidationContractTests
         AssertNothingWritten(store, before);
     }
 
+    // ---------------------------------------------------------------- read-only values and the required gate
+
+    [Fact]
+    public async Task A_new_record_cannot_satisfy_a_read_only_required_field_by_supplying_it()
+    {
+        var (form, readOnly) = RequiredReadOnlyForm();
+        var definition = form.Definition;
+        Assert.True(readOnly.Validation.ReadOnly);
+        Assert.True(readOnly.Validation.Required);
+        var store = new FakeDataStore(form, FakeForms.Typed());
+        var before = Snapshot(store);
+        await using var host = await StartAsync(store);
+
+        var entries = WritableRequiredFields(definition).Select(field => (field.Name, ValidJson(field)))
+            .Append((readOnly.Name, ValidJson(readOnly)));
+        using var response = await PostJsonAsync(host, RecordsPath(Required), ValuesBody(entries));
+
+        var problem = await ProblemAssert.AssertProblemAsync(
+            response, StatusCodes.Status400BadRequest, ProblemCodes.ValidationFailed);
+        var expected = ExpectedRequired(definition, [readOnly.Name]);
+        Assert.Single(expected);
+        ProblemAssert.AssertErrors(problem, [.. expected]);
+        AssertNothingWritten(store, before);
+    }
+
+    [Fact]
+    public async Task An_update_that_sends_a_read_only_required_field_as_null_keeps_its_stored_value()
+    {
+        var (form, readOnly) = RequiredReadOnlyForm();
+        Assert.True(readOnly.Validation.ReadOnly);
+        Assert.True(readOnly.Validation.Required);
+        var writable = WritableRequiredFields(form.Definition).First();
+        var store = NewStore(form);
+        var stored = Assert.Single(store.Records(Required));
+        Assert.NotNull(stored.Values[readOnly.Name]);
+        await using var host = await StartAsync(store);
+
+        using var response = await PutJsonAsync(
+            host, RecordPath(Required, stored.GlobalRecordId),
+            ValuesBody([(readOnly.Name, "null"), (writable.Name, ValidJson(writable))]));
+
+        var json = await ReadJsonAsync(response, HttpStatusCode.OK);
+        var values = json.GetProperty("values");
+        Assert.Equal(StoredJson(stored, readOnly.Name), values.GetProperty(readOnly.Name).GetRawText());
+        Assert.Equal(ValidJson(writable), values.GetProperty(writable.Name).GetRawText());
+
+        var call = Assert.Single(store.WriteCalls);
+        Assert.Equal(nameof(IDataStore.UpdateRecordAsync), call.Method);
+        Assert.NotNull(call.Values);
+        Assert.Equal(writable.Name, Assert.Single(call.Values.Keys));
+    }
+
+    [Fact]
+    public async Task An_update_cannot_fill_an_empty_read_only_required_field()
+    {
+        var (form, readOnly) = RequiredReadOnlyForm();
+        var definition = form.Definition;
+        Assert.True(readOnly.Validation.ReadOnly);
+        Assert.True(readOnly.Validation.Required);
+        var writable = WritableRequiredFields(definition).First();
+        var values = StoredRequiredValues(definition);
+        values[readOnly.Name] = null;
+        var store = new FakeDataStore(form with { Records = [new FakeRecordSeed(1, values)] }, FakeForms.Typed());
+        var stored = Assert.Single(store.Records(Required));
+        Assert.Null(stored.Values[readOnly.Name]);
+        var before = Snapshot(store);
+        await using var host = await StartAsync(store);
+
+        using var response = await PutJsonAsync(
+            host, RecordPath(Required, stored.GlobalRecordId),
+            ValuesBody([(readOnly.Name, ValidJson(readOnly)), (writable.Name, ValidJson(writable))]));
+
+        var problem = await ProblemAssert.AssertProblemAsync(
+            response, StatusCodes.Status400BadRequest, ProblemCodes.ValidationFailed);
+        var expected = ExpectedRequired(definition, [readOnly.Name]);
+        Assert.Single(expected);
+        ProblemAssert.AssertErrors(problem, [.. expected]);
+        AssertNothingWritten(store, before);
+    }
+
     // ---------------------------------------------------------------- values that are dropped, not errors
 
     [Fact]
     public async Task A_new_record_drops_read_only_and_system_values_and_assigns_its_own_identity()
     {
         var definition = FakeForms.Required().Definition;
-        var required = RequiredFields(definition);
+        var required = WritableRequiredFields(definition);
         var readOnly = DataFields(definition).First(field => field.Validation.ReadOnly);
         var store = NewStore();
         await using var host = await StartAsync(store);
@@ -409,7 +487,7 @@ public sealed class ValidationContractTests
     private static bool IsDataField(FieldDef field) => DataTypes.Contains(field.FieldType);
 
     private static bool IsRequiredDataField(FieldDef field) =>
-        IsDataField(field) && field.Validation.Required && !field.Validation.ReadOnly;
+        IsDataField(field) && field.Validation.Required;
 
     private static IReadOnlyList<FieldDef> DataFields(FormDefinition definition) =>
         InOrder(definition).Select(entry => entry.Field).Where(IsDataField).ToArray();
@@ -419,6 +497,9 @@ public sealed class ValidationContractTests
 
     private static IReadOnlyList<FieldDef> RequiredFields(FormDefinition definition) =>
         InOrder(definition).Select(entry => entry.Field).Where(IsRequiredDataField).ToArray();
+
+    private static IEnumerable<FieldDef> WritableRequiredFields(FormDefinition definition) =>
+        RequiredFields(definition).Where(field => !field.Validation.ReadOnly);
 
     private static FieldDef? OptionalFieldOrNull(FormDefinition definition) =>
         DataFields(definition).FirstOrDefault(field => !field.Validation.Required && !field.Validation.ReadOnly);
@@ -444,7 +525,7 @@ public sealed class ValidationContractTests
             JsonSerializer.Serialize(ValidDate),
         FieldType.Checkbox => "true",
         FieldType.Option when field.Options is [var first, ..] => JsonSerializer.Serialize(first.Value),
-        FieldType.LegalValues when field.Options is [var first, ..] => JsonSerializer.Serialize(first.Label),
+        FieldType.LegalValues when field.Options is [var first, ..] => JsonSerializer.Serialize(first.Value),
         _ => throw new InvalidOperationException($"No valid value is known for the {field.FieldType} field {field.Name}."),
     };
 
@@ -456,18 +537,32 @@ public sealed class ValidationContractTests
         FieldType.Date => StoredDate,
         FieldType.Checkbox => false,
         FieldType.Option => (short)0,
-        FieldType.LegalValues when field.Options is [var first, ..] => first.Label,
+        FieldType.LegalValues when field.Options is [var first, ..] => first.Value,
         _ => throw new InvalidOperationException($"No stored value is known for the {field.FieldType} field {field.Name}."),
     };
 
     // ---------------------------------------------------------------- store, host and requests
 
-    // Form 902 with one active record whose required fields are all set, beside form 903.
-    private static FakeDataStore NewStore()
+    private static (FakeForm Form, FieldDef ReadOnly) RequiredReadOnlyForm()
     {
         var form = FakeForms.Required();
-        var values = RequiredFields(form.Definition)
+        var readOnly = DataFields(form.Definition).First(field => field.Validation.ReadOnly);
+        var required = readOnly with { Validation = readOnly.Validation with { Required = true } };
+        var pages = form.Definition.Pages.Select(page => page.PageId == readOnly.PageId
+            ? page with { Fields = page.Fields.Select(field => field.Name == readOnly.Name ? required : field).ToArray() }
+            : page).ToArray();
+        return (form with { Definition = form.Definition with { Pages = pages } }, required);
+    }
+
+    private static Dictionary<string, object?> StoredRequiredValues(FormDefinition definition) =>
+        RequiredFields(definition)
             .ToDictionary(field => field.Name, field => (object?)StoredValue(field), StringComparer.Ordinal);
+
+    // Form 902 with one active record whose required fields are all set, beside form 903.
+    private static FakeDataStore NewStore(FakeForm? requiredForm = null)
+    {
+        var form = requiredForm ?? FakeForms.Required();
+        var values = StoredRequiredValues(form.Definition);
         return new FakeDataStore(form with { Records = [new FakeRecordSeed(1, values)] }, FakeForms.Typed());
     }
 

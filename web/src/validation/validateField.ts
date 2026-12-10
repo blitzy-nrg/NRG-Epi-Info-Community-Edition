@@ -9,11 +9,10 @@ import {
 } from './messages';
 
 // The client copy of the per-field rules of src/EpiInfo.Domain/Validation/RecordValidator.cs, for feedback before a
-// save; the server still enforces every rule. Each helper follows its server counterpart in FieldValueCodec,
-// FormDefinitionBuilder and ValidationMessages case for case, so a draft blocked here is one the server rejects, and
-// the messages are the server's, in its order. No locale API is used: number drafts pass a fixed grammar before
-// Number reads them, and dates are judged and formatted by integer arithmetic on their YYYY-MM-DD text, never
-// through a Date, which would bring in time zones and two-digit-year rules.
+// save; the server still enforces every rule. The client uses the server's messages in the same order and defers
+// date range messages that need the server's time zone. No locale API is used: number drafts pass a fixed grammar
+// before Number reads them, and dates are judged and formatted by integer arithmetic on their YYYY-MM-DD text,
+// never through a Date, which would bring in time zones and two-digit-year rules.
 
 /**
  * What a field control holds, the value RecordValidator receives once validateField has typed it: the typed string
@@ -36,7 +35,7 @@ type FieldType = FieldDef['fieldType'];
 
 type CalendarDate = { year: number; month: number; day: number };
 
-// DateTime.MinValue, which legacy DateField.IsInRange reads for an unset date bound.
+// DateTime.MinValue, the comparison value for a null or unreadable date bound.
 const UNSET_DATE_BOUND = '0001-01-01';
 
 // RecordValidator.NoneMaskTextLimit: legacy rejects the typed text of a None-pattern number above 39 characters.
@@ -47,7 +46,8 @@ const OPTION_MIN = -32768;
 const OPTION_MAX = 32767;
 
 // Without the u flag, \d is ASCII only, and without the m flag, $ matches only at the end of the text.
-const NUMBER_DRAFT = /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/;
+// Require the point before the optional fractional digit run so the integer and fraction runs cannot overlap.
+const NUMBER_DRAFT = /^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$/;
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
 
 // FormDefinitionBuilder.NoneNumberPattern and TextMaskCharacters: a text pattern holding any MaskedTextBox mask
@@ -269,8 +269,8 @@ const MONTH_ABBREVIATIONS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'A
 const DAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 const DAY_ABBREVIATIONS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 
-// The invariant culture's expansion of each one-character standard date format whose output a bound at midnight
-// fixes. "U" converts the date to universal time from the server's own time zone, so it is handled apart.
+// The invariant culture's standard date formats for an Unspecified date at midnight. "U" is handled apart
+// because it converts to UTC from the server's time zone.
 const STANDARD_DATE_FORMATS: ReadonlyMap<string, string> = new Map([
   ['d', 'MM/dd/yyyy'],
   ['D', 'dddd, dd MMMM yyyy'],
@@ -291,7 +291,6 @@ const STANDARD_DATE_FORMATS: ReadonlyMap<string, string> = new Map([
   ['y', 'yyyy MMMM'],
   ['Y', 'yyyy MMMM'],
 ]);
-const UNIVERSAL_FULL_DATE_FORMAT = 'U';
 
 // Sakamoto's month offsets for the day of the week in the proleptic Gregorian calendar that DateTime uses.
 const WEEKDAY_OFFSETS = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
@@ -299,19 +298,17 @@ const WEEKDAY_OFFSETS = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
 // The most fraction digits an f or F run may write; a longer run is a FormatException in .NET.
 const MAX_FRACTION_DIGITS = 7;
 
-// 'invalid' is a format .NET rejects with a FormatException; 'zoneDependent' is a format whose output depends on the
-// server's time zone.
-type DateFormatStatus = 'ok' | 'invalid' | 'zoneDependent';
+type DateFormatStatus = 'ok' | 'invalid';
 
-type FormatOutput = { text: string };
+type FormatOutput = { text: string; needsServerZone: boolean };
 
 /**
- * A YYYY-MM-DD date written with a date field's pattern, as ValidationMessages.FormatBound writes a date bound: the
- * pattern converted as FormDefinitionBuilder.LegacyDateFormat converts it, then applied as a .NET custom date format
- * of the invariant culture (the pattern MM-DD-YYYY writes 2011-01-15 as 01-15-2011), or YYYY-MM-DD for a null
- * pattern. Text that is not a real date, and a pattern .NET rejects as a format, give "" as on the server.
+ * Formats a YYYY-MM-DD bound like ValidationMessages.FormatBound: as an Unspecified date at midnight, in the
+ * invariant culture, using FormDefinitionBuilder.LegacyDateFormat (e.g. MM-DD-YYYY writes 2011-01-15 as
+ * 01-15-2011). A null pattern uses YYYY-MM-DD. An invalid date or format gives an empty string; a format that
+ * needs the server's time zone gives null.
  */
-export function formatDateWithPattern(iso: string, pattern: string | null): string {
+export function formatDateWithPattern(iso: string, pattern: string | null): string | null {
   const date = parseIsoDate(iso);
   if (date === null) {
     return '';
@@ -321,9 +318,8 @@ export function formatDateWithPattern(iso: string, pattern: string | null): stri
 
   // A one-character format is a .NET standard format, not a custom one.
   if (format.length === 1) {
-    if (format === UNIVERSAL_FULL_DATE_FORMAT) {
-      // It converts from the server's time zone, so it falls back to the ISO date as an offset does below.
-      return iso;
+    if (format === 'U') {
+      return null;
     }
 
     const expansion = STANDARD_DATE_FORMATS.get(format);
@@ -334,17 +330,12 @@ export function formatDateWithPattern(iso: string, pattern: string | null): stri
     format = expansion;
   }
 
-  const output: FormatOutput = { text: '' };
-  switch (formatCustomDate(date, format, output)) {
-    case 'ok':
-      return output.text;
-    case 'invalid':
-      return '';
-    case 'zoneDependent':
-      // The server writes its own host's UTC offset, which the browser cannot know. The ISO date is shown instead,
-      // so only the wording of such a message can differ from the server's, never the outcome of a check.
-      return iso;
+  const output: FormatOutput = { text: '', needsServerZone: false };
+  if (formatCustomDate(date, format, output) === 'invalid') {
+    return '';
   }
+
+  return output.needsServerZone ? null : output.text;
 }
 
 // FormDefinitionBuilder.LegacyDateFormat, which repeats legacy DateField.GetRange: each '-' becomes the quoted
@@ -357,8 +348,9 @@ function legacyDateFormat(pattern: string | null): string {
   return pattern.replaceAll('-', "'-'").replaceAll('Y', 'y').replaceAll('D', 'd');
 }
 
-// .NET's custom date format (DateTimeFormat.FormatCustomized) under the invariant culture, for a date at 00:00:00
-// whose kind is Unspecified, as TryParseIsoDate returns it: the time specifiers write midnight and K writes nothing.
+// .NET's custom date format (DateTimeFormat.FormatCustomized) under the invariant culture, for an Unspecified
+// bound at midnight. K writes nothing; z runs need the server's time zone. Read the whole format so an invalid
+// specifier still produces an empty bound rather than deferring the message.
 function formatCustomDate(date: CalendarDate, format: string, output: FormatOutput): DateFormatStatus {
   let i = 0;
   while (i < format.length) {
@@ -420,7 +412,9 @@ function formatCustomDate(date: CalendarDate, format: string, output: FormatOutp
       case 'K':
         break;
       case 'z':
-        return 'zoneDependent';
+        tokenLength = repeatLength(format, i);
+        output.needsServerZone = true;
+        break;
       case ':':
       case '/':
         // The invariant time and date separators.
@@ -516,20 +510,18 @@ function dayOfWeek({ year, month, day }: CalendarDate): number {
 }
 
 /**
- * The range message of a number or date field, as ValidationMessages.Range: both bounds are formatted from the
- * definition as ValidationMessages.FormatBound formats them.
+ * The range message of a number or date field, as ValidationMessages.Range, or null when either bound needs the
+ * server's time zone.
  */
-export function rangeMessage(field: FieldDef): string {
-  return formatMessage(
-    LegacyMessages.VALUE_NOT_IN_RANGE,
-    formatBound(field, field.validation.lower),
-    formatBound(field, field.validation.upper),
-  );
+export function rangeMessage(field: FieldDef): string | null {
+  const lower = formatBound(field, field.validation.lower);
+  const upper = formatBound(field, field.validation.upper);
+  return lower === null || upper === null ? null : formatMessage(LegacyMessages.VALUE_NOT_IN_RANGE, lower, upper);
 }
 
-// ValidationMessages.FormatBound: a number bound as its canonical decimal, signed when negative; a date bound with
-// the field's pattern; "" for a null bound, a bound of the wrong JSON type and every other field type.
-function formatBound(field: FieldDef, bound: number | string | null): string {
+// ValidationMessages.FormatBound: a number bound as its unsigned canonical decimal; a date bound with the field's
+// pattern, or null when the pattern needs the server's time zone; "" for a null or unreadable bound.
+function formatBound(field: FieldDef, bound: number | string | null): string | null {
   if (bound === null) {
     return '';
   }
@@ -540,7 +532,7 @@ function formatBound(field: FieldDef, bound: number | string | null): string {
         return '';
       }
 
-      return (bound < 0 ? '-' : '') + canonicalDecimal(bound);
+      return canonicalDecimal(bound);
     case 'date':
       return typeof bound === 'string' ? formatDateWithPattern(bound, field.validation.pattern) : '';
     default:
@@ -561,9 +553,10 @@ const NOT_AN_OPTION: DecodedDraft = { status: 'notAnOption' };
  * Validates one field's draft as RecordValidator.CheckField validates its value, and types the value to send.
  *
  * The checks run in the server's order: required, which alone is reported for an empty required field; then, for
- * a non-empty draft, type, which ends the checks when it fails; then length, range, pattern and options, which all
- * report. On an existing record the caller passes the displayed value, the stored value overlaid with the edits,
- * which is the value the server's required gate judges for an edited field.
+ * a non-empty draft, type, which ends the checks when it fails; then length, range, pattern and options. If range
+ * message bounds need the server's time zone, only the server's 400 reports that range failure. On an existing
+ * record the caller passes the displayed value, the stored value overlaid with the edits, which is the value the
+ * server's required gate judges for an edited field.
  *
  * Label, group and unsupported fields hold no value, and a read-only field's value is never sent, because the server
  * drops it. They are returned unchecked with the draft as given. For a required read-only field the server
@@ -597,7 +590,10 @@ export function validateField(field: FieldDef, pageName: string, draft: FieldDra
   }
 
   if (!isInRange(field, value)) {
-    messages.push(rangeMessage(field));
+    const message = rangeMessage(field);
+    if (message !== null) {
+      messages.push(message);
+    }
   }
 
   const patternFailure = patternFailureOf(field, value, draft);
@@ -680,17 +676,15 @@ function isInNumberRange(field: FieldDef, value: number): boolean {
   return !(value < lower || value > upper);
 }
 
-// Legacy DateField.IsInRange: when both bounds are unset every date is in range; otherwise the date must lie between
-// them, with an unset or unreadable bound read as DateTime.MinValue. A lower-only bound therefore rejects every date,
-// a legacy defect kept on purpose.
+// Skip the date range check only when both bounds are null. Otherwise compare inclusively, using
+// DateTime.MinValue for a null or unreadable bound as legacy DateField.IsInRange does for an unset bound.
+// An explicit 0001-01-01 is checked; a lower-only bound rejects every valid input date, preserving a legacy defect.
 function isInDateRange(field: FieldDef, value: string): boolean {
-  const lower = dateBoundOf(field.validation.lower);
-  const upper = dateBoundOf(field.validation.upper);
-  if (lower === UNSET_DATE_BOUND && upper === UNSET_DATE_BOUND) {
+  if (field.validation.lower === null && field.validation.upper === null) {
     return true;
   }
 
-  return lower <= value && value <= upper;
+  return dateBoundOf(field.validation.lower) <= value && value <= dateBoundOf(field.validation.upper);
 }
 
 function dateBoundOf(bound: number | string | null): string {

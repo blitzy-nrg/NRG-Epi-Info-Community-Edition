@@ -5,13 +5,15 @@
 // e2e/support/env.js, which the spec and the SQL probe also read, so all three use one URL and one connection
 // string.
 //
-// Loading this file throws only for an invalid E2E_BASE_URL and needs no database or connection variables.
-// `npm run lint` lists the tests through scripts/test-lists.mjs without starting the web server or a browser.
+// `npm run lint` lists tests without starting the web server or a browser, even with invalid settings.
+// With an invalid URL or a missing or invalid connection setting, no server starts and the smoke test
+// reports the configuration error when run.
 
+import { fileURLToPath, URL } from 'node:url';
 import { defineConfig, devices } from '@playwright/test';
-import { requireValidBaseURL, readinessURL, apiEnvironment } from './e2e/support/env.js';
+import { validBaseURL, readinessURL, apiEnvironment, tryConnectionString } from './e2e/support/env.js';
 
-const validBaseURL = requireValidBaseURL();
+const clientDistPath = fileURLToPath(new URL('./dist', import.meta.url));
 
 export default defineConfig({
   // Either testDir or testMatch alone limits discovery to e2e/smoke.spec.js.
@@ -34,22 +36,24 @@ export default defineConfig({
   expect: { timeout: 10_000 },
 
   use: {
-    baseURL: validBaseURL,
-    trace: 'retain-on-failure',
+    baseURL: validBaseURL ?? undefined,
+    // These artifacts can contain record and search values from requests or the page.
+    trace: 'off',
+    screenshot: 'off',
+    video: 'off',
   },
 
   projects: [{ name: 'chromium', use: { ...devices['Desktop Chrome'] } }],
 
-  webServer: {
+  webServer: validBaseURL === null || tryConnectionString() === null ? undefined : {
     // Runs from web/, the configuration's directory. `dotnet run --project` makes src/EpiInfo.Api the content
-    // root, so appsettings.json and Client:DistPath (../../web/dist) resolve.
+    // root, so appsettings.json resolves there.
     command: 'dotnet run --project ../src/EpiInfo.Api/EpiInfo.Api.csproj --no-launch-profile',
     // An IPv4 literal, because `localhost` may resolve to ::1, where the loopback-bound API does not listen.
     // Playwright counts only 200 to 403 as ready, so the 503 /health answers without SQL Server never passes.
     url: readinessURL,
-    // Merged over process.env: the unprefixed Urls for the validated port, the connection string when one is
-    // configured, and the cleared port variables the API's LoopbackGuard refuses to start with.
-    env: apiEnvironment(),
+    // Override inherited settings so the server uses the selected port, database and this checkout's client.
+    env: apiEnvironment(undefined, clientDistPath),
     // Always the server started here, with this build and database; a taken port fails the run as "already used".
     reuseExistingServer: false,
     timeout: 180_000,

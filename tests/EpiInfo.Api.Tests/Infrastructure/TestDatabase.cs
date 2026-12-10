@@ -5,9 +5,9 @@ namespace EpiInfo.Api.Tests.Infrastructure;
 
 /// <summary>
 /// The connection rule shared by every test that reaches SQL Server, and mirrored by
-/// <c>web/e2e/support/env.js</c>: the <c>ConnectionStrings__EpiInfo</c> environment variable when it is set,
-/// otherwise a string in the <c>testdata/README.md</c> form built from <c>SQL_HOST</c> (default
-/// <see cref="DefaultSqlHost"/>) and <c>MSSQL_SA_PASSWORD</c>.
+/// <c>web/e2e/support/env.js</c>: use and validate <c>ConnectionStrings__EpiInfo</c> when present, rejecting
+/// empty or whitespace-only values. Only when it is absent, build a string in the <c>testdata/README.md</c>
+/// form from <c>SQL_HOST</c> (default <see cref="DefaultSqlHost"/>) and <c>MSSQL_SA_PASSWORD</c>.
 /// </summary>
 /// <remarks>
 /// No other file in this project builds a connection string. Messages use <see cref="HostLabel"/> instead of
@@ -78,19 +78,20 @@ public sealed class TestDatabase
     }
 
     /// <summary>
-    /// Applies the connection rule to the current environment. Each call reads the environment again, so a
-    /// configuration failure is never cached; callers keep the instance they need.
+    /// Applies the connection rule to the current environment: a present <c>ConnectionStrings__EpiInfo</c> is used
+    /// and validated without falling back, and only an absent one selects the fallback. Each call reads the
+    /// environment again, so a configuration failure is never cached; callers keep the instance they need.
     /// </summary>
     /// <exception cref="InvalidOperationException">
-    /// Neither <c>ConnectionStrings__EpiInfo</c> nor <c>MSSQL_SA_PASSWORD</c> is set, or
-    /// <c>ConnectionStrings__EpiInfo</c> is not a usable SQL Server connection string.
+    /// The explicit setting is empty, whitespace-only, or otherwise not a usable SQL Server connection string;
+    /// or the explicit setting is absent and <c>MSSQL_SA_PASSWORD</c> is unset or empty.
     /// </exception>
     public static TestDatabase Resolve()
     {
         var host = SqlHost;
 
         var explicitString = Environment.GetEnvironmentVariable(ConnectionStringVariable);
-        if (!string.IsNullOrWhiteSpace(explicitString))
+        if (explicitString is not null)
         {
             return FromExplicitString(explicitString, host);
         }
