@@ -82,12 +82,21 @@ const VISIT_DATE = field(9, {
   fieldType: 'date',
   validation: { lower: '2011-01-15', upper: '2012-12-31', pattern: 'MM-DD-YYYY zzz' },
 });
+const PICK = field(10, {
+  name: 'Pick',
+  fieldType: 'option',
+  options: [
+    { value: 0, label: 'Zero' },
+    { value: 1, label: 'One' },
+    { value: 2, label: 'Two' },
+  ],
+});
 
 const PAGE = {
   pageId: 1,
   name: 'Page 1',
   position: 1,
-  fields: [TRIGGER, TARGET, LOCKED, FLAG, CHOICE, AMOUNT, NEEDED, CAPTION, VISIT_DATE],
+  fields: [TRIGGER, TARGET, LOCKED, FLAG, CHOICE, AMOUNT, NEEDED, CAPTION, VISIT_DATE, PICK],
 };
 
 const definition: FormDefinition = {
@@ -99,7 +108,7 @@ const definition: FormDefinition = {
 };
 
 // Every data field of the definition: the label is not one.
-const DATA_FIELD_NAMES = ['Amount', 'Choice', 'Flag', 'Locked', 'Needed', 'Target', 'Trigger', 'VisitDate'];
+const DATA_FIELD_NAMES = ['Amount', 'Choice', 'Flag', 'Locked', 'Needed', 'Pick', 'Target', 'Trigger', 'VisitDate'];
 
 function emptyResponse(): FieldEventResponse {
   return { enabled: [], disabled: [], cleared: [], assigned: {}, dialogs: [], diagnostics: [] };
@@ -378,6 +387,7 @@ describe('buildFieldEventRequest', () => {
         Choice: null,
         Amount: null,
         Needed: null,
+        Pick: null,
         VisitDate: null,
       },
     });
@@ -469,7 +479,7 @@ describe('useFieldEvents', () => {
   });
 
   it('sends every data field of the current record, typed, with null for an empty or ill-typed draft', async () => {
-    renderHarness({ initialDrafts: { Amount: '42', Trigger: '', Flag: true, Choice: 'B' } });
+    renderHarness({ initialDrafts: { Amount: '42', Trigger: '', Flag: true, Choice: 'B', Pick: 1 } });
 
     fireEvent.focus(input('Target'));
     await waitForCalls(1);
@@ -486,6 +496,7 @@ describe('useFieldEvents', () => {
       Target: null,
       Locked: null,
       Needed: null,
+      Pick: 1,
       VisitDate: null,
     });
 
@@ -516,27 +527,40 @@ describe('useFieldEvents', () => {
     expect(input('Amount').value).toBe('5');
   });
 
-  it('bounds the pending queue, coalesces overflow notices and sends accepted jobs in order', async () => {
+  it('sends a burst of 40 field events in order without skipping or going idle early', async () => {
     renderHarness();
-    const accepted = Array.from({ length: 16 }, (_, index) => (index % 2 === 0 ? 'Trigger' : 'Target'));
-    fireEvent.focus(input(accepted[0]));
-    await waitForCalls(1);
+    const fields = ['Trigger', 'Target', 'Amount'];
+    const visits = Array.from({ length: 20 }, (_, index) => fields[index % fields.length]);
+    const expected = visits.flatMap((fieldName) => [
+      { event: 'FieldBefore', fieldName },
+      { event: 'FieldAfter', fieldName },
+    ]);
 
-    for (const field of [...accepted.slice(1), 'Amount', 'Amount']) {
-      fireEvent.focus(input(field));
-    }
+    const [first, ...rest] = visits;
+    fireEvent.focus(input(first));
+    await waitForCalls(1);
+    await act(async () => {
+      fireEvent.blur(input(first));
+      for (const fieldName of rest) {
+        const control = input(fieldName);
+        fireEvent.focus(control);
+        fireEvent.blur(control);
+      }
+    });
     expect(calls).toHaveLength(1);
     expect(queueState()).toBe('busy');
-    expect(screen.getAllByText('Some check code events were skipped because too many were waiting.')).toHaveLength(1);
+    expect(screen.queryByRole('status')).toBeNull();
 
-    autoReply = () => ok(emptyResponse());
-    await settle(0, ok(emptyResponse()));
-    expect(sentRequests().map(({ fieldName }) => fieldName)).toEqual(accepted);
-    expect(queueState()).toBe('idle');
-
-    fireEvent.focus(input('Amount'));
+    for (const [index, request] of expected.entries()) {
+      await waitForCalls(index + 1);
+      expect(calls[index].body).toMatchObject(request);
+      expect(queueState()).toBe('busy');
+      await answer(index, ok(emptyResponse()));
+    }
     await settleQueue();
-    expect(sentRequests().map(({ fieldName }) => fieldName)).toEqual([...accepted, 'Amount']);
+    expect(sentRequests().map(({ event, fieldName }) => ({ event, fieldName }))).toEqual(expected);
+    expect(queueState()).toBe('idle');
+    expect(screen.queryByRole('status')).toBeNull();
   });
 
   it('discards a response that arrives after its editor session ended', async () => {
@@ -652,16 +676,12 @@ describe('useFieldEvents', () => {
     expectNoticeMessages(diagnostics.map(({ line, message }) => `Check code error (line ${line}): ${message}`));
   });
 
-  it('evicts only the oldest failures and leaves interleaved diagnostics in place', async () => {
+  it('evicts only the oldest failures and leaves an earlier diagnostic in place', async () => {
     renderHarness();
     const trigger = input('Trigger');
     const outcomes = [
-      internalError('Failure 1.'),
       ok({ ...emptyResponse(), diagnostics: [runtimeError(3, 'Unknown field X.')] }),
-      internalError('Failure 2.'),
-      internalError('Failure 3.'),
-      ok({ ...emptyResponse(), diagnostics: [runtimeError(9, 'Unknown field Y.')] }),
-      ...[4, 5, 6, 7].map((number) => internalError(`Failure ${number}.`)),
+      ...Array.from({ length: 7 }, (_, index) => internalError(`Failure ${index + 1}.`)),
     ];
     for (const response of outcomes) {
       autoReply = () => response;
@@ -673,12 +693,37 @@ describe('useFieldEvents', () => {
     expectNoticeMessages([
       'Check code error (line 3): Unknown field X.',
       'Check code could not run: Failure 3.',
-      'Check code error (line 9): Unknown field Y.',
       'Check code could not run: Failure 4.',
       'Check code could not run: Failure 5.',
       'Check code could not run: Failure 6.',
       'Check code could not run: Failure 7.',
     ]);
+  });
+
+  it('clears every failure on success and keeps earlier and new error diagnostics', async () => {
+    renderHarness();
+    const trigger = input('Trigger');
+    const outcomes = [
+      ok({ ...emptyResponse(), diagnostics: [runtimeError(3, 'Unknown field X.')] }),
+      internalError('First failure.'),
+      internalError('Second failure.'),
+    ];
+    for (const response of outcomes) {
+      autoReply = () => response;
+      fireEvent.focus(trigger);
+      await settleQueue();
+    }
+    expectNoticeMessages([
+      'Check code error (line 3): Unknown field X.',
+      'Check code could not run: First failure.',
+      'Check code could not run: Second failure.',
+    ]);
+
+    autoReply = () => ok({ ...emptyResponse(), diagnostics: [runtimeError(9, 'Unknown field Y.')] });
+    fireEvent.focus(trigger);
+    await settleQueue();
+
+    expectNoticeMessages(['Check code error (line 3): Unknown field X.', 'Check code error (line 9): Unknown field Y.']);
   });
 
   it('coalesces identical diagnostics in and across responses without merging different lines', async () => {
@@ -699,7 +744,7 @@ describe('useFieldEvents', () => {
     expectNoticeMessages(messages);
   });
 
-  it('coalesces a repeated failure until its notice is dismissed', async () => {
+  it('coalesces repeated failures and hides a dismissed message until the next success', async () => {
     renderHarness();
     autoReply = () => internalError();
     const trigger = input('Trigger');
@@ -709,13 +754,70 @@ describe('useFieldEvents', () => {
     fireEvent.focus(trigger);
     await settleQueue();
     expect(calls).toHaveLength(2);
-    expect(screen.getAllByText(message)).toHaveLength(1);
+    expectNoticeMessages([message]);
 
     fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
-    expect(screen.queryByText(message)).toBeNull();
+    expect(screen.queryByRole('status')).toBeNull();
     fireEvent.focus(trigger);
     await settleQueue();
-    expect(screen.getAllByText(message)).toHaveLength(1);
+    expect(calls).toHaveLength(3);
+    expect(screen.queryByRole('status')).toBeNull();
+
+    autoReply = () => internalError('Different failure.');
+    fireEvent.focus(trigger);
+    await settleQueue();
+    expectNoticeMessages(['Check code could not run: Different failure.']);
+
+    autoReply = () => ok(emptyResponse());
+    fireEvent.focus(trigger);
+    await settleQueue();
+    expect(screen.queryByRole('status')).toBeNull();
+
+    autoReply = () => internalError();
+    fireEvent.focus(trigger);
+    await settleQueue();
+    expectNoticeMessages([message]);
+  });
+
+  it('keeps a failure notice dismissed when the FieldAfter from blur fails later', async () => {
+    renderHarness();
+    const trigger = input('Trigger');
+    await act(async () => {
+      trigger.focus();
+    });
+    expect(document.activeElement).toBe(trigger);
+    await waitForCalls(1);
+    await settle(0, new TypeError('fetch failed'));
+    expectNoticeMessages([`Check code could not run: ${NETWORK_DETAIL}`]);
+
+    const dismiss = screen.getByRole('button', { name: 'Dismiss' });
+    fireEvent.blur(trigger, { relatedTarget: dismiss });
+    await waitForCalls(2);
+    expect(sent('FieldAfter')).toMatchObject([{ fieldName: 'Trigger' }]);
+    fireEvent.click(dismiss);
+    expect(screen.queryByRole('status')).toBeNull();
+
+    await settle(1, new TypeError('fetch failed'));
+    expect(screen.queryByRole('status')).toBeNull();
+    expect(queueState()).toBe('idle');
+  });
+
+  it('does not carry a dismissed failure into the next editor session', async () => {
+    const view = renderHarness();
+    autoReply = () => internalError();
+    const trigger = input('Trigger');
+    const message = 'Check code could not run: An unexpected error occurred.';
+
+    fireEvent.focus(trigger);
+    await settleQueue();
+    expectNoticeMessages([message]);
+    fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
+    expect(screen.queryByRole('status')).toBeNull();
+
+    view.rerender({ sessionId: 2 });
+    fireEvent.focus(trigger);
+    await settleQueue();
+    expectNoticeMessages([message]);
   });
 
   it('keeps only the five newest distinct notices in arrival order', async () => {
@@ -836,33 +938,172 @@ describe('useFieldEvents', () => {
     expect(flag).toHaveProperty('checked', true);
   });
 
+  it('raises FieldClick once for each radio click, carrying the selected integer', async () => {
+    autoReply = () => ok(emptyResponse());
+    renderHarness({ initialDrafts: { Pick: 1 } });
+
+    const pick = within(screen.getByRole('group', { name: 'Pick' }));
+    const zero = pick.getByRole('radio', { name: 'Zero' });
+    const two = pick.getByRole('radio', { name: 'Two' });
+    expect(pick.getByRole('radio', { name: 'One' })).toHaveProperty('checked', true);
+
+    fireEvent.click(zero);
+    await settleQueue();
+    expect(sentRequests()).toHaveLength(1);
+    expect(sent('FieldClick')).toMatchObject([{ fieldName: 'Pick', values: { Pick: 0 } }]);
+    expect(zero).toHaveProperty('checked', true);
+
+    fireEvent.click(two);
+    await settleQueue();
+    expect(sentRequests()).toHaveLength(2);
+    expect(sent('FieldClick')[1]).toMatchObject({ fieldName: 'Pick', values: { Pick: 2 } });
+    expect(two).toHaveProperty('checked', true);
+  });
+
+  function choiceRequest(event: FieldEventRequest['event'], value: 'A' | 'B'): FieldEventRequest {
+    return {
+      event,
+      fieldName: 'Choice',
+      values: Object.fromEntries(DATA_FIELD_NAMES.map((name) => [name, name === 'Choice' ? value : null] as const)),
+    };
+  }
+
   it('raises FieldClick for a click on the legal-values select itself, not an option click or a change', async () => {
     autoReply = () => ok(emptyResponse());
     renderHarness({ initialDrafts: { Choice: 'A' } });
     const choice = select('Choice');
+    const mouseClick = choiceRequest('FieldClick', 'A');
 
-    fireEvent.click(choice);
+    fireEvent.mouseDown(choice);
+    fireEvent.mouseUp(choice, { detail: 1 });
+    fireEvent.click(choice, { detail: 1 });
     await settleQueue();
-    expect(sent('FieldClick')).toMatchObject([{ fieldName: 'Choice', values: { Choice: 'A' } }]);
+    expect(sentRequests()).toEqual([mouseClick]);
 
-    fireEvent.click(within(choice).getByRole('option', { name: 'B' }));
+    const option = within(choice).getByRole('option', { name: 'B' });
+    fireEvent.mouseDown(option);
+    fireEvent.mouseUp(option, { detail: 1 });
+    fireEvent.click(option, { detail: 1 });
     await settleQueue();
-    expect(sent('FieldClick')).toHaveLength(1);
+    expect(sentRequests()).toEqual([mouseClick]);
 
     fireEvent.change(choice, { target: { value: 'B' } });
     await settleQueue();
-    expect(sent('FieldClick')).toHaveLength(1);
+    expect(sentRequests()).toEqual([mouseClick]);
     expect(choice.value).toBe('B');
+  });
+
+  it('raises no second FieldClick on a legal-values keyboard commit and sends the new value on blur', async () => {
+    autoReply = () => ok(emptyResponse());
+    renderHarness({ initialDrafts: { Choice: 'A' } });
+    const choice = select('Choice');
+    const mouseClick = choiceRequest('FieldClick', 'A');
+
+    // Headless Chrome delivers the click as the popup opens, before any change.
+    fireEvent.mouseDown(choice);
+    fireEvent.mouseUp(choice, { detail: 1 });
+    fireEvent.click(choice, { detail: 1 });
+    await settleQueue();
+    expect(sentRequests()).toEqual([mouseClick]);
+
+    fireEvent.change(choice, { target: { value: 'B' } });
+    fireEvent.click(choice, { detail: 0 });
+    await settleQueue();
+    expect(sentRequests()).toEqual([mouseClick]);
+    expect(choice.value).toBe('B');
+
+    fireEvent.blur(choice);
+    await settleQueue();
+    expect(sentRequests()).toEqual([mouseClick, choiceRequest('FieldAfter', 'B')]);
+  });
+
+  const beforeChoice = choiceRequest('FieldBefore', 'A');
+  const clickNewChoice = choiceRequest('FieldClick', 'B');
+
+  it.each([
+    {
+      sequence: 'mouse open and mouse pick',
+      opening: ['press', 'focus'],
+      mouseUp: true,
+      expected: [beforeChoice, clickNewChoice],
+    },
+    {
+      sequence: 'mouse open and keyboard commit',
+      opening: ['press', 'focus'],
+      mouseUp: false,
+      expected: [beforeChoice],
+    },
+    {
+      sequence: 'a held press released before a keyboard commit',
+      opening: ['press', 'focus', 'release'],
+      mouseUp: false,
+      expected: [beforeChoice],
+    },
+    {
+      sequence: 'keyboard only',
+      opening: ['focus', 'keyboardOpen'],
+      mouseUp: false,
+      expected: [beforeChoice],
+    },
+    {
+      sequence: 'a stale press followed by keydown',
+      opening: ['press', 'focus', 'keyDown'],
+      mouseUp: false,
+      expected: [beforeChoice],
+    },
+    {
+      sequence: 'press, blur and refocus before a keyboard commit',
+      opening: ['press', 'focus', 'blur', 'focus'],
+      mouseUp: false,
+      expected: [beforeChoice, choiceRequest('FieldAfter', 'A'), beforeChoice],
+    },
+  ] as const)('pairs native legal-values clicks with mouse gestures: $sequence', async ({ opening, mouseUp, expected }) => {
+    autoReply = () => ok(emptyResponse());
+    renderHarness({ initialDrafts: { Choice: 'A' } });
+    const choice = select('Choice');
+    const open = {
+      press: () => fireEvent.mouseDown(choice, { detail: 1 }),
+      focus: () => fireEvent.focus(choice),
+      release: () => fireEvent.mouseUp(choice, { detail: 1 }),
+      blur: () => fireEvent.blur(choice),
+      keyboardOpen: () => fireEvent.keyDown(choice, { key: 'ArrowDown', altKey: true }),
+      keyDown: () => fireEvent.keyDown(choice, { key: 'ArrowDown' }),
+    };
+
+    for (const step of opening) {
+      open[step]();
+    }
+    await settleQueue();
+
+    // Desktop Chrome delivers the popup click after change, with detail 0 even for a mouse pick.
+    fireEvent.change(choice, { target: { value: 'B' } });
+    if (mouseUp) {
+      fireEvent.mouseUp(choice, { detail: 0 });
+    }
+    fireEvent.click(choice, { detail: 0 });
+    await settleQueue();
+    expect(sentRequests()).toEqual(expected);
+
+    fireEvent.blur(choice);
+    await settleQueue();
+    expect(sentRequests()).toEqual([...expected, choiceRequest('FieldAfter', 'B')]);
   });
 
   it('raises no event while the record is not active', async () => {
     autoReply = () => ok(emptyResponse());
     renderHarness({ active: false });
 
-    const controls = [input('Trigger'), screen.getByRole('checkbox', { name: 'Flag' }), select('Choice')];
+    const pick = within(screen.getByRole('group', { name: 'Pick' }));
+    const controls = [
+      input('Trigger'),
+      screen.getByRole('checkbox', { name: 'Flag' }),
+      select('Choice'),
+      pick.getByRole('radio', { name: 'Zero' }),
+    ];
     for (const control of controls) {
+      fireEvent.mouseDown(control);
       fireEvent.focus(control);
-      fireEvent.click(control);
+      fireEvent.click(control, { detail: 1 });
       fireEvent.blur(control);
     }
     expect(queueState()).toBe('idle');

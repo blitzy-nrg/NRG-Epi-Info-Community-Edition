@@ -14,10 +14,12 @@ import type { FieldPatch, FieldState } from '../state/recordSession';
 import { coerceFieldDraft, validateField } from '../validation/validateField';
 import type { FieldDraft } from '../validation/validateField';
 
-// The client half of check-code field events. It raises FieldBefore, FieldAfter and FieldClick at the moments legacy
-// GuiMediator raised OpenField, CloseField and ClickField, sends each event to the API, and copies the returned effects
-// into the editor. It holds no check-code logic: the API's interpreter decides every effect, and every field name here
-// comes from the form definition or the response.
+// The client half of check-code field events. FieldBefore and FieldAfter follow legacy GuiMediator OpenField and
+// CloseField timing. FieldClick follows legacy ClickField timing except for legal-values controls: a mouse click on
+// the <select> itself raises FieldClick, while legacy raised it after a validated selection change. A changed
+// selection reaches check code through FieldAfter on blur (C-32).
+// Each event goes to the API, and its effects are copied into the editor. The client holds no check-code logic:
+// the API's interpreter decides every effect, and field names come from the form definition or the response.
 
 /** The event a request names. */
 export type FieldEventName = FieldEventRequest['event'];
@@ -37,6 +39,10 @@ export type FieldEventNotice = { readonly id: number; readonly message: string }
 
 type NoticeKind = 'diagnostic' | 'failure';
 type StoredNotice = { readonly kind: NoticeKind; readonly notice: FieldEventNotice };
+type NoticeState = {
+  readonly entries: readonly StoredNotice[];
+  readonly acknowledgedFailures: ReadonlySet<string>;
+};
 
 /** A response reduced to what the editor applies. */
 export type AppliedFieldEvent = {
@@ -92,11 +98,10 @@ const EVENT_FIELD_TYPES: ReadonlySet<FieldType> = new Set<FieldType>([
   'legalValues',
 ]);
 
-// Which mouse clicks raise FieldClick. Legacy ClickFieldHandler raised ClickField for checkbox and option fields once
-// the control had toggled; a legal-values control raises it for a click on the <select> itself, never for a click on
-// one of its <option>s that bubbles up, so one mouse click dispatches once (C-32). A change of selection raises no
-// FieldClick: it reaches check code through FieldAfter on blur, where legacy FieldChangeHandler raised ClickField
-// after a validated drop-down change.
+// Which control clicks raise FieldClick. Checkbox and radio clicks fire after the control toggles, as in legacy.
+// A legal-values control reports a click only after a primary mouse press on the <select> and a release, with
+// no selection change between release and click. The click must target the <select> itself; clicks that bubble
+// from an <option> are ignored. A keyboard commit or change alone reaches check code through FieldAfter on blur.
 type ClickRule = 'anyClick' | 'ownClick';
 const CLICK_RULES: Readonly<Partial<Record<FieldType, ClickRule>>> = {
   checkbox: 'anyClick',
@@ -105,7 +110,7 @@ const CLICK_RULES: Readonly<Partial<Record<FieldType, ClickRule>>> = {
 };
 
 const NO_DIALOGS: readonly FieldEventDialog[] = [];
-const NO_NOTICES: readonly StoredNotice[] = [];
+const NO_NOTICES: NoticeState = { entries: [], acknowledgedFailures: new Set<string>() };
 
 /**
  * Whether a field raises field events: a data field that is not read-only. A read-only control is disabled, as in
@@ -215,9 +220,7 @@ function hasChanges(patch: FieldEventPatch): boolean {
 // Leave time for the API's default 30-second database command timeout to return its own error.
 const FIELD_EVENT_TIMEOUT_MS = 35_000;
 const FIELD_EVENT_TIMEOUT = new Error('Check code did not respond in time.');
-const MAX_PENDING_FIELD_EVENTS = 16;
 const MAX_FIELD_EVENT_FAILURE_NOTICES = 5;
-const FIELD_EVENTS_SKIPPED = 'Some check code events were skipped because too many were waiting.';
 
 async function runFieldEventWithDeadline(
   viewId: number,
@@ -252,14 +255,17 @@ function createSession(): Session {
  * control's post-click value. Nothing fires while `active` is false, so a deleted record and a record being loaded
  * raise no events.
  *
- * One request is in flight at a time, with a 35-second deadline measured from send time. Each request uses the drafts
- * left by earlier responses; effects, dialogs and diagnostics are applied in order. Failure adds a notice without
- * changing drafts or field states. At most 16 events may be pending, including the in-flight request. Extras are
- * skipped with a notice. Identical messages coalesce. Only the five newest failure notices (failed calls, timeouts
- * and skipped events) are kept; diagnostic notices stay until dismissed or the session ends.
+ * Every qualifying event joins the session's queue in trigger order. One request is in flight at a time, with a
+ * 35-second deadline measured from send time. Each request uses the drafts left by earlier responses; effects,
+ * dialogs and diagnostics are applied in order. Save waits for the queue to drain.
+ *
+ * Failure adds a notice without changing drafts or field states. Identical messages coalesce, and only the five newest
+ * failure notices are kept. Dismissing a failure hides that message until the next successful response, which clears
+ * all failure notices and acknowledgements. Diagnostic notices stay until dismissed or the session ends.
  *
  * A new `sessionId`, form change, inactivity or unmount ends the queue: the in-flight request is aborted silently,
- * jobs still waiting are never sent, and late effects and failures are ignored. Dialogs and notices do not carry over.
+ * jobs still waiting are never sent, and late effects and failures are ignored. Dialogs, notices and acknowledgements
+ * do not carry over.
  */
 export function useFieldEvents(options: UseFieldEventsOptions): FieldEvents {
   const { active, sessionId } = options;
@@ -279,7 +285,9 @@ export function useFieldEvents(options: UseFieldEventsOptions): FieldEvents {
   const noticeSeqRef = useRef(0);
   const [pending, setPending] = useState(0);
   const [dialogs, setDialogs] = useState(NO_DIALOGS);
-  const [storedNotices, setStoredNotices] = useState(NO_NOTICES);
+  // Update notices and acknowledgements together so a queued failure sees dismissals in order.
+  const [noticeState, setNoticeState] = useState(NO_NOTICES);
+  const { entries: storedNotices } = noticeState;
   const notices = useMemo(() => storedNotices.map(({ notice }) => notice), [storedNotices]);
 
   useLayoutEffect(() => {
@@ -287,7 +295,7 @@ export function useFieldEvents(options: UseFieldEventsOptions): FieldEvents {
     sessionRef.current = session;
     setPending(0);
     setDialogs((current) => (current.length === 0 ? current : NO_DIALOGS));
-    setStoredNotices((current) => (current.length === 0 ? current : NO_NOTICES));
+    setNoticeState(NO_NOTICES);
 
     return () => {
       sessionRef.current = null;
@@ -305,10 +313,10 @@ export function useFieldEvents(options: UseFieldEventsOptions): FieldEvents {
       noticeSeqRef.current += 1;
       return { kind, notice: { id: noticeSeqRef.current, message } };
     });
-    setStoredNotices((current) => {
-      const shown = new Set(current.map(({ notice }) => notice.message));
+    setNoticeState((current) => {
+      const shown = new Set(current.entries.map(({ notice }) => notice.message));
       const fresh = added.filter(({ notice }) => {
-        if (shown.has(notice.message)) {
+        if (shown.has(notice.message) || (kind === 'failure' && current.acknowledgedFailures.has(notice.message))) {
           return false;
         }
         shown.add(notice.message);
@@ -318,14 +326,14 @@ export function useFieldEvents(options: UseFieldEventsOptions): FieldEvents {
         return current;
       }
 
-      const combined = [...current, ...fresh];
+      const combined = [...current.entries, ...fresh];
       if (kind === 'diagnostic') {
-        return combined;
+        return { ...current, entries: combined };
       }
 
       const failures = combined.filter((entry) => entry.kind === 'failure').length;
       let toEvict = failures - MAX_FIELD_EVENT_FAILURE_NOTICES;
-      return toEvict <= 0
+      const entries = toEvict <= 0
         ? combined
         : combined.filter((entry) => {
             if (entry.kind === 'diagnostic' || toEvict === 0) {
@@ -334,6 +342,7 @@ export function useFieldEvents(options: UseFieldEventsOptions): FieldEvents {
             toEvict -= 1;
             return false;
           });
+      return { ...current, entries };
     });
   }, []);
 
@@ -341,11 +350,6 @@ export function useFieldEvents(options: UseFieldEventsOptions): FieldEvents {
     (event: FieldEventName, field: FieldDef, clickDraft?: FieldDraft): void => {
       const session = sessionRef.current;
       if (session === null || !activeRef.current || !isEventField(field)) {
-        return;
-      }
-
-      if (session.pending >= MAX_PENDING_FIELD_EVENTS) {
-        addNotices('failure', [FIELD_EVENTS_SKIPPED]);
         return;
       }
 
@@ -386,6 +390,16 @@ export function useFieldEvents(options: UseFieldEventsOptions): FieldEvents {
           setDialogs((current) => [...current, ...applied.dialogs]);
         }
 
+        setNoticeState((current) => {
+          const hasFailures = current.entries.some(({ kind }) => kind === 'failure');
+          if (!hasFailures && current.acknowledgedFailures.size === 0) {
+            return current;
+          }
+          return {
+            ...NO_NOTICES,
+            entries: hasFailures ? current.entries.filter(({ kind }) => kind === 'diagnostic') : current.entries,
+          };
+        });
         addNotices('diagnostic', applied.notices);
       };
 
@@ -444,9 +458,19 @@ export function useFieldEvents(options: UseFieldEventsOptions): FieldEvents {
   }, []);
 
   const dismissNotice = useCallback((id: number): void => {
-    setStoredNotices((current) =>
-      current.some(({ notice }) => notice.id === id) ? current.filter(({ notice }) => notice.id !== id) : current,
-    );
+    setNoticeState((current) => {
+      const dismissed = current.entries.find(({ notice }) => notice.id === id);
+      if (dismissed === undefined) {
+        return current;
+      }
+      return {
+        entries: current.entries.filter(({ notice }) => notice.id !== id),
+        acknowledgedFailures:
+          dismissed.kind === 'failure'
+            ? new Set([...current.acknowledgedFailures, dismissed.notice.message])
+            : current.acknowledgedFailures,
+      };
+    });
   }, []);
 
   const drain = useCallback(async (): Promise<void> => {

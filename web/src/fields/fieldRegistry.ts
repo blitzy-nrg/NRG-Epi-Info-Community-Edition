@@ -25,9 +25,10 @@ export type FieldControlProps = {
   onFocus?: () => void;
   onBlur?: () => void;
   // React runs onClick before onChange, so report the post-click state: a checkbox passes
-  // event.currentTarget.checked, a radio its integer option value, and a select its current value
-  // with fromControlItself = event.target === event.currentTarget. The check-code field-event layer
-  // ignores bubbled option clicks; change raises no field event. Controls hold no check-code logic.
+  // event.currentTarget.checked and a radio its integer option value. A select reports a click only after a primary
+  // mouse press on the select and a release, with no selection change between release and click. It passes the
+  // current value and whether the select was the click target; bubbled option clicks raise no FieldClick. Controls
+  // hold no check-code logic.
   onControlClick?: (draft: FieldDraft, fromControlItself: boolean) => void;
 };
 

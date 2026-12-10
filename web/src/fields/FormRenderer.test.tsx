@@ -656,10 +656,10 @@ describe('record editor', () => {
     const alpha = asInput(await screen.findByDisplayValue('Stored 1'));
     const save = screen.getByRole<HTMLButtonElement>('button', { name: 'Save' });
     const editor = screen.getByTestId('record-editor');
-    const held = holdResponse();
-    postEvent.mockReturnValueOnce(held.pending).mockImplementationOnce(() =>
-      Promise.resolve(fieldEventReply({ assigned: { notes: 'From second event' } })),
-    );
+    const first = holdResponse();
+    const second = holdResponse();
+    const timeoutNotice = 'Check code did not respond in time.';
+    postEvent.mockReturnValueOnce(first.pending).mockReturnValueOnce(second.pending);
     vi.useFakeTimers();
 
     fireEvent.change(alpha, { target: { value: 'Edited' } });
@@ -669,13 +669,19 @@ describe('record editor', () => {
     await act(async () => vi.advanceTimersByTimeAsync(34_999));
     expect(postEvent).toHaveBeenCalledTimes(1);
     expect(postEvent.mock.calls[0][0].signal.aborted).toBe(false);
+    expect(screen.queryByText(timeoutNotice)).toBeNull();
     expect(editor.getAttribute('data-field-events')).toBe('busy');
     expect(write).not.toHaveBeenCalled();
 
     await act(async () => vi.advanceTimersByTimeAsync(1));
     expect(postEvent.mock.calls[0][0].signal.aborted).toBe(true);
     expect(postEvent).toHaveBeenCalledTimes(2);
-    expect(screen.getByText('Check code did not respond in time.')).toBeTruthy();
+    expect(screen.getByText(timeoutNotice)).toBeTruthy();
+    expect(editor.getAttribute('data-field-events')).toBe('busy');
+    expect(write).not.toHaveBeenCalled();
+
+    await act(async () => { second.resolve(fieldEventReply({ assigned: { notes: 'From second event' } })); });
+    expect(screen.queryByText(timeoutNotice)).toBeNull();
     expect(editor.getAttribute('data-field-events')).toBe('idle');
     expect(write).toHaveBeenCalledTimes(1);
     expect(await write.mock.calls[0][0].clone().json()).toEqual({
