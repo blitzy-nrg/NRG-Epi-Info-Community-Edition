@@ -2,10 +2,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { defineConfig } from 'vitest/config';
 
-// The record grid sends the user's search text in the `q` query of /api requests.
+// The API binds only to IPv4 loopback; `localhost` may resolve to ::1.
+const apiProxyTarget = 'http://127.0.0.1:5000';
+
+// Proxied URLs can carry field values, such as record-grid search text in `q`.
 // Vite's proxy error log and connect, timing, and proxy debug output print request URLs.
 // Keep the query off req.url and restore it only while http-proxy builds the upstream request.
 const apiProxyPrefix = '/api';
+const healthProxyPath = /^\/health(?:[?#]|$)/;
 const apiProxyUrls = new WeakMap();
 
 function redactApiQueries({ middlewares }) {
@@ -13,7 +17,7 @@ function redactApiQueries({ middlewares }) {
   // Connect logs originalUrl before invoking even the first middleware.
   middlewares.handle = function (req, res, next) {
     const url = req.url;
-    if (url?.startsWith(apiProxyPrefix)) {
+    if (url && (url.startsWith(apiProxyPrefix) || healthProxyPath.test(url))) {
       const queryStart = url.indexOf('?');
       if (queryStart !== -1) {
         apiProxyUrls.set(req, url);
@@ -72,18 +76,23 @@ export default defineConfig({
     jsxImportSource: 'react',
   },
   server: {
-    // The client calls relative /api URLs only. The API binds 127.0.0.1 alone,
-    // and `localhost` may resolve to ::1, so the target is the IPv4 loopback.
     proxy: {
       [apiProxyPrefix]: {
-        target: 'http://127.0.0.1:5000',
+        target: apiProxyTarget,
+        changeOrigin: true,
+        configure: forwardApiQueries,
+      },
+      // The shared client also calls the plain-JSON /health endpoint outside /api.
+      [healthProxyPath.source]: {
+        target: apiProxyTarget,
         changeOrigin: true,
         configure: forwardApiQueries,
       },
     },
     // CORS stays disabled in development as it is on the API: the client and
-    // the proxied /api share this origin. Vite's default would grant any
-    // localhost origin cross-origin reads and writes through the proxy.
+    // the proxied /api and /health paths share this origin. Vite's default
+    // would grant any localhost origin cross-origin reads and writes through
+    // the proxy.
     cors: false,
   },
   test: {

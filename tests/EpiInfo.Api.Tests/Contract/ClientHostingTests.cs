@@ -171,6 +171,7 @@ public sealed class ClientHostingTests : IAsyncLifetime
     [InlineData("/api/nope")]
     [InlineData("/Api/nope")]
     [InlineData("/openapi/nope")]
+    [InlineData("/openapi/v2.json")]
     public async Task An_unmatched_reserved_path_is_a_not_found_problem(string path)
     {
         using var response = await GetAsync(Host, path);
@@ -188,6 +189,20 @@ public sealed class ClientHostingTests : IAsyncLifetime
             response,
             StatusCodes.Status405MethodNotAllowed,
             "method_not_allowed");
+        AssertNeitherClientNorDecoy(await response.Content.ReadAsStringAsync());
+    }
+
+    [Theory]
+    [InlineData("POST")]
+    [InlineData("PUT")]
+    [InlineData("DELETE")]
+    [InlineData("PATCH")]
+    [InlineData("HEAD")]
+    public async Task A_wrong_method_on_health_is_a_method_not_allowed_problem_with_dist(string method)
+    {
+        using var response = await ContractHttp.SendAsync(Host.Client, new HttpMethod(method), "/health");
+
+        await ProblemAssert.AssertMethodNotAllowedAsync(response, method, "GET");
         AssertNeitherClientNorDecoy(await response.Content.ReadAsStringAsync());
     }
 

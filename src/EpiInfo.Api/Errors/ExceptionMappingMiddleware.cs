@@ -1,6 +1,7 @@
 using System.Collections;
 using System.Globalization;
 using System.Text;
+using EpiInfo.Api.Endpoints;
 using EpiInfo.Api.Hosting;
 using EpiInfo.Data.Sql;
 using EpiInfo.Domain.Exceptions;
@@ -51,7 +52,7 @@ namespace EpiInfo.Api.Errors;
 /// </list>
 /// <para>
 /// Body-less statuses, when the response has not started, its <c>Content-Length</c> is unset or zero,
-/// it has no <c>Content-Type</c>, and the path is not <c>/health</c>:
+/// it has no <c>Content-Type</c>, and routing did not select the <c>GET /health</c> endpoint:
 /// </para>
 /// <list type="table">
 /// <listheader><term>Status</term><description>Response</description></listheader>
@@ -80,16 +81,14 @@ namespace EpiInfo.Api.Errors;
 /// names and values, which is why legacy, copying them into its own exception, leaked.
 /// </para>
 /// <para>
-/// <c>/health</c> gets no special case in the exception branch: its endpoint catches every failure itself and
-/// always answers plain JSON.
+/// The health handler and the Host guard produce the plain JSON health responses themselves. A wrong method on
+/// <c>/health</c> does not select the health endpoint and is handled by the status branch like any other 405.
 /// </para>
 /// </remarks>
 /// <param name="next">The rest of the pipeline.</param>
 /// <param name="logger">The logger of this middleware's category.</param>
 public sealed partial class ExceptionMappingMiddleware(RequestDelegate next, ILogger<ExceptionMappingMiddleware> logger)
 {
-    private const string HealthPath = "/health";
-
     private const string StackSeparator = " ---> ";
 
     private const string TypeSeparator = " > ";
@@ -193,7 +192,7 @@ public sealed partial class ExceptionMappingMiddleware(RequestDelegate next, ILo
         if (response.HasStarted
             || response.ContentLength > 0
             || !string.IsNullOrEmpty(response.ContentType)
-            || IsHealthPath(context.Request.Path))
+            || HealthEndpoint.Serves(context))
         {
             return;
         }
@@ -388,18 +387,6 @@ public sealed partial class ExceptionMappingMiddleware(RequestDelegate next, ILo
     /// <summary>The matched route template, which holds parameter names and never their values.</summary>
     private static string? RouteTemplateOf(HttpContext context) =>
         (context.GetEndpoint() as RouteEndpoint)?.RoutePattern.RawText;
-
-    /// <summary>True for <c>/health</c>, ignoring case, with or without one trailing slash.</summary>
-    private static bool IsHealthPath(PathString path)
-    {
-        ReadOnlySpan<char> value = path.Value;
-        if (value.Length > 1 && value[^1] == '/')
-        {
-            value = value[..^1];
-        }
-
-        return value.Equals(HealthPath, StringComparison.OrdinalIgnoreCase);
-    }
 
     /// <summary>
     /// True when hosting classifies the first segment of <paramref name="path"/> as <c>api</c> or

@@ -18,11 +18,11 @@ namespace EpiInfo.Api.Endpoints;
 /// stored value.
 /// </para>
 /// <para>
-/// Handlers bind, call one read and answer 200. Every other status comes from an exception that the
-/// exception-mapping middleware writes as a problem body: an unknown or non-integer form id is 404
-/// <c>form_not_found</c>, an unavailable database is 503 <c>database_unavailable</c> and anything unexpected is
-/// 500 <c>internal_error</c>. The handlers return <see cref="IResult"/>, which contributes no response metadata
-/// of its own, so the declarations below are each operation's complete response set in the OpenAPI document.
+/// Handlers bind, call one read and answer 200. The exception-mapping middleware writes a problem body for a
+/// rejected Host (400 <c>bad_request</c>), an unknown or non-integer form id (404 <c>form_not_found</c>), an
+/// unavailable database (503 <c>database_unavailable</c>), or anything unexpected (500 <c>internal_error</c>).
+/// The handlers return <see cref="IResult"/>, which contributes no response metadata of its own, so the
+/// declarations below are each operation's complete response set in the OpenAPI document.
 /// </para>
 /// </remarks>
 public static class FormsEndpoints
@@ -49,12 +49,14 @@ public static class FormsEndpoints
         app.MapGet(ListRoute, ListFormsAsync)
             .WithName("ListForms")
             .Produces<FormSummary[]>(StatusCodes.Status200OK, JsonContentType)
+            .Produces<ApiProblem>(StatusCodes.Status400BadRequest, ApiProblem.ContentType)
             .Produces<ApiProblem>(StatusCodes.Status500InternalServerError, ApiProblem.ContentType)
             .Produces<ApiProblem>(StatusCodes.Status503ServiceUnavailable, ApiProblem.ContentType);
 
         app.MapGet(FormRoute, GetFormAsync)
             .WithName("GetForm")
             .Produces<FormDefinitionWithPermissions>(StatusCodes.Status200OK, JsonContentType)
+            .Produces<ApiProblem>(StatusCodes.Status400BadRequest, ApiProblem.ContentType)
             .Produces<ApiProblem>(StatusCodes.Status404NotFound, ApiProblem.ContentType)
             .Produces<ApiProblem>(StatusCodes.Status500InternalServerError, ApiProblem.ContentType)
             .Produces<ApiProblem>(StatusCodes.Status503ServiceUnavailable, ApiProblem.ContentType);

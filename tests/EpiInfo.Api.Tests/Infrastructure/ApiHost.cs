@@ -627,6 +627,29 @@ internal static class ProblemAssert
         return AssertProblem((int)response.StatusCode, contentType, headers, body, status, code, outcomeUnknown);
     }
 
+    /// <summary>Asserts routing's method rejection, including the problem headers but no body for HEAD.</summary>
+    /// <param name="response">The buffered response.</param>
+    /// <param name="method">The method the request was sent with.</param>
+    /// <param name="allowed">The expected <c>Allow</c> header value.</param>
+    /// <returns>A task that completes when the response has been asserted.</returns>
+    public static async Task AssertMethodNotAllowedAsync(HttpResponseMessage response, string method, string allowed)
+    {
+        ArgumentNullException.ThrowIfNull(response);
+
+        Assert.Equal(allowed, CollectHeaders(response)["Allow"]);
+
+        if (string.Equals(method, HttpMethod.Head.Method, StringComparison.OrdinalIgnoreCase))
+        {
+            Assert.Equal(HttpStatusCode.MethodNotAllowed, response.StatusCode);
+            Assert.Equal(MediaType, response.Content.Headers.ContentType?.ToString());
+            Assert.True(response.Content.Headers.ContentLength > 0);
+            Assert.Empty(await response.Content.ReadAsStringAsync());
+            return;
+        }
+
+        await AssertProblemAsync(response, (int)HttpStatusCode.MethodNotAllowed, "method_not_allowed");
+    }
+
     /// <summary>
     /// Every response and content header of <paramref name="response"/> as sent, by name ignoring case; repeated
     /// values are joined with <c>", "</c>.

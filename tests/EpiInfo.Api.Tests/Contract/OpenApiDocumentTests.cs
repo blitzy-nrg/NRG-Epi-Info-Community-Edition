@@ -70,8 +70,8 @@ public sealed class OpenApiDocumentTests : IClassFixture<OpenApiDocumentFixture>
     // The twelve operations of the contract. No restore, undelete or /openapi operation exists.
     private static readonly ExpectedOperation[] Operations =
     [
-        new("GET", FormsPath, null, [], [JsonArray(200, "FormSummary"), .. Problems(500, 503)]),
-        new("GET", FormPath, null, [], [Json(200, "FormDefinitionWithPermissions"), .. Problems(404, 500, 503)]),
+        new("GET", FormsPath, null, [], [JsonArray(200, "FormSummary"), .. Problems(400, 500, 503)]),
+        new("GET", FormPath, null, [], [Json(200, "FormDefinitionWithPermissions"), .. Problems(400, 404, 500, 503)]),
         new(
             "GET",
             RecordsPath,
@@ -80,7 +80,7 @@ public sealed class OpenApiDocumentTests : IClassFixture<OpenApiDocumentFixture>
             [Json(200, "ListResponse"), .. Problems(400, 404, 500, 503)]),
         new("GET", CountPath, null, [Query("includeDeleted", "boolean")], [Json(200, "CountResponse"), .. Problems(400, 404, 500, 503)]),
         new("GET", AtPath, null, [Query("includeDeleted", "boolean")], [Json(200, "RecordDto"), .. Problems(400, 404, 500, 503)]),
-        new("GET", RecordPath, null, [], [Json(200, "RecordDto"), .. Problems(404, 500, 503)]),
+        new("GET", RecordPath, null, [], [Json(200, "RecordDto"), .. Problems(400, 404, 500, 503)]),
         new(
             "POST",
             RecordsPath,
@@ -88,7 +88,7 @@ public sealed class OpenApiDocumentTests : IClassFixture<OpenApiDocumentFixture>
             [],
             [Json(201, "RecordDto", Location()), .. WriteProblems(400, 403, 404, 413, 415, 500, 503)]),
         new("PUT", RecordPath, "SaveRequest", [], [Json(200, "RecordDto"), .. WriteProblems(400, 403, 404, 409, 413, 415, 500, 503)]),
-        new("DELETE", RecordPath, null, [], [NoContent(204), .. WriteProblems(403, 404, 500, 503)]),
+        new("DELETE", RecordPath, null, [], [NoContent(204), .. WriteProblems(400, 403, 404, 500, 503)]),
         new("POST", SearchPath, "SearchRequest", [], [Json(200, "SearchResponse"), .. Problems(400, 404, 413, 415, 500, 503)]),
         new(
             "POST",

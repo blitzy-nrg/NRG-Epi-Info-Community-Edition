@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Net;
+using EpiInfo.Api.Endpoints;
 using EpiInfo.Api.Errors;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
@@ -72,7 +73,10 @@ public static class LoopbackGuard
             || string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase);
     }
 
-    /// <summary>Rejects other HTTP authorities before routing or serving content, even on a loopback connection.</summary>
+    /// <summary>
+    /// Rejects other HTTP authorities after route selection and before any endpoint or static file can serve content,
+    /// even on a loopback connection.
+    /// </summary>
     internal static Task ValidateRequestAuthority(HttpContext context, RequestDelegate next)
     {
         // A browser may resolve a different hostname to loopback and treat the request as same-origin.
@@ -80,6 +84,11 @@ public static class LoopbackGuard
         var authority = new HostString(context.Request.Headers.Host.ToString());
         if (!IsAllowedRequestAuthority(authority))
         {
+            if (HealthEndpoint.Serves(context))
+            {
+                return HealthEndpoint.WriteUnhealthyAsync(context);
+            }
+
             throw ApiProblemException.BadRequest("Host", "The Host header must name 127.0.0.1 or localhost.");
         }
 

@@ -3,6 +3,7 @@ using System.Collections.Immutable;
 using System.Text;
 using System.Text.Json.Nodes;
 using EpiInfo.Api.Errors;
+using EpiInfo.Api.Http;
 using Microsoft.AspNetCore.OpenApi;
 using Microsoft.OpenApi;
 
@@ -70,12 +71,13 @@ public sealed class ContractOperationTransformer : IOpenApiOperationTransformer
     private const string SearchPath = "api/forms/{viewId}/records/search";
     private const string FieldEventPath = "api/forms/{viewId}/checkcode/field-event";
 
-    // The query keys QueryParameters parses. Its own key constants are private, so the names are repeated here;
-    // OpenApiDocumentTests and the client's typed calls fail if the two ever differ.
-    private const string PageKey = "page";
-    private const string PageSizeKey = "pageSize";
-    private const string IncludeDeletedKey = "includeDeleted";
-    private const string QKey = "q";
+    // Document the keys QueryParameters reads so a binder rename also changes the document.
+    // OpenApiDocumentTests asserts the literal query names; npm run lint (node scripts/openapi.mjs check)
+    // fails if the committed web/openapi/openapi.json differs from a freshly generated document.
+    private const string PageKey = QueryParameters.PageKey;
+    private const string PageSizeKey = QueryParameters.PageSizeKey;
+    private const string IncludeDeletedKey = QueryParameters.IncludeDeletedKey;
+    private const string QKey = QueryParameters.QKey;
 
     private enum ValueKind
     {

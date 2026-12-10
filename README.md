@@ -137,7 +137,7 @@ Notes:
 
 ### Development loop
 
-This is not part of the clean-checkout sequence. With `ConnectionStrings__EpiInfo` exported, run `dotnet run --project src/EpiInfo.Api/EpiInfo.Api.csproj` at the repository root and, in a second shell, `npm run dev` in `web/`. Vite serves on its default port (5173) and proxies `/api` to `http://127.0.0.1:5000`; the client only ever calls relative `/api/...` URLs. After an API contract change, run `npm run api:generate` in `web/` to regenerate the committed `web/openapi/openapi.json` and `web/src/api/schema.d.ts`; it needs no database. `npm run lint` fails when either file is stale.
+This is not part of the clean-checkout sequence. With `ConnectionStrings__EpiInfo` exported, run `dotnet run --project src/EpiInfo.Api/EpiInfo.Api.csproj` at the repository root and, in a second shell, `npm run dev` in `web/`. Vite serves on its default port (5173) and proxies `/api` and the exact `/health` path to `http://127.0.0.1:5000`; the client calls relative `/api/...` URLs and `/health`. After an API contract change, run `npm run api:generate` in `web/` to regenerate the committed `web/openapi/openapi.json` and `web/src/api/schema.d.ts`; it needs no database. `npm run lint` fails when either file is stale.
 
 ### Docker image (optional)
 

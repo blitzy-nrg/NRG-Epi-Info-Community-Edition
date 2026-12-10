@@ -71,9 +71,9 @@ public static class RecordsEndpoints
     /// </summary>
     /// <remarks>
     /// The handlers return <see cref="IResult"/>, which contributes no response metadata of its own, so the
-    /// declarations here are each operation's complete response set in the document. The 403 of the three writes
-    /// is declared because <see cref="RecordService"/> checks the database login's insert or update permission
-    /// before every write.
+    /// declarations here are each operation's complete response set in the document. The Host guard can return
+    /// 400 before any record handler runs. The 403 of the three writes is declared because
+    /// <see cref="RecordService"/> checks the database login's insert or update permission before every write.
     /// </remarks>
     /// <param name="app">The route builder of the application being composed.</param>
     /// <returns><paramref name="app"/>, for chaining further mappings.</returns>
@@ -115,6 +115,7 @@ public static class RecordsEndpoints
             .WithName("GetRecord")
             .Produces<RecordDto>(StatusCodes.Status200OK, JsonContentType)
             .ProducesProblems(
+                StatusCodes.Status400BadRequest,
                 StatusCodes.Status404NotFound,
                 StatusCodes.Status500InternalServerError,
                 StatusCodes.Status503ServiceUnavailable);
@@ -154,6 +155,7 @@ public static class RecordsEndpoints
             .WithName("DeleteRecord")
             .Produces(StatusCodes.Status204NoContent)
             .ProducesProblems(
+                StatusCodes.Status400BadRequest,
                 StatusCodes.Status403Forbidden,
                 StatusCodes.Status404NotFound,
                 StatusCodes.Status500InternalServerError,

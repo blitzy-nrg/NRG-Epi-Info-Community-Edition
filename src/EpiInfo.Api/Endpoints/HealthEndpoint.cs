@@ -20,11 +20,10 @@ public sealed record HealthStatus(string Status);
 /// </summary>
 /// <remarks>
 /// <para>
-/// <c>/health</c> is the one route whose non-2xx response is plain <c>application/json</c> rather than
-/// <c>application/problem+json</c>. The handler therefore turns every failure, a missing connection string, an
-/// unreachable server and a store that cannot even be constructed included, into the unhealthy body itself, so
-/// no exception reaches the exception-mapping middleware. Readiness probes depend on the 503: a status below 404
-/// would count as ready while SQL Server is down.
+/// <c>GET /health</c> is the one endpoint whose non-2xx response is plain <c>application/json</c> rather than
+/// <c>application/problem+json</c>. The handler turns every store failure, including a failed store construction,
+/// into the unhealthy body. The Host guard uses the same answer when it refuses a request for this endpoint.
+/// Readiness probes depend on the 503: a status below 404 would count as ready while SQL Server is down.
 /// </para>
 /// <para>
 /// No health-check service or middleware is involved, and nothing is logged: an exception message can quote a
@@ -43,6 +42,8 @@ public static class HealthEndpoint
     // "health" segment and the OpenAPI operation transformer matches the relative path "health".
     private const string Route = "/health";
 
+    private const string EndpointName = "GetHealth";
+
     private const string JsonContentType = "application/json";
 
     /// <summary>
@@ -59,12 +60,18 @@ public static class HealthEndpoint
         // The handler returns IResult, which contributes no response metadata of its own, so these two
         // declarations are the operation's complete response set in the OpenAPI document.
         app.MapGet(Route, HandleAsync)
-            .WithName("GetHealth")
+            .WithName(EndpointName)
             .Produces<HealthStatus>(StatusCodes.Status200OK, JsonContentType)
             .Produces<HealthStatus>(StatusCodes.Status503ServiceUnavailable, JsonContentType);
 
         return app;
     }
+
+    // Routing selects a different endpoint for a method rejection on the same path.
+    internal static bool Serves(HttpContext context) =>
+        context.GetEndpoint()?.Metadata.GetMetadata<IEndpointNameMetadata>()?.EndpointName == EndpointName;
+
+    internal static Task WriteUnhealthyAsync(HttpContext context) => UnhealthyResult().ExecuteAsync(context);
 
     private static async Task<IResult> HandleAsync(HttpContext context, CancellationToken ct)
     {
@@ -85,9 +92,11 @@ public static class HealthEndpoint
         {
             // Every other failure is the unhealthy answer, a provider-raised cancellation (such as a command
             // timeout) included. The exception is deliberately neither logged nor described in the body.
-            return Report(Unhealthy, StatusCodes.Status503ServiceUnavailable);
+            return UnhealthyResult();
         }
     }
+
+    private static IResult UnhealthyResult() => Report(Unhealthy, StatusCodes.Status503ServiceUnavailable);
 
     private static IResult Report(string status, int statusCode) =>
         Results.Json(new HealthStatus(status), ApiJson.Options, JsonContentType, statusCode);

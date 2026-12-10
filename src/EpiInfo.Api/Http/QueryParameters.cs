@@ -93,11 +93,11 @@ public static class QueryParameters
     /// <summary>The largest page size the records list accepts.</summary>
     public const int MaxPageSize = 200;
 
-    private const string PositionKey = "position";
-    private const string IncludeDeletedKey = "includeDeleted";
-    private const string PageKey = "page";
-    private const string PageSizeKey = "pageSize";
-    private const string QKey = "q";
+    internal const string PositionKey = "position";
+    internal const string IncludeDeletedKey = "includeDeleted";
+    internal const string PageKey = "page";
+    internal const string PageSizeKey = "pageSize";
+    internal const string QKey = "q";
 
     private enum Occurrence
     {

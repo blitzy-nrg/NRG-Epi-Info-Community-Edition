@@ -263,7 +263,7 @@ public sealed class SecurityTests
     [InlineData("xn--a.test", Production)]
     [InlineData(null, Production)]
     [InlineData(null, Development)]
-    public async Task A_nonlocal_request_authority_is_refused_before_routing_or_serving_content(
+    public async Task A_nonlocal_request_authority_is_refused_before_serving_content(
         string? hostName, string environment)
     {
         var store = new FakeDataStore(FakeForms.Typed());
@@ -286,11 +286,18 @@ public sealed class SecurityTests
             var authority = hostName is null
                 ? $"fv-{Guid.NewGuid():N}.test"
                 : string.Create(CultureInfo.InvariantCulture, $"{hostName}:{host.BaseAddress.Port}");
+            var formPath = $"{FormsPath}/{FakeForms.TypedViewId}";
+            var recordsPath = $"{formPath}/records";
+            var recordPath = $"{recordsPath}/missing";
             (HttpMethod Method, string Path)[] requests =
             [
-                (HttpMethod.Get, FormsPath),
-                (HttpMethod.Post, $"{FormsPath}/{FakeForms.TypedViewId}/records"),
                 (HttpMethod.Get, "/health"),
+                (HttpMethod.Post, "/health"),
+                (HttpMethod.Get, FormsPath),
+                (HttpMethod.Get, formPath),
+                (HttpMethod.Get, recordPath),
+                (HttpMethod.Delete, recordPath),
+                (HttpMethod.Post, recordsPath),
                 (HttpMethod.Get, "/openapi/v1.json"),
                 (HttpMethod.Get, "/"),
                 (HttpMethod.Get, "/index.html"),
@@ -301,16 +308,30 @@ public sealed class SecurityTests
             {
                 using var request = new HttpRequestMessage(method, path);
                 request.Headers.Host = authority;
-                if (method == HttpMethod.Post)
+                if (method == HttpMethod.Post && path == recordsPath)
                 {
                     request.Content = ContractHttp.Json(ValuesBody(FakeForms.LongText, "Valid value"));
                 }
 
+                var logCount = host.Logs.Entries.Count;
                 using var response = await host.Client.SendAsync(request);
-                var problem = await ProblemAssert.AssertProblemAsync(
-                    response, StatusCodes.Status400BadRequest, ProblemCodes.BadRequest);
-                ProblemAssert.AssertErrors(problem, ("Host", ["The Host header must name 127.0.0.1 or localhost."]));
-                Assert.DoesNotContain(authority, await response.Content.ReadAsStringAsync(), StringComparison.OrdinalIgnoreCase);
+                var body = await response.Content.ReadAsStringAsync();
+                Assert.DoesNotContain(authority, body, StringComparison.OrdinalIgnoreCase);
+
+                if (method == HttpMethod.Get && path == "/health")
+                {
+                    Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+                    Assert.Equal(ContractHttp.JsonMediaType, response.Content.Headers.ContentType?.MediaType);
+                    Assert.Equal("""{"status":"unhealthy"}""", body);
+                    Assert.Null(response.Headers.RetryAfter);
+                    Assert.Equal(logCount, host.Logs.Entries.Count);
+                }
+                else
+                {
+                    var problem = await ProblemAssert.AssertProblemAsync(
+                        response, StatusCodes.Status400BadRequest, ProblemCodes.BadRequest);
+                    ProblemAssert.AssertErrors(problem, ("Host", ["The Host header must name 127.0.0.1 or localhost."]));
+                }
             }
 
             Assert.Empty(store.Calls);

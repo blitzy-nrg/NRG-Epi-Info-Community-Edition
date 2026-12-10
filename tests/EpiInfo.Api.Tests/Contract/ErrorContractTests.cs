@@ -1550,16 +1550,34 @@ public sealed class ErrorContractTests
     // ---------------------------------------------------------------- unmatched routes and methods
 
     [Theory]
-    [InlineData("/api/nope")]
-    [InlineData("/openapi/nope")]
-    [InlineData("/api/forms/903/records/at/1/extra")]
-    public async Task A_path_no_endpoint_matches_is_not_found(string path)
+    [InlineData("/api/nope", null)]
+    [InlineData("/openapi/nope", null)]
+    [InlineData("/openapi/v2.json", "v2")]
+    [InlineData("/openapi/%3Cb%3Eopenapi-sentinel%3C%2Fb%3E.json", "openapi-sentinel")]
+    [InlineData("/api/forms/903/records/at/1/extra", null)]
+    public async Task A_path_no_endpoint_matches_is_not_found(string path, string? documentName)
     {
         await using var host = await StartAsync(new FakeDataStore());
 
         using var response = await GetAsync(host, path);
 
         await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status404NotFound, "not_found");
+        if (documentName is not null)
+        {
+            Assert.DoesNotContain(documentName, await response.Content.ReadAsStringAsync(), StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    [Fact]
+    public async Task The_openapi_document_name_is_bound_from_the_route_not_the_query()
+    {
+        await using var host = await StartAsync(new FakeDataStore());
+
+        using var response = await GetAsync(host, "/openapi/v1.json?documentName=v2");
+
+        var document = await ReadJsonAsync(response, HttpStatusCode.OK);
+        Assert.True(document.TryGetProperty("openapi", out _));
+        Assert.Equal("v1", document.GetProperty("info").GetProperty("version").GetString());
     }
 
     [Theory]
@@ -1883,6 +1901,23 @@ public sealed class ErrorContractTests
         Assert.DoesNotContain("Retry-After", ProblemAssert.CollectHeaders(response).Keys, StringComparer.OrdinalIgnoreCase);
         Assert.Equal(nameof(IDataStore.PingAsync), Assert.Single(store.Calls).Method);
         AssertNoWrite(store, before);
+    }
+
+    [Theory]
+    [InlineData("POST")]
+    [InlineData("PUT")]
+    [InlineData("DELETE")]
+    [InlineData("PATCH")]
+    [InlineData("HEAD")]
+    public async Task A_wrong_method_on_health_is_a_method_not_allowed_problem_without_dist(string method)
+    {
+        var store = new FakeDataStore();
+        await using var host = await StartAsync(store);
+
+        using var response = await ContractHttp.SendAsync(host.Client, new HttpMethod(method), "/health");
+
+        await ProblemAssert.AssertMethodNotAllowedAsync(response, method, "GET");
+        Assert.Empty(store.Calls);
     }
 
     // ---------------------------------------------------------------- the empty form

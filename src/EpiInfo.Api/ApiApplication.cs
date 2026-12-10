@@ -126,10 +126,11 @@ public static class ApiApplication
         }
 
         app.UseMiddleware<ExceptionMappingMiddleware>();
-        app.Use(LoopbackGuard.ValidateRequestAuthority);
         app.UseRouting();
+        app.Use(LoopbackGuard.ValidateRequestAuthority);
         ClientAssets.TryUse(app);
-        app.MapOpenApi();
+        // Keep documentName route-bound, and let unknown names fall through to the not_found status branch.
+        app.MapOpenApi($@"/openapi/{{documentName:regex(\A{StableDocumentTransformer.Version}\z)}}.json");
         app.MapFormsEndpoints();
         app.MapRecordsEndpoints();
         app.MapSearchEndpoints();
