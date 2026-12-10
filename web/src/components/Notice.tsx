@@ -5,6 +5,8 @@ export type NoticeProps = {
   message: string;
   tone?: 'info' | 'error';
   onDismiss?: () => void;
+  /** Optional button displayed inside the notice, before Dismiss. */
+  action?: { label: string; onClick: () => void; disabled?: boolean };
   /** Where to move focus if the dismissed notice holds it. */
   returnFocusRef?: RefObject<HTMLElement>;
 };
@@ -17,7 +19,7 @@ export type NoticeProps = {
  * Error notices are announced assertively as alerts; informational notices
  * are announced politely as status messages.
  */
-export function Notice({ message, tone = 'info', onDismiss, returnFocusRef }: NoticeProps): JSX.Element {
+export function Notice({ message, tone = 'info', onDismiss, action, returnFocusRef }: NoticeProps): JSX.Element {
   const noticeRef = useRef<HTMLDivElement>(null);
   const isError = tone === 'error';
 
@@ -31,8 +33,13 @@ export function Notice({ message, tone = 'info', onDismiss, returnFocusRef }: No
   return (
     <div ref={noticeRef} role={isError ? 'alert' : 'status'} className={isError ? 'notice notice--error' : 'notice'}>
       <p>{message}</p>
+      {action === undefined ? null : (
+        <button type="button" className="button" onClick={() => action.onClick()} disabled={action.disabled}>
+          {action.label}
+        </button>
+      )}
       {onDismiss === undefined ? null : (
-        <button type="button" className="button" onClick={dismiss}>
+        <button type="button" className="button" data-notice-dismiss onClick={dismiss}>
           Dismiss
         </button>
       )}

@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { RefObject } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import type { MouseEvent, RefObject } from 'react';
 import { ApiError, api } from '../api/client';
 import type { FormDefinition, FormSummary, SearchResult } from '../api/contract';
+import { RecordNoticeBar } from '../components/ActionBar';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { ConnectionBanner } from '../components/ConnectionBanner';
 import { FindRecordDialog } from '../components/FindRecordDialog';
@@ -22,7 +23,7 @@ import {
 } from '../state/recordSession';
 import type { PendingError, UncertainCandidate, UncertainSave } from '../state/recordSession';
 import { useRecordSession } from '../state/useRecordSession';
-import { RecordEditor } from './RecordEditor';
+import { RecordEditor, useEditorFieldEvents } from './RecordEditor';
 import { RecordGrid } from './RecordGrid';
 
 // The open form: the web counterpart of the legacy EnterMainForm shell (OpenView, the navigation toolbar, Find,
@@ -145,7 +146,7 @@ export function FormWorkspace({ form, initialPosition, onClose }: FormWorkspaceP
 type WorkspaceView = 'editor' | 'grid';
 
 /** A record to open once the session is idle: the controller drops a command that arrives while a request runs. */
-type QueuedOpen = { id: string; candidate: number | undefined; opener: Element | null };
+type QueuedOpen = { id: string; candidate: number | undefined; opener: Element | null; fromGrid: boolean };
 
 /** A draft-replacing action waiting for the user to discard the unsaved draft or keep editing; `run` performs it. */
 type DraftExit = { run: () => void; message: string };
@@ -190,6 +191,7 @@ function useFocusReturn(idle: boolean, fallback: RefObject<HTMLHeadingElement>):
       return;
     }
 
+    // Don't scroll the form when returning focus to a sticky bar or where the user just acted.
     if (control?.isConnected && !control.matches(':disabled')) {
       control.focus({ preventScroll: true });
     }
@@ -215,32 +217,12 @@ type RequestFailureProps = {
   returnFocusRef?: RefObject<HTMLElement>;
 };
 
-/**
- * A failed request the session can repeat or report. A 503 or a request that got no response is the connection
- * banner, whose Retry repeats exactly the failed request (for a create of unknown outcome, the session's Retry looks
- * for the record and never posts). Any other failure, such as a 500, is an error notice with Retry beside it when the
- * session can repeat the request.
- */
-function RequestFailure({ pending, busy, onRetry, onDismiss, returnFocusRef }: RequestFailureProps): JSX.Element {
+/** A failed request reported in the bottom bar; only repeatable requests offer Retry here. */
+function RequestFailureNotice({ pending, busy, onRetry, onDismiss, returnFocusRef }: RequestFailureProps): JSX.Element {
   const { error, retry } = pending;
-  if (retry !== null && (error.network || error.status === 503)) {
-    return <ConnectionBanner detail={error.detail} onRetry={onRetry} busy={busy} />;
-  }
-
-  const notice = <Notice tone="error" message={error.detail} onDismiss={onDismiss} returnFocusRef={returnFocusRef} />;
-  // The save-outcome panel's Check again repeats the check, so a second Retry is not offered for it.
-  if (retry === null || retry.kind === 'checkSave') {
-    return notice;
-  }
-
-  return (
-    <section>
-      {notice}
-      <button type="button" className="button" disabled={busy} onClick={onRetry}>
-        Retry
-      </button>
-    </section>
-  );
+  // The save-outcome panel's Check again repeats the check, so the notice adds no second Retry for it.
+  const action = retry === null || retry.kind === 'checkSave' ? undefined : { label: 'Retry', onClick: onRetry, disabled: busy };
+  return <Notice tone="error" message={error.detail} action={action} onDismiss={onDismiss} returnFocusRef={returnFocusRef} />;
 }
 
 function describeCandidate({ record, ordinal }: UncertainCandidate): string {
@@ -254,7 +236,7 @@ type SaveOutcomePanelProps = {
   canInsert: boolean;
   onOpen: (candidate: UncertainCandidate) => void;
   onCheckAgain: () => void;
-  onSaveAsNew: () => void;
+  onSaveAsNew: (event: MouseEvent<HTMLButtonElement>) => void;
 };
 
 /**
@@ -299,7 +281,7 @@ function SaveOutcomePanel({
   }
 
   return (
-    <section role="alert" aria-label="Save outcome">
+    <section className="save-outcome" role="alert" aria-label="Save outcome">
       <p>{UNCERTAIN_SAVE_MESSAGE}</p>
       {found}
       <button type="button" className="button" disabled={busy} onClick={onCheckAgain}>
@@ -332,17 +314,30 @@ type WorkspaceSessionProps = {
  */
 function WorkspaceSession({ definition, headingRef, initialPosition, onClose }: WorkspaceSessionProps): JSX.Element {
   const { state, actions } = useRecordSession(definition, { initialPosition });
+  const fieldEvents = useEditorFieldEvents(definition, state, actions, headingRef);
   const [view, setView] = useState<WorkspaceView>('editor');
   const [findOpen, setFindOpen] = useState(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [draftExit, setDraftExit] = useState<DraftExit | null>(null);
   const [queuedOpen, setQueuedOpen] = useState<QueuedOpen | null>(null);
+  const [openingFromGrid, setOpeningFromGrid] = useState(false);
   const [dismissedFailure, setDismissedFailure] = useState<PendingError | null>(null);
   const deleteOpener = useRef<HTMLElement | null>(null);
 
   useWorkspaceEntryFocus(headingRef);
   const idle = state.busy === null;
-  const returnFocusTo = useFocusReturn(idle, headingRef);
+  // Check again and Retry can reserve the session while an accepted save is still draining field events.
+  const busyForRetry = !idle || fieldEvents.savePending;
+  const gridOpenPending = queuedOpen?.fromGrid === true || openingFromGrid;
+  const returnFocusTo = useFocusReturn(!busyForRetry && !gridOpenPending, headingRef);
+
+  useLayoutEffect(() => {
+    if (openingFromGrid && idle) {
+      // Reveal the settled record (or the failed request's editor) before paint.
+      setView('editor');
+      setOpeningFromGrid(false);
+    }
+  }, [idle, openingFromGrid]);
 
   useEffect(() => {
     if (queuedOpen === null || !idle) {
@@ -350,12 +345,27 @@ function WorkspaceSession({ definition, headingRef, initialPosition, onClose }: 
     }
 
     setQueuedOpen(null);
+    setOpeningFromGrid(queuedOpen.fromGrid);
     returnFocusTo(queuedOpen.opener);
     void actions.open(queuedOpen.id, queuedOpen.candidate);
   }, [queuedOpen, idle, actions, returnFocusTo]);
 
   const hasUncertainSave = state.uncertainSave !== null;
   const needsDiscard = hasUnsavedChanges(state) || hasUncertainSave;
+
+  // Protect the same drafts on browser exits as on in-app navigation.
+  useEffect(() => {
+    if (!needsDiscard) {
+      return;
+    }
+
+    const beforeUnload = (event: BeforeUnloadEvent): void => {
+      event.preventDefault();
+    };
+    window.addEventListener('beforeunload', beforeUnload);
+    return () => window.removeEventListener('beforeunload', beforeUnload);
+  }, [needsDiscard]);
+
   const leaveDraft = useCallback((run: (opener: Element | null) => void): void => {
     const opener = document.activeElement;
     if (!needsDiscard) {
@@ -397,7 +407,7 @@ function WorkspaceSession({ definition, headingRef, initialPosition, onClose }: 
     leaveDraft((opener) => {
       beforeOpen?.();
       setView('editor');
-      setQueuedOpen({ id, candidate, opener });
+      setQueuedOpen({ id, candidate, opener, fromGrid: false });
     });
   };
 
@@ -439,8 +449,32 @@ function WorkspaceSession({ definition, headingRef, initialPosition, onClose }: 
     last: idle && canMove(state, 'last'),
   };
 
-  const pending = state.pendingError;
+  const pending = state.pendingError === dismissedFailure ? null : state.pendingError;
+  const showConnectionBanner = pending !== null && pending.retry !== null && (pending.error.network || pending.error.status === 503);
+  const requestNotice = pending !== null && !showConnectionBanner ? (
+    <RequestFailureNotice
+      pending={pending}
+      busy={busyForRetry}
+      onRetry={retry}
+      onDismiss={() => setDismissedFailure(pending)}
+      returnFocusRef={headingRef}
+    />
+  ) : null;
   const notice = state.notice;
+  const notices = requestNotice !== null || fieldEvents.notices.length > 0 || notice !== null ? (
+    <>
+      {requestNotice}
+      {fieldEvents.notices}
+      {notice !== null ? (
+        <Notice
+          tone={NAVIGATION_NOTICES.has(notice) ? 'info' : 'error'}
+          message={notice}
+          onDismiss={actions.dismissNotice}
+          returnFocusRef={headingRef}
+        />
+      ) : null}
+    </>
+  ) : null;
 
   return (
     <main className="workspace">
@@ -472,6 +506,7 @@ function WorkspaceSession({ definition, headingRef, initialPosition, onClose }: 
           type="button"
           className="button"
           aria-pressed={view === 'grid'}
+          disabled={gridOpenPending}
           onClick={() => {
             // Toggle back to the editor with the draft intact.
             setView((current) => (current === 'grid' ? 'editor' : 'grid'));
@@ -490,21 +525,13 @@ function WorkspaceSession({ definition, headingRef, initialPosition, onClose }: 
           Find
         </button>
       </TopBar>
-      {pending !== null && pending !== dismissedFailure ? (
-        <RequestFailure
-          pending={pending}
-          busy={!idle}
-          onRetry={retry}
-          onDismiss={() => {
-            setDismissedFailure(pending);
-          }}
-          returnFocusRef={headingRef}
-        />
+      {showConnectionBanner ? (
+        <ConnectionBanner detail={pending.error.detail} onRetry={retry} busy={busyForRetry} retrying={!idle} />
       ) : null}
       {state.uncertainSave !== null ? (
         <SaveOutcomePanel
           uncertain={state.uncertainSave}
-          busy={!idle}
+          busy={busyForRetry}
           canInsert={permissionsOf(definition).canInsert}
           onOpen={(candidate) => {
             openRecord(candidate.record.globalRecordId, candidate.ordinal);
@@ -512,17 +539,9 @@ function WorkspaceSession({ definition, headingRef, initialPosition, onClose }: 
           onCheckAgain={() => {
             runFromControl(actions.checkAgain);
           }}
-          onSaveAsNew={() => {
-            runFromControl(actions.saveAsNew);
+          onSaveAsNew={(event) => {
+            runFromControl(fieldEvents.saveAsNew, event.currentTarget);
           }}
-        />
-      ) : null}
-      {notice !== null ? (
-        <Notice
-          tone={NAVIGATION_NOTICES.has(notice) ? 'info' : 'error'}
-          message={notice}
-          onDismiss={actions.dismissNotice}
-          returnFocusRef={headingRef}
         />
       ) : null}
       {view === 'editor' ? (
@@ -530,19 +549,28 @@ function WorkspaceSession({ definition, headingRef, initialPosition, onClose }: 
           definition={definition}
           state={state}
           actions={editorActions}
+          fieldEvents={fieldEvents}
+          notices={notices}
+          onSave={(opener) => runFromControl(fieldEvents.save, opener)}
           onRequestDelete={requestDelete}
-          returnFocusRef={headingRef}
         />
       ) : (
-        <RecordGrid
-          definition={definition}
-          includeDeleted={state.includeDeleted}
-          onIncludeDeletedChange={actions.setIncludeDeleted}
-          onOpen={(id, candidatePosition) => {
-            openRecord(id, candidatePosition ?? undefined);
-          }}
-        />
+        <>
+          <RecordGrid
+            definition={definition}
+            includeDeleted={state.includeDeleted}
+            onIncludeDeletedChange={actions.setIncludeDeleted}
+            openingRecord={gridOpenPending}
+            onOpen={(id, candidatePosition) => {
+              leaveDraft((opener) => {
+                setQueuedOpen({ id, candidate: candidatePosition ?? undefined, opener, fromGrid: true });
+              });
+            }}
+          />
+          {notices === null ? null : <RecordNoticeBar notices={notices} />}
+        </>
       )}
+      {fieldEvents.dialog}
       {findOpen ? (
         <FindRecordDialog
           definition={definition}

@@ -1,14 +1,17 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { useRef } from 'react';
+import type { RefObject } from 'react';
 import { configureApi, resetApi } from '../api/client';
 import type { FetchLike } from '../api/client';
 import type { FieldDef, FieldEventResponse, FormDefinition, PageDef, RecordDto, SaveRequest } from '../api/contract';
 import { validateField } from '../validation/validateField';
 import type { FieldDraft } from '../validation/validateField';
 import { PageFields, groupFields } from './GroupSection';
+import { Notice } from '../components/Notice';
 import { PageTabs, pageTabId } from '../components/PageTabs';
-import { RecordEditor } from '../screens/RecordEditor';
+import { RecordEditor, useEditorFieldEvents } from '../screens/RecordEditor';
+import type { RecordEditorProps } from '../screens/RecordEditor';
 import { initialSessionState, recordSessionReducer } from '../state/recordSession';
 import type { RecordSessionState } from '../state/recordSession';
 import { useRecordSession } from '../state/useRecordSession';
@@ -509,6 +512,24 @@ function holdResponse() {
   return { pending, resolve };
 }
 
+function EditorWithFieldEvents({ returnFocusRef, ...props }: Omit<RecordEditorProps, 'fieldEvents' | 'onSave'> & {
+  returnFocusRef?: RefObject<HTMLElement>;
+}): JSX.Element {
+  const { definition, state, actions } = props;
+  const fieldEvents = useEditorFieldEvents(definition, state, actions, returnFocusRef);
+  return (
+    <>
+      <RecordEditor
+        {...props}
+        fieldEvents={fieldEvents}
+        notices={props.notices ?? (fieldEvents.notices.length > 0 ? fieldEvents.notices : undefined)}
+        onSave={() => { void fieldEvents.save(); }}
+      />
+      {fieldEvents.dialog}
+    </>
+  );
+}
+
 function mountFieldEventEditor(editorDefinition = definition) {
   const recordAt = (position: number): RecordDto => ({
     globalRecordId: `record-${position}`, uniqueKey: position, recStatus: 1, position, count: 2,
@@ -550,7 +571,7 @@ function mountFieldEventEditor(editorDefinition = definition) {
         <h1 ref={headingRef} tabIndex={-1}>{editorDefinition.name}</h1>
         <button onClick={session.actions.next}>Next</button>
         {showEditor ? (
-          <RecordEditor
+          <EditorWithFieldEvents
             definition={editorDefinition}
             {...session}
             onRequestDelete={() => undefined}
@@ -562,10 +583,46 @@ function mountFieldEventEditor(editorDefinition = definition) {
   }
 
   const view = render(<EditorWithSession />);
-  return { postEvent, loadNext, write, hideEditor: () => view.rerender(<EditorWithSession showEditor={false} />) };
+  return { postEvent, loadNext, write, unmountEditorHost: () => view.rerender(<EditorWithSession showEditor={false} />) };
 }
 
 describe('record editor', () => {
+  it.each([
+    {
+      outcome: 'a failed call',
+      reply: () => Promise.resolve(Response.json({ code: 'internal_error', detail: 'The field event failed.' }, {
+        status: 500, headers: { 'Content-Type': 'application/problem+json' },
+      })),
+      message: 'Check code could not run: The field event failed.',
+    },
+    {
+      outcome: 'a runtime diagnostic',
+      reply: () => Promise.resolve(fieldEventReply({
+        diagnostics: [{ severity: 'error', form: 'Synthetic', line: 4, command: 'ASSIGN', message: 'Invalid value' }],
+      })),
+      message: 'Check code error (line 4): Invalid value',
+    },
+  ])('shows $outcome in the action bar and dismisses it without taking field focus', async ({ reply, message }) => {
+    const { postEvent } = mountFieldEventEditor();
+    const alpha = asInput(await screen.findByDisplayValue('Stored 1'));
+    postEvent.mockImplementationOnce(reply);
+    act(() => alpha.focus());
+
+    const notice = await screen.findByRole('alert');
+    const save = screen.getByRole<HTMLButtonElement>('button', { name: 'Save' });
+    const dismiss = screen.getByRole('button', { name: 'Dismiss' });
+    expect(notice.textContent).toContain(message);
+    expect(notice.closest('.action-bar')).toBe(save.parentElement);
+    expect(save.disabled).toBe(false);
+    expect(alpha.value).toBe('Stored 1');
+    expect(fireEvent.mouseDown(dismiss, { button: 0 })).toBe(false);
+    fireEvent.click(dismiss);
+
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(document.activeElement).toBe(alpha);
+    expect(postEvent).toHaveBeenCalledTimes(1);
+  });
+
   it('returns focus to the heading after sequential messages disable their opener', async () => {
     const { postEvent } = mountFieldEventEditor();
     const alpha = asInput(await screen.findByDisplayValue('Stored 1'));
@@ -596,6 +653,51 @@ describe('record editor', () => {
     await waitFor(() => expect(document.activeElement).toBe(heading));
     expect(screen.queryByRole('dialog')).toBeNull();
     expect(postEvent).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { position: 'under the growing bar', fieldBottom: 800, scroll: 59 },
+    { position: 'above the growing bar', fieldBottom: 700, scroll: 0 },
+  ])('keeps field focus $position when a failed field-event notice appears', async ({ fieldBottom, scroll }) => {
+    const { postEvent } = mountFieldEventEditor();
+    const alpha = asInput(await screen.findByDisplayValue('Stored 1'));
+    const bar = screen.getByRole('button', { name: 'Save' }).closest('.action-bar');
+    if (bar === null) {
+      throw new Error('Expected the Save button to be in the action bar.');
+    }
+
+    // JSDOM has no layout or loaded spacing tokens. Keep the bar's bottom fixed as it grows upwards.
+    const rootStyle = document.documentElement.style;
+    rootStyle.setProperty('--space-4', '16px');
+    const barRect = vi.spyOn(bar, 'getBoundingClientRect').mockImplementation(() => (
+      bar.querySelector('.action-bar-notices') === null ? new DOMRect(0, 833, 1440, 67) : new DOMRect(0, 757, 1440, 143)
+    ));
+    const fieldRect = vi.spyOn(alpha, 'getBoundingClientRect').mockReturnValue(new DOMRect(20, fieldBottom - 44, 300, 44));
+    const scrollBy = vi.spyOn(window, 'scrollBy').mockImplementation(() => undefined);
+    postEvent.mockResolvedValueOnce(Response.json({ code: 'internal_error', detail: 'The field event failed.' }, {
+      status: 500, headers: { 'Content-Type': 'application/problem+json' },
+    }));
+
+    try {
+      act(() => alpha.focus());
+      await screen.findByRole('alert');
+      expect(document.activeElement).toBe(alpha);
+      expect(scrollBy.mock.calls).toEqual(scroll > 0 ? [[{ top: scroll, behavior: 'instant' }]] : []);
+
+      // Shrinking must not scroll, even if the still-focused field is too close to the new bar edge.
+      fieldRect.mockReturnValue(new DOMRect(20, 780, 300, 44));
+      scrollBy.mockClear();
+      fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
+      expect(screen.queryByRole('alert')).toBeNull();
+      expect(scrollBy).not.toHaveBeenCalled();
+      expect(document.activeElement).toBe(alpha);
+      expect(postEvent).toHaveBeenCalledTimes(1);
+    } finally {
+      scrollBy.mockRestore();
+      fieldRect.mockRestore();
+      barRect.mockRestore();
+      rootStyle.removeProperty('--space-4');
+    }
   });
 
   it.each([
@@ -670,14 +772,30 @@ describe('record editor', () => {
     expect(control.closest('.field--invalid')?.querySelector('.field-errors')?.contains(error)).toBe(true);
     expect(postEvent).toHaveBeenCalledTimes(1);
     expect(editor.getAttribute('data-field-events')).toBe('idle');
+    expect(screen.queryByRole('alert')).toBeNull();
 
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save' })); });
-    expect(write).not.toHaveBeenCalled();
+    const save = screen.getByRole('button', { name: 'Save' });
+    await act(async () => { fireEvent.click(save); });
+    const firstAlert = screen.getByRole('alert');
+    expect(firstAlert.textContent).toBe(`Fix 1 field: ${spec.name} (${message})`);
     expect(control.getAttribute('aria-invalid')).toBe('true');
+
+    await act(async () => { fireEvent.click(save); });
+    const secondAlert = screen.getByRole('alert');
+    expect(secondAlert.textContent).toBe(firstAlert.textContent);
+    expect(secondAlert).not.toBe(firstAlert);
+    expect(firstAlert.isConnected).toBe(false);
+    expect(write).not.toHaveBeenCalled();
 
     fireEvent.change(control, { target: { value: corrected } });
     expect(control.getAttribute('aria-invalid')).toBeNull();
     expect(screen.queryByText(message)).toBeNull();
+    expect(screen.queryByRole('alert')).toBeNull();
+
+    fireEvent.change(control, { target: { value: draft } });
+    fireEvent.blur(control);
+    expect(control.getAttribute('aria-invalid')).toBe('true');
+    expect(screen.queryByRole('alert')).toBeNull();
   });
 
   it('keeps inline blur feedback for a newer draft after a pending PUT succeeds', async () => {
@@ -781,7 +899,7 @@ describe('record editor', () => {
   });
 
   it.each(['New', 'Next', 'unmount'] as const)('drops a waiting Save after %s', async (departure) => {
-    const { postEvent, write, hideEditor } = mountFieldEventEditor();
+    const { postEvent, write, unmountEditorHost } = mountFieldEventEditor();
     const alpha = asInput(await screen.findByDisplayValue('Stored 1'));
     const held = holdResponse();
     postEvent.mockReturnValueOnce(held.pending);
@@ -794,7 +912,7 @@ describe('record editor', () => {
     expect(write).not.toHaveBeenCalled();
 
     if (departure === 'unmount') {
-      hideEditor();
+      unmountEditorHost();
       expect(screen.queryByTestId('record-editor')).toBeNull();
     } else {
       fireEvent.click(screen.getByRole('button', { name: departure }));
@@ -884,10 +1002,53 @@ describe('record editor', () => {
   });
 
   it.each([
+    {
+      scope: 'one page',
+      pages: [page1],
+      edits: [{ label: 'Gamma number', value: 'abc' }],
+      expected: 'Fix 1 field: Gamma number (Please enter a valid number.)',
+    },
+    {
+      scope: 'multiple pages',
+      pages: [page1, { ...page2, fields: [field({ name: 'Zip', fieldType: 'number', pageId: 2, tabIndex: 1 })] }],
+      edits: [{ label: 'Phone', value: 'bad' }, { label: 'Gamma number', value: 'abc' }],
+      expected: 'Fix 3 fields: Page One: Gamma number (Please enter a valid number.), '
+        + 'Phone (Phone must match the pattern ###-###-####.); Zip (Please enter a valid number.)',
+    },
+  ])('reports every locally blocked field in rendered order across $scope', async ({ pages, edits, expected }) => {
+    const { write } = mountFieldEventEditor({ ...definition, pages });
+    await screen.findByDisplayValue('Stored 1');
+    fireEvent.click(screen.getByRole('button', { name: 'New' }));
+    for (const { label, value } of edits) {
+      fireEvent.change(screen.getByLabelText(label), { target: { value } });
+    }
+    if (pages.length > 1) {
+      fireEvent.click(screen.getByRole('tab', { name: 'Page Two' }));
+      fireEvent.change(screen.getByLabelText('Zip'), { target: { value: 'bad' } });
+    }
+    expect(screen.queryByRole('alert')).toBeNull();
+
+    const save = screen.getByRole('button', { name: 'Save' });
+    save.focus();
+    fireEvent.click(save);
+
+    const summary = await screen.findByRole('alert');
+    const feedback = screen.getByRole('region', { name: 'Record feedback' });
+    expect(feedback.classList.contains('action-bar-feedback')).toBe(true);
+    expect(feedback.tabIndex).toBe(0);
+    expect(feedback.contains(summary)).toBe(true);
+    expect(feedback.contains(save)).toBe(false);
+    expect(summary.closest('.action-bar')).toBe(save.parentElement);
+    expect(summary.textContent).toBe(expected);
+    expect(write).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(save);
+  });
+
+  it.each([
     { source: 'local', draft: 'xx', message: 'Later field must match the pattern ##.', writes: 0 },
     { source: 'server', draft: '22', message: 'The server rejected the later field.', writes: 1 },
   ])('announces $source save errors on other pages and reveals them without focusing a field', async ({
-    draft, message, writes,
+    source, draft, message, writes,
   }) => {
     const validation = { pattern: '##' };
     const editorDefinition: FormDefinition = {
@@ -934,7 +1095,7 @@ describe('record editor', () => {
 
     function EditorWithSession(): JSX.Element {
       const session = useRecordSession(editorDefinition);
-      return <RecordEditor definition={editorDefinition} {...session} onRequestDelete={vi.fn()} />;
+      return <EditorWithFieldEvents definition={editorDefinition} {...session} onRequestDelete={vi.fn()} />;
     }
 
     render(<EditorWithSession />);
@@ -954,7 +1115,11 @@ describe('record editor', () => {
     fireEvent.click(save);
 
     const summary = await screen.findByRole('alert');
-    expect(summary.textContent).toContain('Errors on other pages: Page Two (Later field, NoPrompt); Page Three (Final field).');
+    const noPrompt = source === 'local' ? 'NoPrompt must match the pattern ##.' : 'Invalid entry.';
+    const final = source === 'local' ? 'Final field must match the pattern ##.' : 'Invalid final entry.';
+    expect(summary.textContent).toContain(
+      `Fix 3 fields: Page Two: Later field (${message}), NoPrompt (${noPrompt}); Page Three: Final field (${final})`,
+    );
     expect(screen.queryByLabelText('Later field')).toBeNull();
     expect(transport.mock.calls.filter(([request]) => request.method === 'PUT')).toHaveLength(writes);
 
@@ -1038,7 +1203,7 @@ describe('record editor', () => {
       dismissNotice: command,
     };
     const tree = (session: RecordSessionState) => (
-      <RecordEditor definition={definition} state={session} actions={actions} onRequestDelete={command} />
+      <EditorWithFieldEvents definition={definition} state={session} actions={actions} onRequestDelete={command} />
     );
     const view = render(tree(loaded));
     const status = screen.getByRole('status');
@@ -1048,6 +1213,7 @@ describe('record editor', () => {
 
     expect(screen.getByRole('status')).toBe(status);
     expect(status.textContent).toBe(busy === 'loading' ? 'Loading record…' : '');
+    expect(status.className).toBe(busy === 'loading' ? 'record-load-status' : 'visually-hidden');
     expect(document.activeElement).toBe(tab);
     const controls = screen.getByRole('tabpanel').querySelectorAll('input, select, textarea');
     const alwaysDisabled: readonly Element[] = [screen.getByLabelText('Locked'), screen.getByLabelText('Notes')];
@@ -1309,7 +1475,7 @@ describe('date control', () => {
     configureApi({ baseUrl: 'http://api.test', fetch });
     function DateEditor() {
       const { state, actions } = useRecordSession(dateDefinition);
-      return <RecordEditor definition={dateDefinition} state={state} actions={actions} onRequestDelete={vi.fn()} />;
+      return <EditorWithFieldEvents definition={dateDefinition} state={state} actions={actions} onRequestDelete={vi.fn()} />;
     }
 
     try {
@@ -1371,7 +1537,7 @@ describe('date control', () => {
     function DateEditor() {
       const { state, actions } = useRecordSession(dateDefinition);
       draft = state.drafts.when;
-      return <RecordEditor definition={dateDefinition} state={state} actions={actions} onRequestDelete={vi.fn()} />;
+      return <EditorWithFieldEvents definition={dateDefinition} state={state} actions={actions} onRequestDelete={vi.fn()} />;
     }
 
     try {
@@ -1672,7 +1838,7 @@ describe('page tab and panel linkage', () => {
   ])('adds a panel tab stop for $content but not for an editable page', ({ onlyField }) => {
     const editorDefinition = { ...definition, pages: [{ ...page1, fields: [onlyField] }, page2], gridColumns: ['later'] };
     const state = recordSessionReducer(initialSessionState(editorDefinition), { type: 'enteredNew', seq: 1, count: 0 });
-    render(<RecordEditor definition={editorDefinition} state={state} actions={actions} onRequestDelete={command} />);
+    render(<EditorWithFieldEvents definition={editorDefinition} state={state} actions={actions} onRequestDelete={command} />);
 
     const first = screen.getByRole('tab', { name: page1.name });
     const second = screen.getByRole('tab', { name: page2.name });
@@ -1706,13 +1872,13 @@ describe('page tab and panel linkage', () => {
       });
     const active = loadRecord(1);
     const { rerender } = render(
-      <RecordEditor definition={editorDefinition} state={active} actions={actions} onRequestDelete={command} />,
+      <EditorWithFieldEvents definition={editorDefinition} state={active} actions={actions} onRequestDelete={command} />,
     );
     const panel = screen.getByRole('tabpanel', { name: page2.name });
     expect(panel.getAttribute('tabindex')).toBeNull();
 
     rerender(
-      <RecordEditor definition={editorDefinition} state={loadRecord(0, active)} actions={actions} onRequestDelete={command} />,
+      <EditorWithFieldEvents definition={editorDefinition} state={loadRecord(0, active)} actions={actions} onRequestDelete={command} />,
     );
 
     expect(screen.getByRole('tabpanel', { name: page2.name })).toBe(panel);
@@ -1749,10 +1915,40 @@ describe('off-page save errors', () => {
   }
 
   function editor(state: ReturnType<typeof initialSessionState>) {
-    return <RecordEditor definition={state.definition} state={state} actions={actions} onRequestDelete={command} />;
+    return <EditorWithFieldEvents definition={state.definition} state={state} actions={actions} onRequestDelete={command} />;
   }
 
-  it('alerts for an off-page-only failure until the field is visible and described by its own error', () => {
+  const activateSave = async (): Promise<void> => {
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save' })); });
+  };
+
+  it('keeps notices, the save summary and page links in one keyboard-scrollable region above the actions', async () => {
+    const failed = recordSessionReducer(newSession(definition), {
+      type: 'localValidationFailed', errors: { later: ['Enter a value.'] },
+    });
+    render(
+      <EditorWithFieldEvents
+        definition={definition}
+        state={failed}
+        actions={actions}
+        notices={<Notice tone="error" message="Check code could not run." />}
+        onRequestDelete={command}
+      />,
+    );
+    await activateSave();
+
+    const feedback = screen.getByRole('region', { name: 'Record feedback' });
+    expect(feedback.classList.contains('action-bar-feedback')).toBe(true);
+    expect(feedback.tabIndex).toBe(0);
+    expect(feedback.contains(screen.getByRole('button', { name: 'Show Page Two' }))).toBe(true);
+    expect(Array.from(feedback.querySelectorAll('[role="alert"]'), (alert) => alert.textContent)).toEqual([
+      'Check code could not run.', 'Fix 1 field: Page Two: Later field (Enter a value.)',
+    ]);
+    expect(Array.from(feedback.parentElement?.querySelectorAll(':scope > button') ?? [], (button) => button.textContent))
+      .toEqual(['Save', 'New', 'Delete']);
+  });
+
+  it('announces an off-page failure and retains the field summary when the inline error becomes visible', async () => {
     const state = newSession(definition);
     const { rerender } = render(editor(state));
     expect(screen.queryByRole('alert')).toBeNull();
@@ -1760,8 +1956,10 @@ describe('off-page save errors', () => {
     const message = 'Enter a value for the later field.';
     const failed = recordSessionReducer(state, { type: 'localValidationFailed', errors: { later: [message] } });
     rerender(editor(failed));
+    expect(screen.queryByRole('alert')).toBeNull();
+    await activateSave();
 
-    expect(screen.getByRole('alert').textContent).toBe('Errors on other pages: Page Two (Later field).');
+    expect(screen.getByRole('alert').textContent).toBe(`Fix 1 field: Page Two: Later field (${message})`);
     const currentPanel = screen.getByRole('tabpanel', { name: page1.name });
     const regions = Array.from(currentPanel.querySelectorAll('.field-errors'));
     expect(regions.length).toBeGreaterThan(0);
@@ -1770,14 +1968,20 @@ describe('off-page save errors', () => {
 
     fireEvent.click(screen.getByRole('tab', { name: page2.name }));
 
-    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByRole('alert').textContent).toBe(`Fix 1 field: Later field (${message})`);
+    expect(screen.queryByRole('button', { name: 'Show Page Two' })).toBeNull();
     const error = screen.getByText(message);
     expect(error.id).not.toBe('');
     expect(error.closest('.field-errors')?.getAttribute('aria-live')).toBe('polite');
     expect(screen.getByRole('textbox', { name: 'Later field' }).getAttribute('aria-describedby')).toBe(error.id);
+
+    // Some reads start a fresh event session while preserving errors on the draft.
+    rerender(editor({ ...failed, loadSeq: failed.loadSeq + 1 }));
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByText(message)).toBe(error);
   });
 
-  it('lists only off-page fields with messages in definition order, using the name for a blank prompt', () => {
+  it('lists fields with messages in definition order, including the current page and the name for a blank prompt', async () => {
     const details = field({ name: 'details', fieldType: 'text', prompt: 'Additional details', pageId: 2 });
     const optional = field({ name: 'optional', fieldType: 'text', prompt: 'Optional detail', pageId: 2 });
     const blank = field({ name: 'ReviewNote', fieldType: 'text', prompt: ' \t\n ', pageId: 3 });
@@ -1795,22 +1999,27 @@ describe('off-page save errors', () => {
       },
     });
     render(editor(failed));
+    await activateSave();
 
     expect(screen.getByRole('alert').textContent).toBe(
-      'Errors on other pages: Page Two (Later field, Additional details); Page Three (ReviewNote).',
+      'Fix 4 fields: Alpha text (Update the current field.); '
+        + 'Page Two: Later field (Enter a value. Use a shorter value.), Additional details (Add details.); '
+        + 'Page Three: ReviewNote (Enter a review note.)',
     );
     expect(screen.getByText('Update the current field.').closest('.field-errors')?.getAttribute('aria-live')).toBe('polite');
   });
 
   it.each([
-    { pages: definition.pages, form: 'with pages', suffix: ' Errors on other pages: Page Two (Later field).' },
+    { pages: definition.pages, form: 'with pages', suffix: ' Fix 1 field: Page Two: Later field (Enter a value.)' },
     { pages: [], form: 'without pages', suffix: '' },
-  ])('preserves the form error $form', ({ pages, suffix }) => {
+  ])('preserves the form error $form', async ({ pages, suffix }) => {
     const state = newSession({ ...definition, pages });
     const failed = recordSessionReducer(state, { type: 'localValidationFailed', errors: { later: ['Enter a value.'] } });
     const formError = 'Review the invalid entries.';
     render(editor({ ...failed, formError }));
 
+    expect(screen.getByRole('alert').textContent).toBe(formError);
+    await activateSave();
     expect(screen.getByRole('alert').textContent).toBe(`${formError}${suffix}`);
   });
 });

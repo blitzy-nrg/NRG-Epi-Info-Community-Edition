@@ -5,8 +5,10 @@ export type ConnectionBannerProps = {
   detail: string;
   /** Repeats exactly the failed request; the caller decides what that is. */
   onRetry: () => void;
-  /** True while the retried request is in flight; shows progress and disables Retry. */
+  /** True when Retry is temporarily unavailable. */
   busy?: boolean;
+  /** Override the progress announcement when Retry is blocked by another command. Defaults to busy. */
+  retrying?: boolean;
   /** Lets a caller return focus to Retry after a failed attempt. */
   retryButtonRef?: RefObject<HTMLButtonElement>;
 };
@@ -16,7 +18,7 @@ export type ConnectionBannerProps = {
  * progress without renaming the Retry button. It never calls the API or
  * changes the screen's unsaved values.
  */
-export function ConnectionBanner({ detail, onRetry, busy = false, retryButtonRef }: ConnectionBannerProps): JSX.Element {
+export function ConnectionBanner({ detail, onRetry, busy = false, retrying = busy, retryButtonRef }: ConnectionBannerProps): JSX.Element {
   // onRetry is called with no argument rather than passed as the handler: a
   // retry function with an optional parameter would otherwise receive the
   // click event as that argument and stop repeating the identical request.
@@ -32,7 +34,7 @@ export function ConnectionBanner({ detail, onRetry, busy = false, retryButtonRef
         <button type="button" className="button" onClick={retry} disabled={busy} ref={retryButtonRef}>
           Retry
         </button>
-        <span aria-live="polite" aria-atomic="true">{busy ? ' Retrying…' : null}</span>
+        <span aria-live="polite" aria-atomic="true">{retrying ? ' Retrying…' : null}</span>
       </span>
     </div>
   );

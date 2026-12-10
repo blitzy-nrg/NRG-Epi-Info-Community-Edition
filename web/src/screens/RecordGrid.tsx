@@ -14,6 +14,8 @@ export type RecordGridProps = {
   includeDeleted: boolean;
   /** Changes the session's toggle; the list reloads from page 1 once the prop follows. */
   onIncludeDeletedChange: (value: boolean) => void;
+  /** A grid row is opening; keep the grid visible until that record read settles. */
+  openingRecord?: boolean;
   /**
    * Opens a row. candidatePosition is the row's ordinal in the toggle's set, for the session to verify, when
    * the list is unfiltered; it is null when a q filter makes the row's place in the list no ordinal.
@@ -82,7 +84,9 @@ function recordCountText(total: number): string {
  * The records list of the open form: a contains search over the grid columns, paging, and the deleted-records
  * toggle. It only reads (GET .../records) and leaves locating an opened record to the session.
  */
-export function RecordGrid({ definition, includeDeleted, onIncludeDeletedChange, onOpen }: RecordGridProps): JSX.Element {
+export function RecordGrid({
+  definition, includeDeleted, onIncludeDeletedChange, openingRecord = false, onOpen,
+}: RecordGridProps): JSX.Element {
   const { viewId, gridColumns } = definition;
   const searchId = useId();
   const queryErrorId = useId();
@@ -235,14 +239,19 @@ export function RecordGrid({ definition, includeDeleted, onIncludeDeletedChange,
           ))}
         </div>
       </form>
-      <label>
-        <input type="checkbox" checked={includeDeleted} onChange={changeIncludeDeleted} /> Show deleted records
-      </label>
+      <div className="record-load-row">
+        <label>
+          <input type="checkbox" checked={includeDeleted} onChange={changeIncludeDeleted} disabled={openingRecord} />{' '}
+          Show deleted records
+        </label>
+        <p role="status" className={pending || openingRecord ? 'record-load-status' : 'visually-hidden'}>
+          {openingRecord ? 'Loading record…' : pending ? 'Loading records…' : null}
+        </p>
+      </div>
       {failureView?.kind === 'connection' ? (
         <ConnectionBanner detail={failureView.detail} onRetry={retry} busy={loading} />
       ) : null}
       {failureView?.kind === 'notice' ? <Notice tone="error" message={failureView.message} /> : null}
-      {pending ? <p role="status">Loading records…</p> : null}
       <div className="table-scroll" ref={tableScroll}>
         <table className="record-grid" aria-busy={pending}>
           <caption className="visually-hidden">{`${definition.name} records`}</caption>
@@ -277,6 +286,7 @@ export function RecordGrid({ definition, includeDeleted, onIncludeDeletedChange,
                   <button
                     type="button"
                     className="button"
+                    disabled={openingRecord}
                     onClick={() => {
                       onOpen(item.globalRecordId, candidateFor(index));
                     }}
@@ -288,12 +298,12 @@ export function RecordGrid({ definition, includeDeleted, onIncludeDeletedChange,
             ))}
           </tbody>
         </table>
+        {response !== null && items.length === 0 && !loading ? (
+          // A page past the end still reports the set's total, so it is told apart from an empty set.
+          <p>{response.total === 0 ? 'No records.' : 'No records on this page.'}</p>
+        ) : null}
       </div>
-      {response !== null && items.length === 0 && !loading ? (
-        // A page past the end still reports the set's total, so it is told apart from an empty set.
-        <p>{response.total === 0 ? 'No records.' : 'No records on this page.'}</p>
-      ) : null}
-      <p aria-live="polite">
+      <p aria-live="polite" className="record-grid-summary">
         {response === null
           ? ''
           : `Page ${String(response.page)} of ${String(pageCount)}, ${recordCountText(response.total)}`}

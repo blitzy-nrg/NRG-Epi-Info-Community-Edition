@@ -1275,6 +1275,50 @@ describe('RecordGrid', () => {
   }
 
   it.each([
+    { kind: 'sparse', total: 1, summary: 'Page 1 of 1, 1 record' },
+    { kind: 'empty', total: 0, summary: 'Page 1 of 1, 0 records' },
+    { kind: 'full', total: 50, summary: 'Page 1 of 1, 50 records' },
+  ])('keeps the table box and announces loading until the $kind first response arrives', async ({ total, summary }) => {
+    const initial = heldResponse();
+    configureApi({ baseUrl: BASE, fetch: () => initial.promise });
+    renderGrid();
+
+    const status = screen.getByRole('status');
+    const table = screen.getByRole('table');
+    const scrollBox = table.parentElement;
+    const pagerSummary = scrollBox?.nextElementSibling;
+    expect(status.textContent).toBe('Loading records…');
+    expect(status.classList.contains('record-load-status')).toBe(true);
+    expect(table.getAttribute('aria-busy')).toBe('true');
+    expect(scrollBox?.className).toBe('table-scroll');
+    expect(pagerSummary?.className).toBe('record-grid-summary');
+    expect(pagerSummary?.textContent).toBe('');
+
+    const items = Array.from({ length: total }, (_, index): ListResponse['items'][number] => ({
+      globalRecordId: `00000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`,
+      uniqueKey: index + 1,
+      recStatus: 1,
+      values: { Surname: `Surname ${String(index + 1)}`, AgeYears: index },
+    }));
+    const body: ListResponse = { items, total, page: 1, pageSize: 50 };
+    initial.finish(respond(200, body));
+
+    expect(await screen.findByText(summary)).toBe(pagerSummary);
+    expect(screen.getByRole('status')).toBe(status);
+    expect(status.textContent).toBe('');
+    expect(table.getAttribute('aria-busy')).toBe('false');
+    expect(screen.getByRole('table').parentElement).toBe(scrollBox);
+    expect(scrollBox?.className).toBe('table-scroll');
+    expect(scrollBox?.nextElementSibling).toBe(pagerSummary);
+    expect(screen.queryAllByRole('button', { name: 'Open' })).toHaveLength(total);
+    if (total === 0) {
+      expect(screen.getByText('No records.').parentElement).toBe(scrollBox);
+    } else {
+      expect(screen.queryByText('No records.')).toBeNull();
+    }
+  });
+
+  it.each([
     { filter: 'blank', input: '   ', q: undefined, candidate: 51 },
     { filter: 'non-blank', input: 'Smith ', q: 'Smith ', candidate: null },
   ])('pages forward and back with a $filter q and opens the page-two row', async ({ input, q, candidate }) => {
@@ -1300,15 +1344,23 @@ describe('RecordGrid', () => {
       expect(next).toHaveProperty('disabled', false);
     });
 
+    const scrollBox = screen.getByRole('table').parentElement;
+    if (scrollBox === null) {
+      throw new Error('The table must have a scroll box.');
+    }
+    scrollBox.scrollTop = 100;
     fireEvent.click(next);
     await expectShownPage('Page 2 of 2, 51 records', second);
+    expect(scrollBox.scrollTop).toBe(0);
     expect(next).toHaveProperty('disabled', true);
     fireEvent.click(screen.getByRole('button', { name: 'Open' }));
     expect(onOpen).toHaveBeenCalledTimes(1);
     expect(onOpen).toHaveBeenCalledWith('record-51', candidate);
 
+    scrollBox.scrollTop = 100;
     fireEvent.click(previous);
     await expectShownPage('Page 1 of 2, 51 records', first);
+    expect(scrollBox.scrollTop).toBe(0);
     expect(previous).toHaveProperty('disabled', true);
     expectListRequests(transport, includeDeleted, [{ page: 1 }, { page: 1, q }, { page: 2, q }, { page: 1, q }]);
   });

@@ -1,5 +1,5 @@
 import { useId, useLayoutEffect, useRef, useState } from 'react';
-import type { RefObject } from 'react';
+import type { MouseEvent, ReactNode, RefObject } from 'react';
 import type { FieldDef, FormDefinition, PageDef } from '../api/contract';
 import { useFieldEvents } from '../checkcode/fieldEvents';
 import { ActionBar } from '../components/ActionBar';
@@ -7,7 +7,7 @@ import { MessageDialog } from '../components/MessageDialog';
 import { Notice } from '../components/Notice';
 import { PageTabs, pageTabId } from '../components/PageTabs';
 import { fieldPrompt } from '../fields/fieldRegistry';
-import { PageFields } from '../fields/GroupSection';
+import { PageFields, groupFields } from '../fields/GroupSection';
 import type { FieldHandlers } from '../fields/GroupSection';
 import { canCreate, canDelete, canSave, isFieldEnabled, isRecordReadOnly } from '../state/recordSession';
 import type { RecordSessionState } from '../state/recordSession';
@@ -21,31 +21,38 @@ export type RecordEditorProps = {
   definition: FormDefinition;
   state: RecordSessionState;
   actions: RecordSessionActions;
+  fieldEvents: EditorFieldEvents;
+  /** Workspace notices shared with the grid view, in display order. */
+  notices?: ReactNode;
+  /** Starts the workspace's Save command and supplies the activating control for focus return. */
+  onSave: (opener: HTMLButtonElement | undefined) => void;
   /** Asks to soft-delete the shown record; the workspace confirms before calling `actions.remove`. */
   onRequestDelete: () => void;
-  /** The workspace heading, used when field-event feedback leaves no focused control. */
-  returnFocusRef?: RefObject<HTMLElement>;
 };
 
 /* -------------------------------------------------------------- Check-code field events (P1) */
-// The editor forwards focus, blur and click to fieldEvents.ts and shows what it returns; the API's interpreter
-// decides every effect. The blur handler of a writable record also calls actions.checkField, which shows the field's
-// validation errors and needs no check code. The P0 editor is this block removed: no import from ../checkcode/ or of
-// MessageDialog, PageFields' onFieldBlur calling actions.checkField alone, `data-field-events` always "idle", and
-// Save calling `actions.save` directly.
+// This block defines the P1 wiring. The workspace hosts the hook and renders its dialog so the queue survives
+// Records toggles; the editor forwards focus, blur and click. The workspace shares notices between both views.
+// The API decides every effect. The blur handler of a writable record also calls actions.checkField for inline validation.
+// For P0, replace this block with a plain save adapter of the same shape and remove the check-code imports:
+// onFieldBlur calls actions.checkField alone, there are no notices or dialog, `data-field-events` is always "idle",
+// and both commands record an attempt before calling the session directly.
 
-type EditorFieldEvents = {
+export type EditorFieldEvents = {
   /** Empty for a deleted record, which raises no field event. */
   handlers: Pick<FieldHandlers, 'onFieldFocus' | 'onFieldBlur' | 'onFieldClick'>;
   busy: boolean;
-  /** The first DIALOG still to show and the field-event notices, rendered by the editor as they are. */
+  /** The first DIALOG still to show, even when the editor is hidden. */
   dialog: JSX.Element | null;
   notices: JSX.Element[];
   save: () => Promise<void>;
+  saveAsNew: () => Promise<void>;
   savePending: boolean;
+  /** The latest accepted save command in this record session, retained while pending or while field errors remain. */
+  saveAttempt: { loadSeq: number; attempt: number } | null;
 };
 
-function useEditorFieldEvents(
+export function useEditorFieldEvents(
   definition: FormDefinition,
   state: RecordSessionState,
   actions: RecordSessionActions,
@@ -54,7 +61,7 @@ function useEditorFieldEvents(
   const deleted = isRecordReadOnly(state);
   // A record being loaded or deleted, or never shown, raises no event either.
   const active = !deleted && isDraftSessionReady(state);
-  const { loadSeq } = state;
+  const { loadSeq, fieldErrors } = state;
   const events = useFieldEvents({
     definition,
     sessionId: loadSeq,
@@ -65,6 +72,8 @@ function useEditorFieldEvents(
 
   const pendingSave = useRef<{ readonly loadSeq: number } | null>(null);
   const [savePending, setSavePending] = useState(false);
+  const [saveAttempt, setSaveAttempt] = useState<EditorFieldEvents['saveAttempt']>(null);
+  const hasFieldErrors = Object.keys(fieldErrors).length > 0;
   useLayoutEffect(() => {
     setSavePending(false);
     return () => {
@@ -73,18 +82,30 @@ function useEditorFieldEvents(
     };
   }, [active, definition.viewId, loadSeq]);
 
-  async function save(): Promise<void> {
-    if (!active || !canSave(state) || pendingSave.current !== null) {
+  useLayoutEffect(() => {
+    // An empty map during the drain or write does not settle the verdict of this attempt.
+    if (saveAttempt !== null && (saveAttempt.loadSeq !== loadSeq || (!savePending && !hasFieldErrors))) {
+      setSaveAttempt(null);
+    }
+  }, [saveAttempt, loadSeq, savePending, hasFieldErrors]);
+
+  async function runSave(command: 'save' | 'saveAsNew'): Promise<void> {
+    if (!active || pendingSave.current !== null || (command === 'save' && !canSave(state))) {
       return;
     }
     const intent = { loadSeq };
     pendingSave.current = intent;
+    setSaveAttempt((last) => ({ loadSeq, attempt: last?.loadSeq === loadSeq ? last.attempt + 1 : 1 }));
     setSavePending(true);
     try {
       await events.drain();
       if (pendingSave.current === intent) {
-        // The controller also checks its store, which can advance before this editor renders again.
-        await actions.save(intent.loadSeq);
+        // The controller checks its current store and snapshots only after the drained effects are applied.
+        if (command === 'save') {
+          await actions.save(intent.loadSeq);
+        } else {
+          await actions.saveAsNew();
+        }
       }
     } finally {
       if (pendingSave.current === intent) {
@@ -163,8 +184,10 @@ function useEditorFieldEvents(
         returnFocusRef={returnFocusRef}
       />
     )),
-    save,
+    save: () => runSave('save'),
+    saveAsNew: () => runSave('saveAsNew'),
     savePending,
+    saveAttempt,
   };
 }
 
@@ -175,28 +198,42 @@ function isDraftSessionReady(state: RecordSessionState): boolean {
   return (state.record !== null || state.position === 'new') && state.busy !== 'loading' && state.busy !== 'deleting';
 }
 
-// Only the selected page is mounted, so summarize off-page errors rather than leave Save feedback empty;
-// selected-page errors use their own live regions.
-function offPageErrorSummary(
-  pages: PageDef[],
-  selectedPageId: number,
+// Summarize a rejected Save in the same order as the controls, including fields on the visible page.
+function saveErrorFeedback(
+  pages: readonly PageDef[],
+  selectedPageId: number | undefined,
   errors: RecordSessionState['fieldErrors'],
-): string | null {
+): { summary: string | null; pageErrors: Pick<PageDef, 'pageId' | 'name'>[] } {
+  const pageErrors: Pick<PageDef, 'pageId' | 'name'>[] = [];
+  if (Object.keys(errors).length === 0) {
+    return { summary: null, pageErrors };
+  }
+
   const parts: string[] = [];
-  for (const page of pages) {
-    if (page.pageId === selectedPageId) {
+  let fieldCount = 0;
+  for (const { pageId, name, fields } of pages) {
+    const descriptions = groupFields(fields)
+      .flatMap((item) => item.kind === 'field' ? [item.field] : item.members)
+      .flatMap((field) => {
+        const messages = Object.hasOwn(errors, field.name) ? errors[field.name] : [];
+        return messages.length === 0 ? [] : [`${fieldPrompt(field)} (${messages.join(' ')})`];
+      });
+    if (descriptions.length === 0) {
       continue;
     }
 
-    const prompts = page.fields
-      .filter((field) => Object.hasOwn(errors, field.name) && errors[field.name].length > 0)
-      .map(fieldPrompt);
-    if (prompts.length > 0) {
-      parts.push(`${page.name} (${prompts.join(', ')})`);
+    fieldCount += descriptions.length;
+    const description = descriptions.join(', ');
+    if (pageId === selectedPageId) {
+      parts.push(description);
+    } else {
+      parts.push(`${name}: ${description}`);
+      pageErrors.push({ pageId, name });
     }
   }
 
-  return parts.length > 0 ? `Errors on other pages: ${parts.join('; ')}.` : null;
+  const summary = fieldCount === 0 ? null : `Fix ${fieldCount} ${fieldCount === 1 ? 'field' : 'fields'}: ${parts.join('; ')}`;
+  return { summary, pageErrors };
 }
 
 /**
@@ -209,7 +246,7 @@ function offPageErrorSummary(
  * revealing a page from the error summary focuses its tab, not a field that would raise FieldBefore.
  */
 export function RecordEditor({
-  definition, state, actions, onRequestDelete, returnFocusRef,
+  definition, state, actions, fieldEvents, notices, onSave, onRequestDelete,
 }: RecordEditorProps): JSX.Element {
   const panelId = useId();
   const editorRef = useRef<HTMLDivElement>(null);
@@ -218,15 +255,16 @@ export function RecordEditor({
   const [selectedPageId, setSelectedPageId] = useState<number | null>(() => pages[0]?.pageId ?? null);
   // Pages arrive in position order; a selection that names no page of the definition falls back to the first.
   const selectedPage = pages.find((page) => page.pageId === selectedPageId) ?? pages[0];
-  const { fieldErrors } = state;
-  // The pages the off-page summary names, each with a control that reveals it.
-  const pageErrors = pages
-    .filter(
-      ({ pageId, fields }) =>
-        pageId !== selectedPage?.pageId
-        && fields.some((field) => Object.hasOwn(fieldErrors, field.name) && fieldErrors[field.name].length > 0),
-    )
-    .map(({ pageId, name }) => ({ pageId, name }));
+  const { loadSeq, fieldErrors } = state;
+  const { savePending, saveAttempt } = fieldEvents;
+  const currentAttempt = saveAttempt?.loadSeq === loadSeq && !savePending ? saveAttempt.attempt : undefined;
+  const { summary, pageErrors } = currentAttempt === undefined
+    ? { summary: null, pageErrors: [] }
+    : saveErrorFeedback(pages, selectedPage?.pageId, fieldErrors);
+
+  const handleSave = (event: MouseEvent<HTMLButtonElement>): void => {
+    onSave(event.currentTarget);
+  };
 
   useLayoutEffect(() => {
     if (focusRevealedTab.current) {
@@ -250,20 +288,11 @@ export function RecordEditor({
     }
   });
 
-  const fieldEvents = useEditorFieldEvents(definition, state, actions, returnFocusRef);
   const deleted = isRecordReadOnly(state);
   const loading = state.busy === 'loading';
   const draftSessionReady = isDraftSessionReady(state);
   const { formError } = state;
-  let message = formError;
-  if (selectedPage !== undefined) {
-    const summary = offPageErrorSummary(pages, selectedPage.pageId, fieldErrors);
-    message = formError && summary ? `${formError} ${summary}` : formError || summary;
-  }
-
-  const handleSave = (): void => {
-    void fieldEvents.save();
-  };
+  const message = formError && summary ? `${formError} ${summary}` : formError || summary;
 
   return (
     <div
@@ -273,54 +302,56 @@ export function RecordEditor({
       data-deleted={deleted ? 'true' : 'false'}
     >
       {deleted ? <span className="badge badge--deleted">Deleted</span> : null}
-      <p role="status" className={loading ? undefined : 'visually-hidden'}>
-        {loading ? 'Loading record…' : null}
-      </p>
-      {selectedPage === undefined ? (
-        <p>This form has no pages.</p>
-      ) : (
-        <>
+      <div className="record-load-row">
+        {selectedPage === undefined ? (
+          <p>This form has no pages.</p>
+        ) : (
           <PageTabs
             pages={pages}
             selectedPageId={selectedPage.pageId}
             onSelect={setSelectedPageId}
             panelId={panelId}
           />
-          <div
-            className="field-card"
-            id={panelId}
-            ref={panelRef}
-            role="tabpanel"
-            aria-labelledby={pageTabId(panelId, selectedPage.pageId)}
-            tabIndex={hasFocusableControl ? undefined : 0}
-          >
-            <PageFields
-              page={selectedPage}
-              drafts={state.drafts}
-              errors={state.fieldErrors}
-              isDisabled={(field) => !draftSessionReady || !isFieldEnabled(state, field)}
-              onChange={(field, draft) => actions.edit(field.name, draft)}
-              {...fieldEvents.handlers}
-            />
-          </div>
-        </>
-      )}
-      {fieldEvents.notices}
+        )}
+        <p role="status" className={loading ? 'record-load-status' : 'visually-hidden'}>
+          {loading ? 'Loading record…' : null}
+        </p>
+      </div>
+      {selectedPage !== undefined ? (
+        <div
+          className="field-card"
+          id={panelId}
+          ref={panelRef}
+          role="tabpanel"
+          aria-labelledby={pageTabId(panelId, selectedPage.pageId)}
+          tabIndex={hasFocusableControl ? undefined : 0}
+        >
+          <PageFields
+            page={selectedPage}
+            drafts={state.drafts}
+            errors={state.fieldErrors}
+            isDisabled={(field) => !draftSessionReady || !isFieldEnabled(state, field)}
+            onChange={(field, draft) => actions.edit(field.name, draft)}
+            {...fieldEvents.handlers}
+          />
+        </div>
+      ) : null}
       <ActionBar
+        notices={notices}
         onSave={handleSave}
         onNew={() => actions.newRecord()}
         onDelete={onRequestDelete}
-        saveDisabled={fieldEvents.savePending || !canSave(state)}
+        saveDisabled={savePending || !canSave(state)}
         newDisabled={!canCreate(state)}
         deleteDisabled={!canDelete(state)}
         message={message}
+        messageKey={summary === null ? undefined : currentAttempt}
         pageErrors={pageErrors}
         onShowPage={(pageId) => {
           focusRevealedTab.current = true;
           setSelectedPageId(pageId);
         }}
       />
-      {fieldEvents.dialog}
     </div>
   );
 }

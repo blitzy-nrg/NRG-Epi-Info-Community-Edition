@@ -325,6 +325,43 @@ textarea {
   }
 }
 
+/* ------------------------------------------------------ Record loading */
+
+/* Reserve inline space beside the tabs or deleted-records toggle, so the
+   live status never displaces or overlaps the controls on that row. */
+.record-load-row {
+  --record-load-inline-size: 9rem;
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) var(--record-load-inline-size);
+  align-items: center;
+  column-gap: var(--space-2);
+  min-block-size: calc(1.5 * var(--font-size-sm) + 2 * var(--space-1) + 2px);
+}
+
+[data-deleted] > .record-load-row {
+  margin-inline: var(--space-4);
+}
+
+.record-load-row > .page-tabs {
+  padding-inline: 0;
+}
+
+.record-load-status {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline-end: 0;
+  max-inline-size: var(--record-load-inline-size);
+  padding-block: var(--space-1);
+  padding-inline: var(--space-2);
+  background: var(--color-surface);
+  color: var(--color-text-muted);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+  font-size: var(--font-size-sm);
+  pointer-events: none;
+}
+
 /* ----------------------------------------------------------- Page tabs */
 
 .page-tabs {
@@ -811,12 +848,35 @@ fieldset:has(input[type="radio"][aria-invalid="true"]) {
   box-shadow: var(--shadow-sm);
 }
 
-/* The form-level save message sits beside the buttons when it fits and
-   wraps onto its own line when it does not. */
-.action-bar > p {
-  flex: 1 1 auto;
-  min-width: 0;
+.action-bar--notices {
+  margin-block-start: auto;
+}
+
+/* Cap all feedback together, leaving room for the top bar, action buttons and form content. */
+.action-bar-feedback {
+  display: grid;
+  flex: 0 0 100%;
+  min-inline-size: 0;
+  gap: var(--space-2);
+  max-block-size: min(30dvh, max(0px, calc(100dvh - var(--top-bar-block-size, 0px) - 8rem)));
+  overflow: auto;
+  overscroll-behavior-block: contain;
   overflow-wrap: anywhere;
+}
+
+.action-bar-notices {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.action-bar-notices > .notice {
+  margin-inline: 0;
+}
+
+.action-bar-page-errors {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
 }
 
 .badge {
@@ -850,6 +910,15 @@ fieldset:has(input[type="radio"][aria-invalid="true"]) {
   color: var(--color-text);
   border: 1px solid var(--color-danger);
   border-inline-start-width: var(--space-1);
+  border-radius: var(--radius);
+}
+
+.save-outcome {
+  padding-block: var(--space-3);
+  padding-inline: var(--space-4);
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-inline-start: var(--space-1) solid var(--color-danger);
   border-radius: var(--radius);
 }
 
@@ -893,6 +962,23 @@ fieldset:has(input[type="radio"][aria-invalid="true"]) {
   border: 1px solid var(--color-border);
   border-radius: var(--radius);
   background: var(--color-surface);
+}
+
+/* Keep the same records-grid box for full, sparse, empty and loading results
+   so the pager stays put. */
+.records-section > .table-scroll {
+  --record-table-block-size: 70vh;
+  block-size: var(--record-table-block-size);
+}
+
+.table-scroll > p {
+  padding-block: var(--space-2);
+  padding-inline: var(--space-3);
+}
+
+/* Reserve the summary line before the first response so the pager stays put. */
+.table-scroll + .record-grid-summary {
+  min-block-size: 1lh;
 }
 
 /* Separate borders keep the sticky cells' borders with them while scrolling. */
