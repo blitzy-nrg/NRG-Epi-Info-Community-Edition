@@ -25,9 +25,11 @@ export type RecordEditorProps = {
 };
 
 /* -------------------------------------------------------------- Check-code field events (P1) */
-// The editor only forwards focus, blur and click to fieldEvents.ts and shows what it returns; the API's interpreter
-// decides every effect. The P0 editor is this block removed: no import from ../checkcode/ or of MessageDialog, no
-// field-event handlers on PageFields, `data-field-events` always "idle", and Save calling `actions.save` directly.
+// The editor forwards focus, blur and click to fieldEvents.ts and shows what it returns; the API's interpreter
+// decides every effect. The blur handler of a writable record also calls actions.checkField, which shows the field's
+// validation errors and needs no check code. The P0 editor is this block removed: no import from ../checkcode/ or of
+// MessageDialog, PageFields' onFieldBlur calling actions.checkField alone, `data-field-events` always "idle", and
+// Save calling `actions.save` directly.
 
 type EditorFieldEvents = {
   /** Empty for a deleted record, which raises no field event. */
@@ -93,9 +95,9 @@ function useEditorFieldEvents(
 
   // A DIALOG is modal: opening it moves focus from the field that holds it to its OK button, and closing it gives
   // focus back to that field in a microtask after the dialog unmounts. Legacy showed a MessageBox, which raised no
-  // Leave or Enter on the form's controls, so neither move raises a field event here. Without this, a Before block
-  // that shows a DIALOG would show it again on every close. The open phase is covered by `dialogOpen`, which the
-  // handlers of the render that mounts the dialog already see; the focus return by a flag held for one macrotask.
+  // Leave or Enter on the form's controls, so these focus moves neither validate the field nor raise a field event.
+  // Without this, a Before block that shows a DIALOG would show it again on every close. The open phase is covered
+  // by `dialogOpen`, which the handlers already see; the focus return by a flag held for one macrotask.
   const dialogWasOpenRef = useRef(false);
   const focusReturnRef = useRef(false);
   useLayoutEffect(() => {
@@ -126,6 +128,7 @@ function useEditorFieldEvents(
         },
         onFieldBlur: (field: FieldDef) => {
           if (!movedByDialog()) {
+            actions.checkField(field.name);
             events.onFieldBlur(field);
           }
         },

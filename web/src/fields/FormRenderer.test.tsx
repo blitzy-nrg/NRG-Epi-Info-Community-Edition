@@ -508,10 +508,10 @@ function holdResponse() {
   return { pending, resolve };
 }
 
-function mountFieldEventEditor() {
+function mountFieldEventEditor(editorDefinition = definition) {
   const recordAt = (position: number): RecordDto => ({
     globalRecordId: `record-${position}`, uniqueKey: position, recStatus: 1, position, count: 2,
-    values: { ...initialSessionState(definition).drafts, alpha: `Stored ${position}` },
+    values: { ...initialSessionState(editorDefinition).drafts, alpha: `Stored ${position}` },
   });
   const postEvent = vi.fn<FetchLike>().mockImplementation(() => Promise.resolve(fieldEventReply()));
   const loadNext = vi.fn<FetchLike>().mockImplementation(() => Promise.resolve(Response.json(recordAt(2))));
@@ -542,11 +542,11 @@ function mountFieldEventEditor() {
   configureApi({ baseUrl: 'http://editor.test', fetch });
 
   function EditorWithSession({ showEditor = true }: { showEditor?: boolean }): JSX.Element {
-    const session = useRecordSession(definition);
+    const session = useRecordSession(editorDefinition);
     return (
       <>
         <button onClick={session.actions.next}>Next</button>
-        {showEditor ? <RecordEditor definition={definition} {...session} onRequestDelete={() => undefined} /> : null}
+        {showEditor ? <RecordEditor definition={editorDefinition} {...session} onRequestDelete={() => undefined} /> : null}
       </>
     );
   }
@@ -556,6 +556,101 @@ function mountFieldEventEditor() {
 }
 
 describe('record editor', () => {
+  it.each<{ spec: FieldOverrides; draft: string; corrected: string; message: string }>([
+    {
+      spec: { name: 'Age', fieldType: 'number', validation: { lower: 0, upper: 120 } },
+      draft: '121', corrected: '120',
+      message: 'Value is not in the given range. Minimum Range: 0  Maximum Range: 120',
+    },
+    {
+      spec: { name: 'FeverTemp', fieldType: 'number', validation: { lower: 80, upper: 110 } },
+      draft: '111', corrected: '110',
+      message: 'Value is not in the given range. Minimum Range: 80  Maximum Range: 110',
+    },
+    {
+      spec: { name: 'Phone', fieldType: 'text', validation: { pattern: '###-###-####' } },
+      draft: '5551234567', corrected: '555-123-4567',
+      message: 'Phone must match the pattern ###-###-####.',
+    },
+    {
+      spec: {
+        name: 'OnsetDate', fieldType: 'date',
+        validation: { lower: '2011-01-15', upper: '2012-12-31', pattern: 'MM-DD-YYYY' },
+      },
+      draft: '2011-01-01', corrected: '2011-05-04',
+      message: 'Value is not in the given range. Minimum Range: 01-15-2011  Maximum Range: 12-31-2012',
+    },
+  ])('shows the error under $spec.name on blur without sending FieldAfter', async ({ spec, draft, corrected, message }) => {
+    const editorDefinition = { ...definition, pages: [{ ...page1, fields: [fixtureField('alpha'), field(spec)] }] };
+    const { postEvent, write } = mountFieldEventEditor(editorDefinition);
+    await screen.findByDisplayValue('Stored 1');
+    fireEvent.click(screen.getByRole('button', { name: 'New' }));
+    const control = asInput(screen.getByLabelText(spec.name));
+    const editor = screen.getByTestId('record-editor');
+
+    fireEvent.focus(control);
+    await waitFor(() => expect(editor.getAttribute('data-field-events')).toBe('idle'));
+    expect(postEvent).toHaveBeenCalledTimes(1);
+    expect(await postEvent.mock.calls[0][0].clone().json()).toMatchObject({ event: 'FieldBefore', fieldName: spec.name });
+    fireEvent.change(control, { target: { value: draft } });
+    expect(control.getAttribute('aria-invalid')).toBeNull();
+
+    await act(async () => { fireEvent.blur(control); });
+
+    const error = document.getElementById(control.getAttribute('aria-describedby') ?? '');
+    expect(control.getAttribute('aria-invalid')).toBe('true');
+    expect(error?.textContent).toBe(message);
+    expect(control.closest('.field--invalid')?.querySelector('.field-errors')?.contains(error)).toBe(true);
+    expect(postEvent).toHaveBeenCalledTimes(1);
+    expect(editor.getAttribute('data-field-events')).toBe('idle');
+
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save' })); });
+    expect(write).not.toHaveBeenCalled();
+    expect(control.getAttribute('aria-invalid')).toBe('true');
+
+    fireEvent.change(control, { target: { value: corrected } });
+    expect(control.getAttribute('aria-invalid')).toBeNull();
+    expect(screen.queryByText(message)).toBeNull();
+  });
+
+  it('keeps inline blur feedback for a newer draft after a pending PUT succeeds', async () => {
+    const age = field({ name: 'Age', fieldType: 'number', validation: { lower: 0, upper: 120 } });
+    const editorDefinition = { ...definition, pages: [{ ...page1, fields: [fixtureField('alpha'), age] }] };
+    const { write } = mountFieldEventEditor(editorDefinition);
+    const alpha = await screen.findByDisplayValue('Stored 1');
+    const control = asInput(screen.getByLabelText('Age'));
+    const save = screen.getByRole<HTMLButtonElement>('button', { name: 'Save' });
+    const held = holdResponse();
+    write.mockReturnValueOnce(held.pending);
+    fireEvent.change(alpha, { target: { value: 'Saved text' } });
+    fireEvent.click(save);
+    await waitFor(() => expect(write).toHaveBeenCalledTimes(1));
+    const request = write.mock.calls[0][0];
+    expect(request.method).toBe('PUT');
+    expect(await request.clone().json()).toEqual({ values: { alpha: 'Saved text' } });
+    expect(save.disabled).toBe(true);
+    expect(control.disabled).toBe(false);
+
+    fireEvent.change(control, { target: { value: '121' } });
+    fireEvent.blur(control);
+    const message = 'Value is not in the given range. Minimum Range: 0  Maximum Range: 120';
+    expect(control.getAttribute('aria-invalid')).toBe('true');
+    expect(control.closest('.field')?.querySelector('.field-error')?.textContent).toBe(message);
+
+    const record: RecordDto = {
+      globalRecordId: 'record-1', uniqueKey: 1, recStatus: 1, position: 1, count: 2,
+      values: { alpha: 'Saved text', Age: null },
+    };
+    await act(async () => { held.resolve(Response.json(record)); });
+
+    expect(save.disabled).toBe(false);
+    expect(control.value).toBe('121');
+    expect(control.getAttribute('aria-invalid')).toBe('true');
+    const error = document.getElementById(control.getAttribute('aria-describedby') ?? '');
+    expect(error?.textContent).toBe(message);
+    expect(control.closest('.field--invalid')?.querySelector('.field-errors')?.contains(error)).toBe(true);
+  });
+
   it('aborts a field event at the deadline and saves after the remaining event applies', async () => {
     const { postEvent, write } = mountFieldEventEditor();
     const alpha = asInput(await screen.findByDisplayValue('Stored 1'));
@@ -858,6 +953,7 @@ describe('record editor', () => {
       goTo: command,
       newRecord: command,
       edit,
+      checkField: command,
       save: request,
       remove: request,
       open: request,
@@ -1484,6 +1580,7 @@ describe('page tab and panel linkage', () => {
     goTo: command,
     newRecord: command,
     edit: command,
+    checkField: command,
     save: promiseCommand,
     remove: promiseCommand,
     open: promiseCommand,
@@ -1562,6 +1659,7 @@ describe('off-page save errors', () => {
     goTo: command,
     newRecord: command,
     edit: command,
+    checkField: command,
     save: promiseCommand,
     remove: promiseCommand,
     open: promiseCommand,

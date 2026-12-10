@@ -37,7 +37,7 @@ export type TopBarProps = {
   formName: string;
   /** Programmatic focus target when a workspace control is removed or disabled. */
   headingRef?: RefObject<HTMLHeadingElement>;
-  /** The session's position display ("[p] of N", "New of N", "– of N"), shown as given. */
+  /** The session's position display ("[p] of N", "New of N", "– of N", or empty when the count is unknown). */
   positionText: string;
   /** N, the size of the navigation set, for the go-to range message. */
   count: number;

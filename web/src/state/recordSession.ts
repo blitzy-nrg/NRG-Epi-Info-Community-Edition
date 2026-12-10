@@ -20,7 +20,7 @@ export type FieldState = 'enabled' | 'disabled';
 export type Move = 'first' | 'previous' | 'next' | 'last';
 type RelativeMove = Extract<Move, 'previous' | 'next'>;
 
-/** A foreground request; background counts leave the session idle. A toggle can supersede a load, not a write or check. */
+/** A foreground request; background reads leave the session idle. A toggle can supersede a load, not a write or check. */
 export type Busy = 'loading' | 'saving' | 'deleting' | 'checking';
 
 /**
@@ -44,6 +44,8 @@ export type RetryRequest =
   | { kind: 'loadAt'; position: number }
   | { kind: 'move'; move: RelativeMove }
   | { kind: 'open'; id: string; candidate?: number | 'last'; keepDrafts?: boolean; preferred?: number }
+  /** Reconciles the shown record without starting a new editor session. */
+  | { kind: 'relocate'; candidate?: number }
   /** Refreshes the count of the selected set. */
   | { kind: 'count' }
   | { kind: 'create'; values: Values; snapshot?: SaveSnapshot }
@@ -77,7 +79,7 @@ export type RecordSessionState = {
   /** The record grid's deleted-records toggle; it selects the set that positions and counts are over. */
   readonly includeDeleted: boolean;
   readonly position: Position;
-  /** The current record's ordinal was invalidated by a toggle and can be located on a relative move. */
+  /** A toggle invalidated the ordinal; a relative move can locate it if reconciliation has not finished. */
   readonly relocationPending: boolean;
   /** The size of the selected set, refreshed asynchronously when the toggle changes. */
   readonly count: number;
@@ -114,7 +116,8 @@ export type FieldPatch = {
 // An optional `seq` marks a completion; when it is older than the latest request the action is ignored.
 export type RecordSessionAction =
   | { type: 'started'; busy: Busy; seq: number }
-  | { type: 'backgroundCountStarted'; seq: number }
+  | { type: 'backgroundReadStarted'; seq: number; retryingRelocation?: boolean }
+  | { type: 'recordRelocated'; seq: number; result: LocateResult }
   | {
       type: 'recordLoaded';
       seq: number;
@@ -140,6 +143,7 @@ export type RecordSessionAction =
   | { type: 'countLoaded'; count: number; seq?: number }
   | { type: 'goToRejected'; message: string }
   | { type: 'edited'; field: string; draft: FieldDraft }
+  | { type: 'fieldChecked'; field: string; messages: readonly string[] }
   | { type: 'localValidationFailed'; errors: Readonly<Record<string, readonly string[]>> }
   /** A rejection with no Retry: 400, 403, 413, 415 and the 404 and 409 codes no recovery handles. */
   | { type: 'requestRejected'; error: ApiError; seq?: number }
@@ -194,6 +198,21 @@ const INVALID_CRITERIA = 'invalid_criteria';
 const INTEGER_ENTRY = /^[+-]?\d+$/;
 
 /* ------------------------------------------------------------------ Pure helpers */
+
+/** Mirrors the records API's LikePatterns.IsBlank (string.IsNullOrWhiteSpace). */
+export function isBlankQuery(q: string): boolean {
+  for (let i = 0; i < q.length; i += 1) {
+    const code = q.charCodeAt(i);
+    const isWhitespace = (code >= 0x0009 && code <= 0x000d)
+      || code === 0x0020 || code === 0x0085 || code === 0x00a0 || code === 0x1680
+      || (code >= 0x2000 && code <= 0x200a)
+      || code === 0x2028 || code === 0x2029 || code === 0x202f || code === 0x205f || code === 0x3000;
+    if (!isWhitespace) {
+      return false;
+    }
+  }
+  return true;
+}
 
 /** A data field with the name of its page, which the required message names. */
 export type DataField = { field: FieldDef; pageName: string };
@@ -283,14 +302,19 @@ export function parseGoTo(text: string, count: number): GoToResult {
   return { position: clampPosition(entry, count) };
 }
 
-/** The top bar's position display: "[p] of N", "New of N", or "– of N" (an en dash) for an unknown ordinal. */
-export function positionText(state: Pick<RecordSessionState, 'position' | 'count'>): string {
+/**
+ * The top bar's position display: "[p] of N", "New of N", or "– of N" for an unknown ordinal.
+ * With no record or New shown, the initial zero count leaves the display empty.
+ */
+export function positionText(
+  state: Pick<RecordSessionState, 'position' | 'count'> & Partial<Pick<RecordSessionState, 'record'>>,
+): string {
   if (state.position === 'new') {
     return `New of ${state.count}`;
   }
 
   if (state.position === null) {
-    return `\u2013 of ${state.count}`;
+    return state.record === null && state.count === 0 ? '' : `\u2013 of ${state.count}`;
   }
 
   return `[${state.position}] of ${state.count}`;
@@ -299,7 +323,7 @@ export function positionText(state: Pick<RecordSessionState, 'position' | 'count
 /**
  * Whether a toolbar move is available, after legacy EnableDisableNavigationButtons: nothing moves in an empty set,
  * first and previous stop at 1, next and last stop at N and on a new record, and an unknown ordinal allows only first
- * and last unless the toggle deferred locating it. At 1 of 1 every move is off, where legacy left next and last on.
+ * and last unless a toggle left its relocation pending. At 1 of 1 every move is off, where legacy left next and last on.
  */
 export function canMove(
   state: Pick<RecordSessionState, 'position' | 'count'> & Partial<Pick<RecordSessionState, 'relocationPending'>>,
@@ -487,7 +511,7 @@ function saved(state: RecordSessionState, action: Extract<RecordSessionAction, {
     notice: action.notice,
     drafts,
     dirty: kept,
-    fieldErrors: {},
+    fieldErrors: Object.fromEntries(Object.entries(state.fieldErrors).filter(([name]) => kept.has(name))),
     formError: null,
     pendingError: null,
     uncertainSave: null,
@@ -534,8 +558,33 @@ export function recordSessionReducer(state: RecordSessionState, action: RecordSe
         requestSeq: action.seq,
         fieldErrors: action.busy === 'saving' ? {} : state.fieldErrors,
       };
-    case 'backgroundCountStarted':
-      return { ...state, busy: null, requestSeq: action.seq };
+    case 'backgroundReadStarted': {
+      const { pendingError } = state;
+      return {
+        ...state,
+        busy: null,
+        requestSeq: action.seq,
+        pendingError: action.retryingRelocation && pendingError?.retry?.kind === 'relocate' ? null : pendingError,
+      };
+    }
+    case 'recordRelocated': {
+      const { result } = action;
+      if (isStale(state, action.seq) || state.record?.globalRecordId !== result.record.globalRecordId) {
+        return state;
+      }
+
+      const { notice, pendingError } = state;
+      const navigationNotice = notice === DELETED_NOTICE || notice === POSITION_CHANGED_NOTICE || notice === RECORD_GONE_NOTICE;
+      return {
+        ...state,
+        record: result.record,
+        position: result.kind === 'located' ? result.position : null,
+        count: result.count,
+        relocationPending: false,
+        notice: result.kind === 'unplaced' ? result.notice : navigationNotice ? null : notice,
+        pendingError: pendingError?.retry?.kind === 'relocate' || pendingError?.retry?.kind === 'count' ? null : pendingError,
+      };
+    }
     case 'recordLoaded':
       return action.seq < state.requestSeq ? state : loaded(state, action);
     case 'recordSaved':
@@ -604,6 +653,12 @@ export function recordSessionReducer(state: RecordSessionState, action: RecordSe
         formError: null,
       };
     }
+    case 'fieldChecked':
+      if (isRecordReadOnly(state) || !Object.hasOwn(state.drafts, action.field)) {
+        return state;
+      }
+
+      return { ...state, fieldErrors: { ...state.fieldErrors, [action.field]: [...action.messages] } };
     case 'localValidationFailed':
       return { ...state, fieldErrors: copyErrors(action.errors), formError: null, busy: null };
     case 'requestRejected':
@@ -623,7 +678,7 @@ export function recordSessionReducer(state: RecordSessionState, action: RecordSe
         ...state,
         deletedConflict: true,
         position: state.includeDeleted ? state.position : null,
-        relocationPending: state.includeDeleted && state.relocationPending,
+        notice: !state.includeDeleted && state.relocationPending ? DELETED_NOTICE : state.notice,
         pendingError: null,
         busy: null,
       };
@@ -657,12 +712,15 @@ export function recordSessionReducer(state: RecordSessionState, action: RecordSe
     case 'uncertainSaveCleared':
       return { ...state, uncertainSave: null, pendingError: null };
     case 'includeDeletedChanged': {
-      const inSet = state.record !== null && (action.includeDeleted || !isRecordReadOnly(state));
+      const { includeDeleted } = action;
+      const excluded = state.record !== null && !includeDeleted && isRecordReadOnly(state);
       return {
         ...state,
-        includeDeleted: action.includeDeleted,
+        includeDeleted,
         position: state.position === 'new' ? 'new' : null,
-        relocationPending: inSet,
+        relocationPending: state.record !== null && !excluded,
+        notice: excluded ? DELETED_NOTICE : includeDeleted && state.notice === DELETED_NOTICE ? null : state.notice,
+        pendingError: state.pendingError?.retry?.kind === 'relocate' ? null : state.pendingError,
       };
     }
     case 'patchFields':
@@ -841,8 +899,8 @@ export type SessionOptions = { initialPosition?: number };
 /**
  * The editor's commands. They never reject: an API failure becomes state, and any other error the notice
  * UNEXPECTED_ERROR_MESSAGE. Foreground requests gate repeated commands; edits, patches, notice dismissal and the
- * deleted toggle still work. A later mount or toggle can supersede a load. Background count refreshes do not gate
- * commands, and a newer request replaces them.
+ * deleted toggle still work. A later mount or toggle can supersede a load. Background reads do not gate commands,
+ * and a newer request replaces them.
  */
 export type SessionController = {
   mount(): Promise<void>;
@@ -855,12 +913,14 @@ export type SessionController = {
   goTo(text: string): Promise<void>;
   newRecord(): void;
   edit(field: string, draft: FieldDraft): void;
+  /** Shows validation errors for an edited field when the user leaves it. */
+  checkField(name: string): void;
   /** Saves the current draft only if it still belongs to the expected editor session, when given. */
   save(expectedLoadSeq?: number): Promise<void>;
   /** Soft-deletes the shown record; the screen asks for confirmation before calling it. */
   remove(): Promise<void>;
   open(id: string, candidate?: number | 'last'): Promise<void>;
-  /** Switches sets immediately; refreshes the count without relocating the shown record until needed. */
+  /** Switches sets immediately; when idle, locates the shown record or refreshes the count in the background. */
   setIncludeDeleted(includeDeleted: boolean): Promise<void>;
   retry(): Promise<void>;
   checkAgain(): Promise<void>;
@@ -869,6 +929,8 @@ export type SessionController = {
   patchFields(patch: FieldPatch): void;
   dismissNotice(): void;
 };
+
+type RelocationRecovery = { record: RecordDto; background: boolean };
 
 type PreparedSave =
   | { ok: true; values: Values; snapshot: SaveSnapshot }
@@ -975,6 +1037,7 @@ export function createSessionController(
 ): SessionController {
   let sequence = 0;
   let countNeedsRefresh = false;
+  let relocationCandidate: number | undefined;
   let backgroundCountSeq: number | undefined;
   let postWrite: { seq: number; read: PostWriteRead } | undefined;
   let readController = new AbortController();
@@ -1043,6 +1106,7 @@ export function createSessionController(
   // The last line of defence: every expected failure is classified where it occurs, so only an error of this
   // module's own reaches here, and it must not reach a click handler as a rejection.
   async function settle(seq: number, task: () => Promise<void>): Promise<void> {
+    const operation = store.getState().busy;
     try {
       await task();
     } catch (error) {
@@ -1050,8 +1114,12 @@ export function createSessionController(
     }
 
     const state = store.getState();
-    if (countNeedsRefresh && isCurrent(seq) && state.requestSeq === seq && state.busy === null) {
-      await runCount(true);
+    if (isCurrent(seq) && state.requestSeq === seq && state.busy === null) {
+      if (operation !== null && operation !== 'loading' && state.relocationPending) {
+        await runRelocation(relocationCandidate);
+      } else if (countNeedsRefresh) {
+        await runCount(true);
+      }
     }
   }
 
@@ -1067,6 +1135,7 @@ export function createSessionController(
     retryFor: (position: number, exhausted: boolean) => RetryRequest,
     provisional: number,
     recovering: boolean,
+    relocation?: RelocationRecovery,
   ): Promise<void> {
     const reads = readsFor(seq);
     let target: number | null = null;
@@ -1079,6 +1148,9 @@ export function createSessionController(
           return;
         }
 
+        if (relocation !== undefined && keepVanishedDraft(seq, relocation.record, count)) {
+          return;
+        }
         if (count === 0) {
           acceptCount(seq);
           store.dispatch({ type: 'enteredNew', seq, count, notice });
@@ -1087,6 +1159,10 @@ export function createSessionController(
 
         target = clampPosition(target ?? pick(count), count);
         const record = await reads.getRecordAt(viewId, target, includeDeleted);
+        // Relocation leaves editing enabled, so there may be a new draft since the count returned.
+        if (relocation !== undefined && keepVanishedDraft(seq, relocation.record, count)) {
+          return;
+        }
         if (!acceptCount(seq)) {
           return;
         }
@@ -1106,22 +1182,35 @@ export function createSessionController(
           return;
         }
 
-        if (!isProblem(error, 404, POSITION_OUT_OF_RANGE)) {
+        const canReportFailure = relocation?.background !== true || store.getState().pendingError === null;
+        if (isProblem(error, 404, POSITION_OUT_OF_RANGE)) {
+          if (attempts < MAX_RECOVERY_ATTEMPTS) {
+            attempts++;
+            continue;
+          }
+          if (canReportFailure) {
+            store.dispatch({ type: 'requestFailed', error, retry: retryFor(target ?? provisional, true), seq });
+          }
+        } else if (canReportFailure) {
           fail(seq, error, retryFor(target ?? provisional, false));
-          return;
         }
-
-        if (attempts >= MAX_RECOVERY_ATTEMPTS) {
-          store.dispatch({ type: 'requestFailed', error, retry: retryFor(target ?? provisional, true), seq });
-          return;
-        }
-
-        attempts++;
+        return;
       }
     }
   }
 
   const loadAtRetry = (position: number): RetryRequest => ({ kind: 'loadAt', position });
+
+  function keepVanishedDraft(seq: number, record: RecordDto, count: number): boolean {
+    if (!hasUnsavedChanges(store.getState()) || !acceptCount(seq)) {
+      return false;
+    }
+
+    store.dispatch({
+      type: 'recordRelocated', seq, result: { kind: 'unplaced', record, count, notice: RECORD_GONE_NOTICE },
+    });
+    return true;
+  }
 
   /** The vanished-record recovery: the notice first, then the record nearest the preferred position. */
   async function recover(
@@ -1129,6 +1218,7 @@ export function createSessionController(
     preferred: number,
     notice: string | null,
     retryFor: (position: number) => RetryRequest = loadAtRetry,
+    relocation?: RelocationRecovery,
   ): Promise<void> {
     if (!isCurrent(seq)) {
       return;
@@ -1138,7 +1228,7 @@ export function createSessionController(
       store.dispatch({ type: 'noticeShown', message: notice, seq });
     }
 
-    await loadNear(seq, () => preferred, notice, retryFor, preferred, true);
+    await loadNear(seq, () => preferred, notice, retryFor, preferred, true, relocation);
   }
 
   function preferredPosition(): number {
@@ -1392,6 +1482,8 @@ export function createSessionController(
         }
 
         if (isProblem(error, 409, RECORD_DELETED)) {
+          // The conflict carries no selected-set count; refresh it after the editor goes read-only.
+          countNeedsRefresh = true;
           store.dispatch({ type: 'deletedConflict', seq });
           return;
         }
@@ -1475,11 +1567,42 @@ export function createSessionController(
     });
   }
 
+  /** Verifies the shown row in the selected set without delaying a grid Open or starting a new editor session. */
+  async function runRelocation(candidate?: number, retryingRelocation = false): Promise<void> {
+    const { viewId, includeDeleted, record, relocationPending } = store.getState();
+    if (record === null || !relocationPending) {
+      return;
+    }
+
+    const seq = nextSeq();
+    store.dispatch({ type: 'backgroundReadStarted', seq, retryingRelocation });
+    const retry: RetryRequest = { kind: 'relocate', candidate };
+    try {
+      const result = await locateRecord(
+        readsFor(seq), viewId, record.globalRecordId, includeDeleted, candidate, () => isCurrent(seq),
+      );
+      if (acceptCount(seq)) {
+        store.dispatch({ type: 'recordRelocated', seq, result });
+      }
+    } catch (error) {
+      if (!isCurrent(seq)) {
+        return;
+      }
+
+      if (isProblem(error, 404, RECORD_NOT_FOUND)) {
+        await recover(seq, candidate ?? record.position, RECORD_GONE_NOTICE, () => retry, { record, background: !retryingRelocation });
+      } else if (retryingRelocation || store.getState().pendingError === null) {
+        // An automatic read must not replace a write or navigation Retry already on screen.
+        fail(seq, error, retry);
+      }
+    }
+  }
+
   async function runCount(background = false): Promise<void> {
     const seq = background ? nextSeq() : begin('loading');
     if (background) {
       backgroundCountSeq = seq;
-      store.dispatch({ type: 'backgroundCountStarted', seq });
+      store.dispatch({ type: 'backgroundReadStarted', seq });
     }
 
     const { viewId, includeDeleted } = store.getState();
@@ -1580,6 +1703,24 @@ export function createSessionController(
       store.dispatch({ type: 'edited', field, draft });
     },
 
+    checkField(name) {
+      const state = store.getState();
+      if (isRecordReadOnly(state) || !state.dirty.has(name)) {
+        return;
+      }
+
+      const dataField = dataFieldsOf(state.definition).find(({ field }) => field.name === name);
+      if (dataField === undefined || dataField.field.validation.readOnly) {
+        return;
+      }
+
+      const { field, pageName } = dataField;
+      const check = validateField(field, pageName, draftOf(state.drafts, name));
+      if (!check.ok) {
+        store.dispatch({ type: 'fieldChecked', field: name, messages: check.messages });
+      }
+    },
+
     async save(expectedLoadSeq) {
       const state = store.getState();
       if ((expectedLoadSeq !== undefined && expectedLoadSeq !== state.loadSeq) || !canSave(state)) {
@@ -1623,8 +1764,10 @@ export function createSessionController(
       }
 
       countNeedsRefresh = true;
+      // Keep the last known ordinal for recovery and verification, even if a write interrupts the read.
+      relocationCandidate = numericPosition(state.position) ?? (state.relocationPending ? relocationCandidate : undefined);
       store.dispatch({ type: 'includeDeletedChanged', includeDeleted });
-      // Writes and uncertain-save checks settle before a count is refreshed; their requests are not repeated.
+      // A write or save check keeps its request; if it leaves the row unplaced, settle locates it in the new set.
       if (state.busy !== null && state.busy !== 'loading') {
         return;
       }
@@ -1634,8 +1777,9 @@ export function createSessionController(
       } else if (state.busy === 'loading' && state.record === null && state.position !== 'new') {
         // The initial load is still in flight in the other set.
         await runMount(initialPosition);
+      } else if (store.getState().relocationPending) {
+        await runRelocation(relocationCandidate);
       } else {
-        // The grid can open a row while this count runs; do not locate the hidden editor's old record first.
         await runCount(true);
       }
     },
@@ -1659,6 +1803,9 @@ export function createSessionController(
           return;
         case 'open':
           await runOpen(request.id, request.candidate, request.keepDrafts === true, request.preferred);
+          return;
+        case 'relocate':
+          await runRelocation(request.candidate, true);
           return;
         case 'count':
           await runCount();

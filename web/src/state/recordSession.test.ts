@@ -16,6 +16,7 @@ import {
   draftFromScalar,
   findLateCommits,
   initialSessionState,
+  isBlankQuery,
   isFieldEnabled,
   isRecordReadOnly,
   locateRecord,
@@ -362,6 +363,30 @@ function shownRecord(state: RecordSessionState): RecordDto {
 
 /* ---------------------------------------------------------------------- Pure helpers */
 
+describe('isBlankQuery', () => {
+  it.each([
+    '0009', '000A', '000B', '000C', '000D', '0020', '0085', '00A0', '1680',
+    '2000', '2001', '2002', '2003', '2004', '2005', '2006', '2007', '2008', '2009', '200A',
+    '2028', '2029', '202F', '205F', '3000',
+  ])('accepts U+%s alone and repeated as blank', (hex) => {
+    const whitespace = String.fromCharCode(Number.parseInt(hex, 16));
+    expect(isBlankQuery(whitespace)).toBe(true);
+    expect(isBlankQuery(whitespace.repeat(3))).toBe(true);
+  });
+
+  it.each<[string, string, boolean]>([
+    ['empty string', '', true],
+    ['U+0085 followed by a space', '\u0085 ', true],
+    ['U+FEFF', '\ufeff', false],
+    ['U+180E', '\u180e', false],
+    ['U+200B', '\u200b', false],
+    ['a letter', 'a', false],
+    ['a letter between spaces', ' a ', false],
+  ])('classifies %s using the server rule', (_label, q, blank) => {
+    expect(isBlankQuery(q)).toBe(blank);
+  });
+});
+
 it.each([5, false, null])('preserves the scalar %j as a text-field draft', (value) => {
   expect(draftFromScalar(nameField, value)).toBe(value);
 });
@@ -370,13 +395,29 @@ const MOVES: readonly Move[] = ['first', 'previous', 'next', 'last'];
 const NO_MOVES: Record<Move, boolean> = { first: false, previous: false, next: false, last: false };
 
 describe('position display and toolbar moves', () => {
-  it.each<[Position, number, string]>([
-    [3, 4, '[3] of 4'],
-    ['new', 4, 'New of 4'],
-    [null, 4, '\u2013 of 4'],
-    ['new', 0, 'New of 0'],
-  ])('positionText for position %s of %i reads "%s"', (position, count, text) => {
-    expect(positionText({ position, count })).toBe(text);
+  const initial = initialSessionState(definition);
+  const failed = recordSessionReducer(initial, {
+    type: 'requestFailed',
+    error: networkFailure(),
+    retry: { kind: 'mount', position: 1 },
+  });
+
+  it.each<[string, Parameters<typeof positionText>[0], string]>([
+    ['known ordinal', { position: 3, count: 4 }, '[3] of 4'],
+    ['new record', { position: 'new', count: 4 }, 'New of 4'],
+    ['unknown ordinal', { position: null, count: 4 }, '\u2013 of 4'],
+    ['empty set', { ...initial, position: 'new' }, 'New of 0'],
+    ['zero count without record context', { position: null, count: 0 }, '\u2013 of 0'],
+    [
+      'shown deleted record in an empty active set',
+      { ...initial, record: { ...SAMPLE_ROWS[2], position: 1, count: 1 } },
+      '\u2013 of 0',
+    ],
+    ['refreshed positive count without a record', { ...failed, count: 4 }, '\u2013 of 4'],
+    ['initial load', initial, ''],
+    ['failed first load', failed, ''],
+  ])('formats the position for %s', (_label, state, text) => {
+    expect(positionText(state)).toBe(text);
   });
 
   it.each<[string, Position, number, Record<Move, boolean>]>([
@@ -419,10 +460,33 @@ describe('record navigation', () => {
     expect(writesOf(h.fake)).toEqual([]);
   });
 
-  it('mounts at the first record of the active set', async () => {
-    await h.controller.mount();
+  it('keeps the position display empty until the first record of the active set loads', async () => {
+    const holdCount = deferred<undefined>();
+    const holdRecord = deferred<undefined>();
+    const { countRecords, getRecordAt } = h.fake;
+    vi.spyOn(h.fake, 'countRecords').mockImplementationOnce(async (...args) => {
+      const count = await countRecords(...args);
+      await holdCount.promise;
+      return count;
+    });
+    vi.spyOn(h.fake, 'getRecordAt').mockImplementationOnce(async (...args) => {
+      const record = await getRecordAt(...args);
+      await holdRecord.promise;
+      return record;
+    });
 
-    expect(h.fake.calls).toEqual([call('countRecords', VIEW_ID, false), call('getRecordAt', VIEW_ID, 1, false)]);
+    const mounting = h.controller.mount();
+    expect(h.fake.calls).toEqual([call('countRecords', VIEW_ID, false)]);
+    expect(positionText(h.store.state)).toBe('');
+
+    holdCount.resolve(undefined);
+    await waitFor(() => {
+      expect(h.fake.calls).toEqual([call('countRecords', VIEW_ID, false), call('getRecordAt', VIEW_ID, 1, false)]);
+    });
+    expect(positionText(h.store.state)).toBe('');
+
+    holdRecord.resolve(undefined);
+    await mounting;
     expect(positionText(h.store.state)).toBe('[1] of 4');
     expect(shownRecord(h.store.state).globalRecordId).toBe('rec-0010');
     expect(h.store.state.drafts).toEqual({ Name: 'Ann', Age: 34, Visited: true, Code: 'A1' });
@@ -644,8 +708,9 @@ describe('record navigation', () => {
     expect(keys).toEqual([10, 20, 40, 50]);
 
     await h.controller.setIncludeDeleted(true);
-    expect(h.store.state).toMatchObject({ includeDeleted: true, count: 5, position: null });
+    expect(positionText(h.store.state)).toBe('[5] of 5');
     expect(shownRecord(h.store.state).uniqueKey).toBe(50);
+    expect(canMove(h.store.state, 'next')).toBe(false);
 
     await h.controller.goTo('3');
     const state = h.store.state;
@@ -657,31 +722,78 @@ describe('record navigation', () => {
     expect(canDelete(state)).toBe(false);
   });
 
-  it('opens a grid row before the toggled count returns without locating the previous record', async () => {
-    await h.controller.mount();
-    h.controller.edit('Name', 'Kept');
-    h.controller.patchFields({ fieldStates: { Age: 'disabled' }, markDirty: false });
+  it.each<[boolean, number, string, Call[]]>([
+    [true, 3, '[4] of 5', [
+      call('countRecords', VIEW_ID, true), call('getRecordAt', VIEW_ID, 3, true),
+      call('getRecord', VIEW_ID, idOf(40)), call('countRecords', VIEW_ID, true),
+      call('getRecordAt', VIEW_ID, 3, true), call('getRecordAt', VIEW_ID, 4, true),
+    ]],
+    [false, 4, '[3] of 4', [call('getRecord', VIEW_ID, idOf(40))]],
+  ])('relocates the shown row after a deleted predecessor when toggled to %s without Open', async (
+    includeDeleted, initialPosition, expectedPosition, reads,
+  ) => {
+    h = await mounted({ includeDeleted: !includeDeleted, initialPosition });
     const mark = h.fake.calls.length;
-    h.fake.afterNext('countRecords', () => h.fake.addRow({ Name: 'Extra' }));
 
-    const toggled = h.controller.setIncludeDeleted(true);
-    expect(h.store.state).toMatchObject({
-      includeDeleted: true, busy: null, position: null,
-      drafts: { Name: 'Kept' }, dirty: new Set(['Name']), fieldStates: { Age: 'disabled' },
-    });
-    expect(callsSince(h.fake, mark)).toEqual([call('countRecords', VIEW_ID, true)]);
-    const opened = h.controller.open(idOf(30), 3);
-    expect(h.store.state.busy).toBe('loading');
-    await Promise.all([toggled, opened]);
+    await h.controller.setIncludeDeleted(includeDeleted);
 
-    expect(h.fake.callsOf('getRecord')).toEqual([]);
+    expect(callsSince(h.fake, mark)).toEqual(reads);
+    expect(positionText(h.store.state)).toBe(expectedPosition);
     expect(h.store.state).toMatchObject({
-      position: 3, count: 6, record: { globalRecordId: idOf(30) },
+      includeDeleted, busy: null, relocationPending: false, notice: null, record: { globalRecordId: idOf(40) },
     });
   });
 
+  it('opens a grid row immediately and ignores a late relocation result', async () => {
+    await h.controller.mount();
+    const held = deferred<RecordDto>();
+    const reading = deferred<AbortSignal | undefined>();
+    vi.spyOn(h.fake, 'getRecordAt').mockImplementationOnce((_viewId, _ordinal, _includeDeleted, options) => {
+      reading.resolve(options?.signal);
+      return held.promise;
+    });
+
+    const toggled = h.controller.setIncludeDeleted(true);
+    const signal = await reading.promise;
+    expect(h.store.state).toMatchObject({ includeDeleted: true, busy: null, position: null });
+    expect(signal?.aborted).toBe(false);
+    h.fake.addRow({ Name: 'Extra' });
+    const opening = h.controller.open(idOf(30), 3);
+    expect(h.store.state.busy).toBe('loading');
+    expect(signal?.aborted).toBe(true);
+    await opening;
+
+    const opened = h.store.state;
+    held.resolve(ACTIVE_RECORD);
+    await toggled;
+    expect(h.store.state).toBe(opened);
+    expect(opened).toMatchObject({ position: 3, count: 6, record: { globalRecordId: idOf(30) } });
+  });
+
+  it.each(['another toggle', 'New'])('supersedes an unfinished relocation with %s', async (replacement) => {
+    h = await mounted({ includeDeleted: true, initialPosition: 4 });
+    const held = deferred<RecordDto>();
+    const reads = vi.spyOn(h.fake, 'getRecord').mockReturnValueOnce(held.promise);
+    const excluding = h.controller.setIncludeDeleted(false);
+    const signal = reads.mock.calls[0]?.[2]?.signal;
+    expect(signal?.aborted).toBe(false);
+
+    if (replacement === 'another toggle') {
+      await h.controller.setIncludeDeleted(true);
+      expect(positionText(h.store.state)).toBe('[4] of 5');
+    } else {
+      h.controller.newRecord();
+      await waitFor(() => expect(positionText(h.store.state)).toBe('New of 4'));
+    }
+    const settled = h.store.state;
+    expect(signal?.aborted).toBe(true);
+    held.resolve(dto(SAMPLE_ROWS[3], 3, 4));
+    await excluding;
+    expect(h.store.state).toBe(settled);
+  });
+
   it.each<[Move, number, number]>([['previous', 30, 3], ['next', 50, 5]])(
-    'locates the deferred record before moving %s in the selected set', async (move, key, position) => {
+    'locates the shown record before moving %s while toggle reconciliation is pending', async (move, key, position) => {
       h = await mounted({ initialPosition: 3 });
       const toggled = h.controller.setIncludeDeleted(true);
       expect(h.store.state.position).toBeNull();
@@ -694,20 +806,189 @@ describe('record navigation', () => {
     },
   );
 
-  it('keeps the current drafts and overrides when a deferred relative move finds the boundary', async () => {
+  it('keeps the editor session and its drafts, overrides and errors when relocating at the first boundary', async () => {
     await h.controller.mount();
     h.controller.edit('Name', 'Kept');
     h.controller.patchFields({ fieldStates: { Age: 'disabled' }, markDirty: false });
-    await h.controller.setIncludeDeleted(true);
-    expect(h.store.state.position).toBeNull();
+    h.store.dispatch({ type: 'localValidationFailed', errors: { Name: ['Check the name.'] } });
+    h.store.dispatch({ type: 'noticeShown', message: 'A field event failed.' });
+    const before = h.store.state;
+    const mark = h.fake.calls.length;
 
-    await h.controller.previous();
+    await h.controller.setIncludeDeleted(true);
+
+    const state = h.store.state;
+    expect(callsSince(h.fake, mark)).toEqual([call('countRecords', VIEW_ID, true), call('getRecordAt', VIEW_ID, 1, true)]);
+    expect(state).toMatchObject({ position: 1, count: 5, record: { uniqueKey: 10 }, notice: before.notice });
+    expect(state.drafts).toBe(before.drafts);
+    expect(state.dirty).toBe(before.dirty);
+    expect(state.fieldStates).toBe(before.fieldStates);
+    expect(state.fieldErrors).toBe(before.fieldErrors);
+    expect(state.loadSeq).toBe(before.loadSeq);
+    expect(canMove(state, 'first')).toBe(false);
+    expect(canMove(state, 'previous')).toBe(false);
+  });
+
+  it.each([
+    { origin: 'a loaded deleted row', initialPosition: 3, conflict: false, alreadyReadOnly: true, count: 4 },
+    { origin: 'a save conflict', initialPosition: 4, conflict: true, alreadyReadOnly: true, count: 3 },
+    { origin: 'a concurrent delete', initialPosition: 4, conflict: false, alreadyReadOnly: false, count: 3 },
+  ])('shows the active count and deleted notice on toggling off after $origin', async ({
+    initialPosition, conflict, alreadyReadOnly, count,
+  }) => {
+    h = await mounted({ includeDeleted: true, initialPosition });
+    const id = shownRecord(h.store.state).globalRecordId;
+    h.fake.setStatus(id, 0);
+    if (conflict) {
+      h.store.dispatch({ type: 'deletedConflict' });
+    }
+    expect(isRecordReadOnly(h.store.state)).toBe(alreadyReadOnly);
+    const mark = h.fake.calls.length;
+    const before = h.store.state;
+
+    const toggling = h.controller.setIncludeDeleted(false);
+    if (alreadyReadOnly) {
+      expect(h.store.state.notice).toBe('This record has been deleted.');
+    }
+    await toggling;
+
+    const state = h.store.state;
+    expect(callsSince(h.fake, mark)).toEqual([
+      ...(alreadyReadOnly ? [] : [call('getRecord', VIEW_ID, id)]), call('countRecords', VIEW_ID, false),
+    ]);
+    expect(positionText(state)).toBe(`\u2013 of ${count}`);
+    expect(state).toMatchObject({ notice: 'This record has been deleted.', relocationPending: false, loadSeq: before.loadSeq });
+    expect(shownRecord(state).globalRecordId).toBe(id);
+    expect(isRecordReadOnly(state)).toBe(true);
+    expect(canSave(state)).toBe(false);
+    expect(canDelete(state)).toBe(false);
+  });
+
+  it.each([
+    { label: 'toggles on', startInclusive: false, toggle: true, position: '[4] of 5', notice: null },
+    { label: 'toggles off', startInclusive: true, toggle: false, position: '\u2013 of 3', notice: 'This record has been deleted.' },
+    { label: 'does not toggle', startInclusive: false, toggle: null, position: '\u2013 of 3', notice: null },
+  ])('reconciles a held PUT conflict when the user $label', async ({ startInclusive, toggle, position, notice }) => {
+    const h = await mounted({ includeDeleted: startInclusive, initialPosition: startInclusive ? 4 : 3 });
+    const write = deferred<undefined>();
+    const update = h.fake.updateRecord;
+    vi.spyOn(h.fake, 'updateRecord').mockImplementationOnce(async (...args) => {
+      await write.promise;
+      return update(...args);
+    });
+    const id = idOf(40);
+    h.controller.edit('Name', 'Kept');
+    const { loadSeq, drafts, dirty } = h.store.state;
+    const mark = h.fake.calls.length;
+    const saving = h.controller.save();
+
+    if (toggle !== null) {
+      await h.controller.setIncludeDeleted(toggle);
+      expect(h.store.state).toMatchObject({ busy: 'saving', relocationPending: true });
+    }
+    expect(callsSince(h.fake, mark)).toEqual([]);
+
+    h.fake.afterNext(toggle === false ? 'getRecord' : 'countRecords', () => {
+      expect(h.store.state).toMatchObject({ busy: null, loadSeq, notice });
+    });
+    h.fake.setStatus(id, 0);
+    write.resolve(undefined);
+    await saving;
+
+    const state = h.store.state;
+    expect(positionText(state)).toBe(position);
+    expect(state).toMatchObject({ busy: null, relocationPending: false, notice, loadSeq, record: { globalRecordId: id } });
+    expect(state.drafts).toBe(drafts);
+    expect(state.dirty).toBe(dirty);
+    expect(isRecordReadOnly(state)).toBe(true);
+    expect(writesOf(h.fake)).toEqual([call('updateRecord', VIEW_ID, id, { values: { Name: 'Kept' } })]);
+    const reads = callsSince(h.fake, mark + 1);
+    if (toggle === true) {
+      expect(reads).toEqual([
+        call('countRecords', VIEW_ID, true), call('getRecordAt', VIEW_ID, 3, true),
+        call('getRecord', VIEW_ID, id), call('countRecords', VIEW_ID, true),
+        call('getRecordAt', VIEW_ID, 3, true), call('getRecordAt', VIEW_ID, 4, true),
+      ]);
+    } else {
+      expect(reads).toEqual([
+        ...(toggle === false ? [call('getRecord', VIEW_ID, id)] : []), call('countRecords', VIEW_ID, false),
+      ]);
+    }
+  });
+
+  it('resumes a toggle relocation interrupted by a PUT conflict', async () => {
+    const h = await mounted({ initialPosition: 3 });
+    const held = deferred<CountResponse>();
+    const count = vi.spyOn(h.fake, 'countRecords').mockReturnValueOnce(held.promise);
+    const toggling = h.controller.setIncludeDeleted(true);
+    const signal = count.mock.calls[0]?.[2]?.signal;
+    expect(signal?.aborted).toBe(false);
+    const { loadSeq } = h.store.state;
+    const mark = h.fake.calls.length;
+    const id = idOf(40);
+    h.fake.setStatus(id, 0);
+    h.controller.edit('Name', 'Kept');
+
+    await h.controller.save();
+
+    const settled = h.store.state;
+    expect(signal?.aborted).toBe(true);
+    expect(callsSince(h.fake, mark).slice(0, 3)).toEqual([
+      call('updateRecord', VIEW_ID, id, { values: { Name: 'Kept' } }),
+      call('countRecords', VIEW_ID, true), call('getRecordAt', VIEW_ID, 3, true),
+    ]);
+    expect(settled).toMatchObject({
+      busy: null, position: 4, count: 5, relocationPending: false, loadSeq,
+      notice: null, record: { globalRecordId: id, recStatus: 0 }, drafts: { Name: 'Kept' },
+    });
+    held.resolve({ count: 99 });
+    await toggling;
+    expect(h.store.state).toBe(settled);
+  });
+
+  it.each(['PUT', 'DELETE'])('keeps the post-write locate when toggling during a successful %s', async (method) => {
+    const h = await mounted({ initialPosition: 3 });
+    const id = idOf(40);
+    const updating = method === 'PUT';
+    let toggling: Promise<void> | undefined;
+    h.fake.afterNext(updating ? 'updateRecord' : 'deleteRecord', () => {
+      toggling = h.controller.setIncludeDeleted(true);
+    });
+    if (updating) {
+      h.controller.edit('Name', 'Saved');
+      await h.controller.save();
+    } else {
+      await h.controller.remove();
+    }
+    await toggling;
 
     expect(h.store.state).toMatchObject({
-      position: 1, count: 5, record: { uniqueKey: 10 },
-      drafts: { Name: 'Kept' }, dirty: new Set(['Name']), fieldStates: { Age: 'disabled' },
+      includeDeleted: true, busy: null, position: 4, count: 5, relocationPending: false, pendingError: null,
+      record: { globalRecordId: id, recStatus: updating ? 1 : 0 }, dirty: new Set(),
     });
-    expect(canMove(h.store.state, 'previous')).toBe(false);
+    expect(writesOf(h.fake)).toEqual(updating
+      ? [call('updateRecord', VIEW_ID, id, { values: { Name: 'Saved' } })]
+      : [call('deleteRecord', VIEW_ID, id)]);
+  });
+
+  it('clears the excluded-row notice immediately when toggling on and locates the row with its deleted status', async () => {
+    await h.controller.mount();
+    await h.controller.open(idOf(30));
+    const excluded = h.store.state;
+    expect(excluded.notice).toBe('This record has been deleted.');
+    const mark = h.fake.calls.length;
+
+    const toggling = h.controller.setIncludeDeleted(true);
+    expect(h.store.state.notice).toBeNull();
+    await toggling;
+
+    expect(callsSince(h.fake, mark)).toEqual([
+      call('getRecord', VIEW_ID, idOf(30)), call('countRecords', VIEW_ID, true), call('getRecordAt', VIEW_ID, 3, true),
+    ]);
+    expect(positionText(h.store.state)).toBe('[3] of 5');
+    expect(h.store.state).toMatchObject({
+      notice: null, relocationPending: false, loadSeq: excluded.loadSeq, record: { globalRecordId: idOf(30), recStatus: 0 },
+    });
   });
 
   it('restarts the initial load when toggled before its first count returns', async () => {
@@ -722,17 +1003,184 @@ describe('record navigation', () => {
     });
   });
 
-  it('retries a failed background count without locating the editor record', async () => {
+  it('retries a failed relocation without losing newer edits', async () => {
     await h.controller.mount();
     h.fake.failNext('countRecords', networkFailure());
     await h.controller.setIncludeDeleted(true);
     expect(h.store.state.busy).toBeNull();
-    expect(h.store.state.pendingError?.retry).toEqual({ kind: 'count' });
+    expect(h.store.state.pendingError?.retry).toEqual({ kind: 'relocate', candidate: 1 });
+    h.controller.edit('Name', 'Later');
+    const { loadSeq } = h.store.state;
+    const mark = h.fake.calls.length;
 
     await h.controller.retry();
 
-    expect(h.store.state).toMatchObject({ position: null, count: 5, pendingError: null, busy: null });
-    expect(h.fake.callsOf('getRecord')).toEqual([]);
+    expect(callsSince(h.fake, mark)).toEqual([call('countRecords', VIEW_ID, true), call('getRecordAt', VIEW_ID, 1, true)]);
+    expect(h.store.state).toMatchObject({
+      position: 1, count: 5, pendingError: null, busy: null, drafts: { Name: 'Later' }, dirty: new Set(['Name']), loadSeq,
+    });
+  });
+
+  it.each(['lookup', 'vanished-record recovery'])('reports a new failure when explicitly retrying %s', async (stage) => {
+    h = await mounted({ includeDeleted: true, initialPosition: 4 });
+    const firstFailure = networkFailure();
+    const retryFailure = problem(500, 'internal_error');
+    const id = idOf(40);
+    h.fake.failNext('getRecord', firstFailure);
+    await h.controller.setIncludeDeleted(false);
+    expect(h.store.state.pendingError?.error).toBe(firstFailure);
+    const { loadSeq } = h.store.state;
+
+    if (stage === 'lookup') {
+      h.fake.failNext('getRecord', retryFailure);
+    } else {
+      h.fake.erase(id);
+      h.fake.failNext('countRecords', retryFailure);
+    }
+    await h.controller.retry();
+
+    expect(h.store.state).toMatchObject({
+      pendingError: { error: retryFailure, retry: { kind: 'relocate', candidate: 4 } },
+      busy: null, loadSeq, relocationPending: true, position: null, record: { globalRecordId: id },
+    });
+    expect(h.store.state.pendingError?.error).toBe(retryFailure);
+
+    await h.controller.retry();
+    expect(h.store.state).toMatchObject({
+      pendingError: null, busy: null, relocationPending: false, position: 3,
+      count: stage === 'lookup' ? 4 : 3, record: { globalRecordId: stage === 'lookup' ? id : idOf(50) },
+    });
+  });
+
+  it('shows an unexpected relocation Retry failure without leaving the old connection banner', async () => {
+    await h.controller.mount();
+    h.fake.failNext('countRecords', networkFailure());
+    await h.controller.setIncludeDeleted(true);
+    vi.spyOn(h.fake, 'countRecords').mockRejectedValueOnce(new Error('Unexpected read failure'));
+
+    await h.controller.retry();
+
+    expect(h.store.state).toMatchObject({ pendingError: null, notice: 'An unexpected error occurred.', busy: null });
+  });
+
+  it.each(['lookup', 'vanished-record recovery'])('preserves the Retry already shown when background %s fails', async (stage) => {
+    h = await mounted({ includeDeleted: true, initialPosition: 4 });
+    h.store.dispatch({ type: 'requestFailed', error: networkFailure(), retry: { kind: 'loadAt', position: 2 } });
+    const pending = h.store.state.pendingError;
+    const failure = problem(503, 'database_unavailable');
+    if (stage === 'lookup') {
+      h.fake.failNext('getRecord', failure);
+    } else {
+      h.fake.erase(idOf(40));
+      h.fake.failNext('countRecords', failure);
+    }
+
+    await h.controller.setIncludeDeleted(false);
+
+    expect(h.store.state.pendingError).toBe(pending);
+    expect(h.store.state).toMatchObject({ busy: null, position: null, record: { globalRecordId: idOf(40) } });
+  });
+
+  it.each([
+    { label: 'active set', includeDeleted: false, oldPosition: 5, gone: 50, next: 40, position: 3, count: 3 },
+    { label: 'inclusive set', includeDeleted: true, oldPosition: 4, gone: 50, next: 40, position: 4, count: 4 },
+    { label: 'inclusive set without a candidate', includeDeleted: true, oldPosition: null, gone: 30, next: 40, position: 3, count: 4 },
+    { label: 'now-empty set', includeDeleted: true, oldPosition: 1, gone: 10, next: null, position: 'new', count: 0 },
+  ])('recovers near the prior ordinal in the $label when the shown row vanishes', async ({
+    includeDeleted, oldPosition, gone, next, position, count,
+  }) => {
+    h = await mounted({
+      rows: count === 0 ? [SAMPLE_ROWS[0]] : SAMPLE_ROWS, includeDeleted: !includeDeleted, initialPosition: oldPosition ?? 1,
+    });
+    if (oldPosition === null) {
+      await h.controller.open(idOf(gone));
+      expect(h.store.state.position).toBeNull();
+    }
+    h.fake.erase(idOf(gone));
+    const mark = h.fake.calls.length;
+
+    await h.controller.setIncludeDeleted(includeDeleted);
+
+    expect(callsSince(h.fake, mark).slice(count === 0 ? -2 : -3)).toEqual([
+      call('getRecord', VIEW_ID, idOf(gone)), call('countRecords', VIEW_ID, includeDeleted),
+      ...(count === 0 ? [] : [call('getRecordAt', VIEW_ID, position, includeDeleted)]),
+    ]);
+    expect(h.store.state).toMatchObject({
+      position, count, relocationPending: false, notice: 'This record no longer exists', record: next === null ? null : { uniqueKey: next },
+    });
+  });
+
+  it.each([
+    { timing: 'before an active lookup', includeDeleted: false, lateEdit: false, empty: false, count: 3 },
+    { timing: 'before an inclusive lookup', includeDeleted: true, lateEdit: false, empty: false, count: 4 },
+    { timing: 'before a lookup in a now-empty set', includeDeleted: true, lateEdit: false, empty: true, count: 0 },
+    { timing: 'during the recovery load', includeDeleted: false, lateEdit: true, empty: false, count: 3 },
+  ])('keeps the vanished row and an edit made $timing', async ({ includeDeleted, lateEdit, empty, count }) => {
+    h = await mounted({
+      rows: empty ? [SAMPLE_ROWS[4]] : SAMPLE_ROWS,
+      includeDeleted: !includeDeleted,
+      initialPosition: empty ? 1 : includeDeleted ? 4 : 5,
+    });
+    const { record, loadSeq } = h.store.state;
+    let edited: RecordSessionState | undefined;
+    const edit = () => {
+      h.controller.edit('Name', 'Kept');
+      h.store.dispatch({ type: 'localValidationFailed', errors: { Name: ['Check the name.'] } });
+      edited = h.store.state;
+    };
+    if (lateEdit) {
+      h.fake.afterNext('getRecordAt', edit);
+    } else {
+      edit();
+    }
+    h.fake.erase(idOf(50));
+    const mark = h.fake.calls.length;
+
+    await h.controller.setIncludeDeleted(includeDeleted);
+
+    const state = h.store.state;
+    expect(edited).toBeDefined();
+    expect(state).toMatchObject({ position: null, count, busy: null, relocationPending: false, loadSeq, notice: 'This record no longer exists' });
+    expect(state.record).toBe(record);
+    expect(state.drafts).toBe(edited?.drafts);
+    expect(state.dirty).toBe(edited?.dirty);
+    expect(state.fieldErrors).toBe(edited?.fieldErrors);
+    expect(canSave(state)).toBe(true);
+    const reads = callsSince(h.fake, mark);
+    expect(reads.at(lateEdit ? -2 : -1)).toEqual(call('countRecords', VIEW_ID, includeDeleted));
+    expect(reads.filter(({ method }) => method === 'getRecordAt')).toEqual([
+      ...(includeDeleted && !empty ? [call('getRecordAt', VIEW_ID, 4, true)] : []),
+      ...(lateEdit ? [call('getRecordAt', VIEW_ID, 3, false)] : []),
+    ]);
+  });
+
+  it('shows the position-changed notice if inclusive relocation cannot verify the row', async () => {
+    h = await mounted({ initialPosition: 3 });
+    h.fake.afterNext('getRecord', () => h.fake.hide(idOf(40)));
+    const before = h.store.state;
+
+    await h.controller.setIncludeDeleted(true);
+
+    expect(positionText(h.store.state)).toBe('\u2013 of 4');
+    expect(h.store.state).toMatchObject({
+      relocationPending: false, notice: "This record's position changed; open it from Records to see its place.",
+      loadSeq: before.loadSeq, record: { uniqueKey: 40 },
+    });
+  });
+
+  it('keeps a New draft and retries just the count when its toggle refresh fails', async () => {
+    await h.controller.mount();
+    h.controller.newRecord();
+    h.controller.edit('Name', 'Draft');
+    h.fake.failNext('countRecords', networkFailure());
+    const mark = h.fake.calls.length;
+
+    await h.controller.setIncludeDeleted(true);
+    expect(h.store.state.pendingError?.retry).toEqual({ kind: 'count' });
+    await h.controller.retry();
+
+    expect(callsSince(h.fake, mark)).toEqual([call('countRecords', VIEW_ID, true), call('countRecords', VIEW_ID, true)]);
+    expect(h.store.state).toMatchObject({ position: 'new', count: 5, pendingError: null, busy: null, drafts: { Name: 'Draft' } });
   });
 
   it('locates a record by id over the active set without deleted records', async () => {
@@ -968,7 +1416,7 @@ describe('deleting a record', () => {
     await deleting;
 
     expect(h.store.state).toMatchObject({
-      includeDeleted: true, position: null, count: 5, busy: null,
+      includeDeleted: true, position: 4, count: 5, busy: null,
       record: { uniqueKey: 40, recStatus: 1 }, pendingError: { error: failure, retry: { kind: 'delete', id: idOf(40) } },
     });
     expect(h.fake.callsOf('deleteRecord')).toHaveLength(1);
@@ -1160,11 +1608,17 @@ describe('retrying a post-write read', () => {
     expect(h.store.state).toMatchObject({ position: null, count: 3, record: { globalRecordId: idOf(40), recStatus: 0 } });
     expect(callsSince(h.fake, mark)).toEqual([call('deleteRecord', VIEW_ID, idOf(40)), ...failedReads]);
 
+    const inclusiveReads = [
+      call('getRecord', VIEW_ID, idOf(40)),
+      call('countRecords', VIEW_ID, true),
+      call('getRecordAt', VIEW_ID, 3, true),
+      call('getRecordAt', VIEW_ID, 4, true),
+    ];
     const retryMark = h.fake.calls.length;
     if (timing === 'before') {
       await h.controller.setIncludeDeleted(true);
-      expect(callsSince(h.fake, retryMark)).toEqual([call('countRecords', VIEW_ID, true)]);
-      expect(h.store.state).toMatchObject({ position: null, count: 5, busy: null });
+      expect(callsSince(h.fake, retryMark)).toEqual(inclusiveReads);
+      expect(h.store.state).toMatchObject({ position: 4, count: 5, busy: null });
       expect(h.store.state.pendingError).toBe(pending);
       await h.controller.retry();
     } else {
@@ -1182,11 +1636,8 @@ describe('retrying a post-write read', () => {
     expect(canSave(state)).toBe(false);
     expect(canDelete(state)).toBe(false);
     expect(callsSince(h.fake, retryMark)).toEqual([
-      call('countRecords', VIEW_ID, timing === 'before'),
-      call('getRecord', VIEW_ID, idOf(40)),
-      call('countRecords', VIEW_ID, true),
-      call('getRecordAt', VIEW_ID, 3, true),
-      call('getRecordAt', VIEW_ID, 4, true),
+      ...(timing === 'before' ? inclusiveReads : [call('countRecords', VIEW_ID, false)]),
+      ...inclusiveReads,
     ]);
     expect(writesOf(h.fake)).toEqual([call('deleteRecord', VIEW_ID, idOf(40))]);
   });
@@ -1216,8 +1667,8 @@ describe('retrying a post-write read', () => {
     const retryMark = h.fake.calls.length;
     if (timing === 'before') {
       await h.controller.setIncludeDeleted(false);
-      expect(callsSince(h.fake, retryMark)).toEqual([call('countRecords', VIEW_ID, false)]);
-      expect(h.store.state).toMatchObject({ position: null, count: 5, busy: null });
+      expect(callsSince(h.fake, retryMark)).toEqual([call('getRecord', VIEW_ID, idOf(60))]);
+      expect(h.store.state).toMatchObject({ position: 5, count: 5, busy: null });
       expect(h.store.state.pendingError).toBe(pending);
       await h.controller.retry();
     } else {
@@ -1236,7 +1687,7 @@ describe('retrying a post-write read', () => {
     });
     expect(callsSince(h.fake, retryMark)).toEqual([
       ...(timing === 'before'
-        ? [call('countRecords', VIEW_ID, false)]
+        ? [call('getRecord', VIEW_ID, idOf(60))]
         : [call('countRecords', VIEW_ID, true), call('getRecordAt', VIEW_ID, 6, true)]),
       call('getRecord', VIEW_ID, idOf(60)),
     ]);
@@ -1359,7 +1810,7 @@ describe('saving a record', () => {
       await saving;
 
       expect(h.store.state).toMatchObject({
-        includeDeleted: true, position: null, count: 5, busy: null,
+        includeDeleted: true, position: 4, count: 5, busy: null,
         record: { uniqueKey: 40 }, drafts: { Name: 'Kept' }, dirty: new Set(['Name']),
       });
       expect(isRecordReadOnly(h.store.state)).toBe(deleted);
@@ -1462,14 +1913,29 @@ describe('saving a record', () => {
     expect(positionText(state)).toBe('[1] of 4');
   });
 
-  it('turns the record read-only and keeps the drafts when a PUT finds it deleted', async () => {
-    const h = await mounted();
+  it.each<[boolean, string]>([
+    [false, '\u2013 of 3'],
+    [true, '[1] of 6'],
+  ])('refreshes the selected count and keeps the record read-only after a PUT conflict (includeDeleted=%s)', async (
+    includeDeleted, expectedPosition,
+  ) => {
+    const h = await mounted({ includeDeleted });
     h.controller.edit('Name', 'Bea');
-    h.fake.failNext('updateRecord', problem(409, 'record_deleted'));
+    h.fake.setStatus(idOf(10), 0);
+    if (includeDeleted) {
+      // A soft delete does not change the inclusive count; another writer adds a row.
+      h.fake.addRow({ Name: 'Extra' });
+    }
+    const mark = h.fake.calls.length;
 
     await h.controller.save();
 
     const state = h.store.state;
+    expect(callsSince(h.fake, mark)).toEqual([
+      call('updateRecord', VIEW_ID, idOf(10), { values: { Name: 'Bea' } }),
+      call('countRecords', VIEW_ID, includeDeleted),
+    ]);
+    expect(positionText(state)).toBe(expectedPosition);
     expect(isRecordReadOnly(state)).toBe(true);
     expect(canSave(state)).toBe(false);
     expect(canDelete(state)).toBe(false);
@@ -1985,7 +2451,122 @@ const ACTIVE_RECORD = dto(SAMPLE_ROWS[0], 1, 4);
 const NEXT_RECORD = dto(SAMPLE_ROWS[1], 2, 4);
 const DELETED_RECORD = dto(SAMPLE_ROWS[2], 3, 5);
 
+describe('checking a field on blur', () => {
+  it('reports the latest dirty draft without a request and clears the error on the next edit', async () => {
+    const h = await mounted();
+    const mark = h.fake.calls.length;
+    h.controller.edit('Age', '121');
+    expect(h.store.state.fieldErrors).toEqual({});
+
+    h.controller.checkField('Age');
+
+    expect(h.store.state.fieldErrors).toEqual({
+      Age: ['Value is not in the given range. Minimum Range: 0  Maximum Range: 120'],
+    });
+    h.controller.edit('Age', '120');
+    expect(h.store.state.fieldErrors).toEqual({});
+    expect(callsSince(h.fake, mark)).toEqual([]);
+  });
+
+  it.each([
+    { operation: 'PUT', includeDeleted: false, method: 'updateRecord', position: 1 },
+    { operation: 'POST with relocation', includeDeleted: true, method: 'createRecord', position: 6 },
+  ] as const)('keeps feedback for a newer draft after $operation succeeds', async ({ includeDeleted, method, position }) => {
+    const h = await mounted({ includeDeleted });
+    const held = deferred<undefined>();
+    const holdResponse = async (response: Promise<RecordDto>) => {
+      const record = await response;
+      await held.promise;
+      return record;
+    };
+    if (method === 'createRecord') {
+      const create = h.fake.createRecord;
+      vi.spyOn(h.fake, method).mockImplementationOnce((...args) => holdResponse(create(...args)));
+      h.controller.newRecord();
+    } else {
+      const update = h.fake.updateRecord;
+      vi.spyOn(h.fake, method).mockImplementationOnce((...args) => holdResponse(update(...args)));
+    }
+    h.controller.edit('Name', 'Bea');
+    h.controller.edit('Age', '35');
+    const saving = h.controller.save();
+    await waitFor(() => expect(h.fake.callsOf(method)).toHaveLength(1));
+    expect(h.store.state.busy).toBe('saving');
+
+    h.controller.edit('Age', '121');
+    h.controller.checkField('Age');
+    const errors = { Age: ['Value is not in the given range. Minimum Range: 0  Maximum Range: 120'] };
+    expect(h.store.state.fieldErrors).toEqual(errors);
+    // Seed feedback for a saved field to check that only retained drafts keep their errors.
+    h.store.dispatch({ type: 'fieldChecked', field: 'Name', messages: ['Check the name.'] });
+    expect(h.store.state.fieldErrors.Name).toEqual(['Check the name.']);
+
+    held.resolve(undefined);
+    await saving;
+
+    expect(h.store.state).toMatchObject({
+      position, busy: null, formError: null,
+      record: { values: { Name: 'Bea', Age: 35 } },
+      drafts: { Name: 'Bea', Age: '121' },
+      dirty: new Set(['Age']),
+    });
+    expect(h.store.state.fieldErrors).toEqual(errors);
+  });
+
+  const invalidDrafts = { ...ACTIVE_RECORD.values, Age: '121', Code: 121 };
+  it.each<{ reason: string; field: string; overrides: Partial<RecordSessionState> }>([
+    { reason: 'an untouched invalid draft', field: 'Age', overrides: { dirty: new Set() } },
+    {
+      reason: 'an untouched field with a server error', field: 'Age',
+      overrides: { dirty: new Set(), fieldErrors: { Age: ['Rejected by the server.'] } },
+    },
+    { reason: 'a read-only field', field: 'Code', overrides: {} },
+    { reason: 'a loaded deleted record', field: 'Age', overrides: { record: DELETED_RECORD } },
+    { reason: 'a deleted conflict', field: 'Age', overrides: { deletedConflict: true } },
+    { reason: 'a non-data field', field: 'Heading', overrides: {} },
+    { reason: 'a passing draft', field: 'Age', overrides: { drafts: { ...invalidDrafts, Age: '120' } } },
+  ])('does not dispatch feedback for $reason', ({ field, overrides }) => {
+    const initial = {
+      ...loadedState(ACTIVE_RECORD),
+      drafts: invalidDrafts,
+      dirty: new Set([field]),
+      ...overrides,
+    };
+    const store = makeStore(initial);
+    const dispatch = vi.spyOn(store, 'dispatch');
+    const controller = createSessionController(createFakeStore(SAMPLE_ROWS), store);
+
+    controller.checkField(field);
+
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(store.state).toBe(initial);
+  });
+});
+
 describe('recordSessionReducer', () => {
+  it('copies blur messages for only the checked field, preserving other feedback', () => {
+    const state = {
+      ...loadedState(ACTIVE_RECORD),
+      fieldErrors: { Name: ['Check the name.'], Age: ['Previous age error.'] },
+      formError: 'Review the form.',
+    };
+    const messages = ['Check the age.'];
+
+    const checked = recordSessionReducer(state, { type: 'fieldChecked', field: 'Age', messages });
+
+    expect(checked.fieldErrors).toEqual({ Name: ['Check the name.'], Age: ['Check the age.'] });
+    expect(checked.fieldErrors.Age).not.toBe(messages);
+    expect(checked.formError).toBe(state.formError);
+    expect(state.fieldErrors.Age).toEqual(['Previous age error.']);
+  });
+
+  it.each([
+    { reason: 'the name is not a draft key', state: loadedState(ACTIVE_RECORD), field: 'toString' },
+    { reason: 'the record is deleted', state: loadedState(DELETED_RECORD), field: 'Age' },
+    { reason: 'a save found the record deleted', state: { ...loadedState(ACTIVE_RECORD), deletedConflict: true }, field: 'Age' },
+  ])('ignores blur feedback when $reason', ({ state, field }) => {
+    expect(recordSessionReducer(state, { type: 'fieldChecked', field, messages: ['Invalid.'] })).toBe(state);
+  });
   it.each<[string, 'count' | 'checkSave', number, 'clear' | 'keep' | 'ignore']>([
     ['clears a count failure on current success', 'count', 2, 'clear'],
     ['preserves an uncertain save check failure on current count success', 'checkSave', 2, 'keep'],

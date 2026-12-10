@@ -36,6 +36,7 @@ export type RecordSessionActions = {
   readonly goTo: (text: string) => void;
   readonly newRecord: () => void;
   readonly edit: (field: string, draft: FieldDraft) => void;
+  readonly checkField: (name: string) => void;
   readonly save: (expectedLoadSeq?: number) => Promise<void>;
   /** Soft-deletes the shown record; the screen asks for confirmation first. */
   readonly remove: () => Promise<void>;
@@ -73,6 +74,9 @@ function bindActions(controller: SessionController): RecordSessionActions {
     },
     edit: (field, draft) => {
       controller.edit(field, draft);
+    },
+    checkField: (name) => {
+      controller.checkField(name);
     },
     save: (expectedLoadSeq) => controller.save(expectedLoadSeq),
     remove: () => controller.remove(),

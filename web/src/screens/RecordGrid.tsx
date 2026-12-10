@@ -1,9 +1,10 @@
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ChangeEvent, FormEvent } from 'react';
 import { ApiError, api } from '../api/client';
 import type { FieldDef, FormDefinition, ListResponse, RecordSummary, Scalar } from '../api/contract';
 import { ConnectionBanner } from '../components/ConnectionBanner';
 import { Notice } from '../components/Notice';
+import { isBlankQuery } from '../state/recordSession';
 import { promptOf } from '../validation/messages';
 
 export type RecordGridProps = {
@@ -92,6 +93,7 @@ export function RecordGrid({ definition, includeDeleted, onIncludeDeletedChange,
   const [failure, setFailure] = useState<{ viewId: number; query: ListQuery; includeDeleted: boolean; error: unknown } | null>(null);
   const [loading, setLoading] = useState(true);
   const debounce = useRef<number | null>(null);
+  const tableScroll = useRef<HTMLDivElement>(null);
 
   const fieldsByName = useMemo(() => {
     const fields = new Map<string, FieldDef>();
@@ -110,9 +112,9 @@ export function RecordGrid({ definition, includeDeleted, onIncludeDeletedChange,
     const { signal } = controller;
     setLoading(true);
     const { q, page } = query;
-    // A blank q applies no filter and is not sent; any other q is sent as typed, untrimmed.
+    // Omit q only when the API considers it blank; otherwise send it as typed.
     void api
-      .listRecords(viewId, { q: q.trim() === '' ? undefined : q, includeDeleted, page, pageSize: PAGE_SIZE }, { signal })
+      .listRecords(viewId, { q: isBlankQuery(q) ? undefined : q, includeDeleted, page, pageSize: PAGE_SIZE }, { signal })
       .then(
         (response) => {
           if (signal.aborted) {
@@ -176,6 +178,13 @@ export function RecordGrid({ definition, includeDeleted, onIncludeDeletedChange,
   };
 
   const shown = loaded !== null && loaded.viewId === viewId && loaded.includeDeleted === includeDeleted ? loaded : null;
+  // Start at the first row when a response is shown, not while the previous rows are still visible.
+  useLayoutEffect(() => {
+    if (shown !== null && tableScroll.current !== null) {
+      tableScroll.current.scrollTop = 0;
+    }
+  }, [shown]);
+
   const response = shown === null ? null : shown.response;
   const items = response === null ? [] : response.items;
   const pageCount = response === null ? 1 : Math.max(1, Math.ceil(response.total / Math.max(1, response.pageSize)));
@@ -185,7 +194,7 @@ export function RecordGrid({ definition, includeDeleted, onIncludeDeletedChange,
   const queryErrorIds = queryMessages.map((_, index) => `${queryErrorId}-${String(index)}`);
   const pending = loading || (shown === null && failureView === null);
   // Only an unfiltered page in the selected set supplies an ordinal; under a q filter the session locates it.
-  const ordinalsKnown = shown !== null && shown.q.trim() === '';
+  const ordinalsKnown = shown !== null && isBlankQuery(shown.q);
 
   const candidateFor = (index: number): number | null =>
     response !== null && ordinalsKnown ? (response.page - 1) * response.pageSize + index + 1 : null;
@@ -234,7 +243,7 @@ export function RecordGrid({ definition, includeDeleted, onIncludeDeletedChange,
       ) : null}
       {failureView?.kind === 'notice' ? <Notice tone="error" message={failureView.message} /> : null}
       {pending ? <p role="status">Loading records…</p> : null}
-      <div className="table-scroll">
+      <div className="table-scroll" ref={tableScroll}>
         <table className="record-grid" aria-busy={pending}>
           <caption className="visually-hidden">{`${definition.name} records`}</caption>
           <thead>
