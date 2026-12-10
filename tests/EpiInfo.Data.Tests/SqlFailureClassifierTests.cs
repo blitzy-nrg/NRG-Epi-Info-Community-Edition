@@ -2,6 +2,7 @@ using System.Data.Common;
 using System.Globalization;
 using EpiInfo.Data.Sql;
 using EpiInfo.Domain.Exceptions;
+using Microsoft.Data.SqlClient;
 using Xunit;
 
 namespace EpiInfo.Data.Tests;
@@ -9,13 +10,13 @@ namespace EpiInfo.Data.Tests;
 /// <summary>
 /// Database-free tests of the store's one failure rule: which failures become
 /// <see cref="DataStoreUnavailableException"/> (503) and which propagate unchanged (500). They cover the error
-/// numbers and classes, a refused connection on a closed loopback port, a missing connection string, an
-/// open-time configuration error and entry cancellation. They also cover the session's connection policy and
-/// transaction workers.
+/// numbers and classes, a refused connection on a closed loopback port and its error facts, a missing connection
+/// string, an open-time configuration error and entry cancellation. They also cover the session's connection policy
+/// and transaction workers.
 /// </summary>
 /// <remarks>
 /// No test reads, asserts on or prints the text of a provider exception, which can quote statement text,
-/// object names or values: failures are judged by type, number and class only.
+/// object names or values: provider failures are judged by type, identity, number and class only.
 /// </remarks>
 public sealed class SqlFailureClassifierTests
 {
@@ -116,13 +117,33 @@ public sealed class SqlFailureClassifierTests
     [Fact(Timeout = 60000)]
     public async Task PingAsync_on_a_closed_loopback_port_is_unavailable_with_a_fixed_message()
     {
-        var store = new SqlServerDataStore(new DataStoreOptions { ConnectionString = ClosedPortConnectionString() });
+        var connectionString = ClosedPortConnectionString();
+        var store = new SqlServerDataStore(new DataStoreOptions { ConnectionString = connectionString });
 
         var unavailable = await CaptureAsync<DataStoreUnavailableException>(() => store.PingAsync(CancellationToken.None));
 
         Assert.False(unavailable.OutcomeUnknown);
-        Assert.IsAssignableFrom<DbException>(unavailable.InnerException);
-        AssertHoldsNoConnectionText(unavailable.Message, "127.0.0.1", "Server=", "probe");
+        Assert.IsType<SqlException>(unavailable.InnerException);
+        AssertHoldsNoConnectionText(unavailable.Message, connectionString, "127.0.0.1", "Server=", "probe");
+    }
+
+    [Fact(Timeout = 60000)]
+    public async Task A_refused_open_is_classified_and_its_sql_error_facts_are_preserved()
+    {
+        await using var connection = new SqlConnection(ClosedPortConnectionString());
+
+        var refused = await CaptureAsync<SqlException>(() => connection.OpenAsync(CancellationToken.None));
+        var expectedFacts = new SqlErrorFacts(refused.Number, refused.Class);
+
+        Assert.True(SqlFailureClassifier.IsUnavailable(refused.Number, refused.Class, duringOpen: true));
+        var unavailable = Assert.IsType<DataStoreUnavailableException>(SqlFailureClassifier.Classify(refused, duringOpen: true));
+        Assert.True(ReferenceEquals(refused, unavailable.InnerException),
+            "The classified failure does not preserve the original cause.");
+        Assert.False(unavailable.OutcomeUnknown);
+
+        var wrapped = new InvalidOperationException(null, new InvalidOperationException(null, refused));
+        Assert.Equal(expectedFacts, SqlErrorFacts.FromException(refused));
+        Assert.Equal(expectedFacts, SqlErrorFacts.FromException(wrapped));
     }
 
     [Fact]

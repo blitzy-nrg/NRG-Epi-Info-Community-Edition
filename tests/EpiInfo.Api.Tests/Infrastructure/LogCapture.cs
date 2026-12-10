@@ -79,8 +79,8 @@ public sealed class LogCapture : ILoggerProvider
     }
 
     /// <summary>
-    /// Joins every entry's category, message, state values and exception text with newlines, for leak checks
-    /// such as <c>Assert.DoesNotContain(sentinel, capture.AllText())</c>.
+    /// Joins every entry's category, message, structured state keys and non-null values, and exception text with
+    /// newlines so leak checks cover property names as well as values.
     /// </summary>
     /// <returns>The text of every captured entry; empty when nothing was captured.</returns>
     public string AllText()
@@ -90,6 +90,7 @@ public sealed class LogCapture : ILoggerProvider
         {
             parts.Add(entry.Category);
             parts.Add(entry.Message);
+            parts.AddRange(entry.State.Keys);
             parts.AddRange(entry.State.Values.OfType<string>());
             if (entry.ExceptionText is not null)
             {

@@ -6,14 +6,10 @@ using System.Text.Json;
 using EpiInfo.Api.Errors;
 using EpiInfo.Api.Hosting;
 using EpiInfo.Api.Tests.Infrastructure;
-using EpiInfo.Data;
-using EpiInfo.Data.Sql;
 using EpiInfo.Domain;
-using EpiInfo.Domain.Exceptions;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Http;
-using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -353,24 +349,37 @@ public sealed class SecurityTests
         AssertNoCorsHeaders(response);
     }
 
-    [Fact]
-    public async Task A_preflight_request_is_answered_without_cors_headers()
+    [Theory]
+    [InlineData("POST")]
+    [InlineData("PUT")]
+    [InlineData("DELETE")]
+    public async Task A_write_preflight_is_answered_without_cors_headers_or_writing(string requestMethod)
     {
-        await using var host = await ApiHost.StartAsync(new ApiHostOptions { DataStore = new FakeDataStore() });
+        var store = new FakeDataStore(FakeForms.WithRecords());
+        var recordsBefore = store.Records(FakeForms.RecordsViewId);
+        var snapshotBefore = JsonSerializer.Serialize(recordsBefore);
+        var recordsPath = $"{FormsPath}/{FakeForms.RecordsViewId}/records";
+        var path = requestMethod == HttpMethod.Post.Method
+            ? recordsPath
+            : $"{recordsPath}/{Uri.EscapeDataString(recordsBefore.First(record => record.RecStatus == 1).GlobalRecordId)}";
+        await using var host = await ApiHost.StartAsync(new ApiHostOptions { DataStore = store });
 
         using var response = await ContractHttp.SendAsync(
             host.Client,
             HttpMethod.Options,
-            FormsPath,
+            path,
             headers:
             [
                 KeyValuePair.Create("Origin", CrossOrigin),
-                KeyValuePair.Create("Access-Control-Request-Method", "POST"),
+                KeyValuePair.Create("Access-Control-Request-Method", requestMethod),
                 KeyValuePair.Create("Access-Control-Request-Headers", "content-type"),
             ]);
 
-        // Whatever the status, a browser refuses the cross-origin call without an Access-Control-Allow-* header.
+        // Check CORS first; 405 also confirms that routing recognized the path but did not handle OPTIONS.
         AssertNoCorsHeaders(response);
+        Assert.Equal(HttpStatusCode.MethodNotAllowed, response.StatusCode);
+        Assert.Empty(store.WriteCalls);
+        Assert.Equal(snapshotBefore, JsonSerializer.Serialize(store.Records(FakeForms.RecordsViewId)));
     }
 
     private static void AssertNoCorsHeaders(HttpResponseMessage response)
@@ -384,6 +393,77 @@ public sealed class SecurityTests
     }
 
     // ---------------------------------------------------------------- redaction: no credential, SQL text or value leaks
+
+    /// <summary>Proves the leak scan sees structured property names as well as every other part it checks.</summary>
+    [Fact]
+    public void The_leak_scan_reads_every_textual_part_of_a_captured_log_entry()
+    {
+        var category = $"category-{Guid.NewGuid():N}";
+        var message = $"message-{Guid.NewGuid():N}";
+        var key = $"key-{Guid.NewGuid():N}";
+        var value = $"value-{Guid.NewGuid():N}";
+        var exceptionMessage = $"exception-{Guid.NewGuid():N}";
+        var capture = new LogCapture();
+        using var factory = LoggerFactory.Create(builder => builder.SetMinimumLevel(LogLevel.Debug).AddProvider(capture));
+        KeyValuePair<string, object?>[] state = [new(key, value)];
+
+        // The formatter does not use the state, so a key or value can only be found in the structured state.
+        factory.CreateLogger(category).Log(LogLevel.Debug, default, state,
+            new InvalidOperationException(exceptionMessage), (_, _) => message);
+
+        var text = capture.AllText();
+        Assert.True(text.Contains(category, StringComparison.Ordinal), "The leak scan missed the category.");
+        Assert.True(text.Contains(message, StringComparison.Ordinal), "The leak scan missed the formatted message.");
+        Assert.True(text.Contains(key, StringComparison.Ordinal), "The leak scan missed the structured state key.");
+        Assert.True(text.Contains(value, StringComparison.Ordinal), "The leak scan missed the structured state value.");
+        Assert.True(text.Contains(exceptionMessage, StringComparison.Ordinal), "The leak scan missed the exception text.");
+    }
+
+    /// <summary>Proves a leak is reported without disclosing it even when the problem status is wrong.</summary>
+    [Theory]
+    [InlineData(false, false, "Response 1 contains the field-value sentinel.")]
+    [InlineData(true, false, "The captured log contains the field-value sentinel.")]
+    [InlineData(false, true, "Response 1 contains the leaked SQL fragment.")]
+    public async Task The_leak_probe_reports_leaks_before_a_problem_shape_failure(
+        bool leakInLog, bool escapedSql, string expectedMessagePrefix)
+    {
+        var probe = new LeakProbe();
+        if (leakInLog)
+        {
+            KeyValuePair<string, object?>[] state = [new(probe.Sentinel, null)];
+            probe.Logs.CreateLogger(nameof(SecurityTests)).Log(LogLevel.Debug, default, state,
+                exception: null, static (_, _) => "Synthetic log entry.");
+        }
+
+        await using var host = await ApiHost.StartAsync(new ApiHostOptions
+        {
+            DataStore = new FakeDataStore(FakeForms.Typed()),
+            LogCapture = probe.Logs,
+        });
+
+        // An unknown field is echoed as an error key, with the SQL apostrophe escaped; submitted values are not echoed.
+        // Each request returns 400, so an expected 500 would make ProblemAssert report the body.
+        var field = leakInLog ? FakeForms.Amount : escapedSql ? FakeFailures.LeakedSqlPrefix : probe.Sentinel;
+        var value = escapedSql ? "Ordinary value" : probe.Sentinel;
+        var failure = await Record.ExceptionAsync(() => probe.AssertProblemAsync(
+            host,
+            HttpMethod.Post,
+            $"{FormsPath}/{FakeForms.TypedViewId}/records",
+            ValuesBody(field, value),
+            StatusCodes.Status500InternalServerError,
+            ProblemCodes.InternalError));
+
+        Assert.NotNull(failure);
+        Assert.False(failure.Message.Contains(probe.Sentinel, StringComparison.Ordinal),
+            "The probe's failure message contains the field-value sentinel.");
+        Assert.False(failure.Message.Contains(FakeFailures.LeakedSqlPrefix, StringComparison.Ordinal),
+            "The probe's failure message contains the literal SQL fragment.");
+        var escapedPrefix = JsonEncodedText.Encode(FakeFailures.LeakedSqlPrefix).ToString();
+        Assert.False(failure.Message.Contains(escapedPrefix, StringComparison.Ordinal),
+            "The probe's failure message contains the JSON-escaped SQL fragment.");
+        Assert.True(failure.Message.StartsWith(expectedMessagePrefix, StringComparison.Ordinal),
+            "The probe did not report the leak before the problem shape failure.");
+    }
 
     [Theory]
     [InlineData(Production)]
@@ -527,80 +607,6 @@ public sealed class SecurityTests
 
         await host.DisposeAsync();
         probe.AssertNothingLeaked(host.Logs);
-    }
-
-    [Fact(Timeout = 60000)]
-    public async Task PingAsync_preserves_the_provider_exception_as_the_cause()
-    {
-        var marker = Guid.NewGuid().ToString("N");
-        var connectionString = TestDatabase.ClosedPortConnectionString(marker);
-        var store = new SqlServerDataStore(new DataStoreOptions { ConnectionString = connectionString });
-
-        var unavailable = await CaptureAsync<DataStoreUnavailableException>(() => store.PingAsync(CancellationToken.None));
-
-        Assert.IsType<SqlException>(unavailable.InnerException);
-        Assert.False(unavailable.Message.Contains(connectionString, StringComparison.Ordinal),
-            "The classified failure contains the connection string.");
-        Assert.False(unavailable.Message.Contains(marker, StringComparison.Ordinal),
-            "The classified failure contains the credential marker.");
-    }
-
-    [Fact(Timeout = 60000)]
-    public async Task Classify_wraps_a_refused_connection_raised_while_opening()
-    {
-        var marker = Guid.NewGuid().ToString("N");
-        await using var connection = new SqlConnection(TestDatabase.ClosedPortConnectionString(marker));
-
-        var refused = await CaptureAsync<SqlException>(() => connection.OpenAsync(CancellationToken.None));
-
-        // The number itself is platform-dependent, so only the rule's verdict is asserted.
-        Assert.True(SqlFailureClassifier.IsUnavailable(refused.Number, refused.Class, duringOpen: true));
-        var unavailable = Assert.IsType<DataStoreUnavailableException>(SqlFailureClassifier.Classify(refused, duringOpen: true));
-        Assert.True(ReferenceEquals(refused, unavailable.InnerException),
-            "The classified failure does not preserve the original cause.");
-        Assert.False(unavailable.OutcomeUnknown);
-    }
-
-    [Theory(Timeout = 60000)]
-    [InlineData(0)]
-    [InlineData(2)]
-    public async Task Sql_error_facts_capture_the_provider_numbers_at_any_chain_depth(int wrapperCount)
-    {
-        var marker = Guid.NewGuid().ToString("N");
-        await using var connection = new SqlConnection(TestDatabase.ClosedPortConnectionString(marker));
-        var refused = await CaptureAsync<SqlException>(() => connection.OpenAsync(CancellationToken.None));
-        Exception failure = refused;
-        for (var index = 0; index < wrapperCount; index++)
-        {
-            failure = new InvalidOperationException(null, failure);
-        }
-
-        Assert.Equal(new SqlErrorFacts(refused.Number, refused.Class), SqlErrorFacts.FromException(failure));
-    }
-
-    // An unexpected outcome fails with type names only, even when provider text arrives wrapped.
-    private static async Task<T> CaptureAsync<T>(Func<Task> call)
-        where T : Exception
-    {
-        Exception? raised = null;
-        try
-        {
-            await call();
-        }
-        catch (Exception ex)
-        {
-            raised = ex;
-        }
-
-        if (raised is T expected && raised.GetType() == typeof(T))
-        {
-            return expected;
-        }
-
-        Assert.Fail(raised is null
-            ? $"Expected {typeof(T).FullName}, but the call completed."
-            : $"Expected {typeof(T).FullName}, but {raised.GetType().FullName} was thrown.");
-        throw new System.Diagnostics.UnreachableException();
     }
 
     // A failure entry proves the failure path wrote to the capture, so the leak check reads real entries.
@@ -805,7 +811,10 @@ public sealed class SecurityTests
 
         public LogCapture Logs { get; } = new();
 
-        /// <summary>Sends one request, asserts its problem body and keeps the whole response as text.</summary>
+        /// <summary>
+        /// Sends one request and checks the raw response, decoded JSON property names and string values, and captured
+        /// log with value-free assertions before checking the problem shape.
+        /// </summary>
         public async Task<JsonElement> AssertProblemAsync(
             ApiHost host,
             HttpMethod method,
@@ -817,7 +826,12 @@ public sealed class SecurityTests
             using var response = await ContractHttp.SendAsync(
                 host.Client, method, path, body is null ? null : ContractHttp.Json(body));
 
-            responses.Add(await TextOfAsync(response));
+            var text = await TextOfAsync(response);
+            responses.Add(text);
+            var forbidden = Forbidden();
+            AssertAbsent(forbidden, text, $"Response {responses.Count}");
+            AssertAbsent(forbidden, Logs.AllText(), "The captured log");
+
             return await ProblemAssert.AssertProblemAsync(response, status, code);
         }
 
@@ -862,7 +876,7 @@ public sealed class SecurityTests
             }
         }
 
-        // The status line, every response and content header as "name: value", and the body.
+        // Keep the status line, headers and raw body, then add decoded JSON property names and string values.
         private static async Task<string> TextOfAsync(HttpResponseMessage response)
         {
             var text = new StringBuilder();
@@ -875,8 +889,45 @@ public sealed class SecurityTests
                 text.Append(name).Append(": ").Append(value).Append('\n');
             }
 
-            text.Append('\n').Append(await response.Content.ReadAsStringAsync());
+            var body = await response.Content.ReadAsStringAsync();
+            text.Append('\n').Append(body);
+            try
+            {
+                using var document = JsonDocument.Parse(body);
+                text.Append('\n');
+                AppendJsonText(text, document.RootElement);
+            }
+            catch (JsonException)
+            {
+                // Empty or non-JSON bodies are still scanned as raw text.
+            }
+
             return text.ToString();
+        }
+
+        private static void AppendJsonText(StringBuilder text, JsonElement element)
+        {
+            switch (element.ValueKind)
+            {
+                case JsonValueKind.Object:
+                    foreach (var property in element.EnumerateObject())
+                    {
+                        text.Append(property.Name).Append('\n');
+                        AppendJsonText(text, property.Value);
+                    }
+
+                    break;
+                case JsonValueKind.Array:
+                    foreach (var item in element.EnumerateArray())
+                    {
+                        AppendJsonText(text, item);
+                    }
+
+                    break;
+                case JsonValueKind.String:
+                    text.Append(element.GetString()).Append('\n');
+                    break;
+            }
         }
     }
 }

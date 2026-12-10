@@ -24,12 +24,15 @@ namespace EpiInfo.Api.Tests.Infrastructure;
 /// their stored names. <c>GetFormAsync</c> returns the store's read-only snapshot with an empty
 /// <see cref="FormDefinition.UnsupportedCheckCode"/>.
 /// </param>
-/// <param name="Program">The check-code program <c>GetCheckCodeAsync</c> returns, or null for none.</param>
+/// <param name="Program">
+/// The raw check-code text. <c>GetCheckCodeAsync</c> returns it unchanged unless it is null, empty or
+/// whitespace-only, in which case it returns null.
+/// </param>
 /// <param name="Records">The records the store starts with, in <c>UniqueKey</c> order (keys 1, 2, 3, ...).</param>
 public sealed record FakeForm(FormDefinition Definition, string? Program, IReadOnlyList<FakeRecordSeed> Records)
 {
     /// <summary>Returns a copy of this form with another check-code program.</summary>
-    /// <param name="program">The program text, or null for none.</param>
+    /// <param name="program">The raw program text to store.</param>
     /// <returns>The copy; the definition and the seeded records are shared.</returns>
     public FakeForm WithProgram(string? program) => this with { Program = program };
 }
@@ -379,9 +382,10 @@ public sealed record FakeCall(
 /// <see cref="FormNotFoundException"/>; records are ordered by <c>UniqueKey</c>; a record's position and count
 /// are over the active records when it is active and over every record when it is deleted; absent records give
 /// null or false; an update of a deleted record throws <see cref="RecordDeletedException"/> and writes nothing;
-/// deleting a deleted record writes nothing and returns true. Search applies the shared parser's typed predicates
-/// in memory. The list's <c>q</c> filter matches substrings of the grid values' SQL text forms. Both use ordinal
-/// case-insensitive text matching rather than database collation, which integration tests exercise against SQL Server.
+/// deleting a deleted record writes nothing and returns true. Search rejects an empty criteria list after resolving
+/// the form; otherwise it applies the shared parser's typed predicates in memory. The list's <c>q</c> filter matches
+/// substrings of the grid values' SQL text forms. Both use ordinal case-insensitive text matching rather than
+/// database collation, which integration tests exercise against SQL Server.
 /// </para>
 /// <para>
 /// Every member logs a <see cref="FakeCall"/> first, then applies the failure selector, then honours the
@@ -572,7 +576,8 @@ public sealed class FakeDataStore : IDataStore
         {
             lock (gate)
             {
-                return FormOf(viewId).Program;
+                var program = FormOf(viewId).Program;
+                return string.IsNullOrWhiteSpace(program) ? null : program;
             }
         });
 
@@ -587,6 +592,10 @@ public sealed class FakeDataStore : IDataStore
         });
 
     /// <inheritdoc />
+    /// <exception cref="InvalidOperationException">
+    /// The contains pattern for a nonblank <paramref name="q"/> would exceed
+    /// <see cref="LikePatterns.MaxPatternLength"/> UTF-16 code units after escaping and adding the surrounding <c>%</c>.
+    /// </exception>
     public Task<ListResponse> ListRecordsAsync(
         int viewId, string? q, bool includeDeleted, int page, int pageSize, CancellationToken ct) =>
         Run(nameof(ListRecordsAsync), viewId, null, null, ct, () =>
@@ -598,9 +607,18 @@ public sealed class FakeDataStore : IDataStore
             lock (gate)
             {
                 var form = FormOf(viewId);
-                var listed = form.SetOf(includeDeleted)
-                    .Where(record => string.IsNullOrWhiteSpace(q) || form.GridContains(record, q))
-                    .ToList();
+                if (LikePatterns.IsBlank(q))
+                {
+                    q = null;
+                }
+                else if (!LikePatterns.TryBuildContains(q, out _))
+                {
+                    throw new InvalidOperationException(
+                        "The list filter exceeds the LIKE pattern limit and must be rejected before the store is called.");
+                }
+
+                var set = form.SetOf(includeDeleted);
+                var listed = q is null ? set : set.Where(record => form.GridContains(record, q)).ToList();
 
                 var skip = (long)(page - 1) * pageSize;
                 var items = skip >= listed.Count
@@ -700,6 +718,9 @@ public sealed class FakeDataStore : IDataStore
         });
 
     /// <inheritdoc />
+    /// <exception cref="InvalidOperationException">
+    /// The form exists, but <paramref name="criteria"/> is empty. The caller must validate criteria before searching.
+    /// </exception>
     public Task<SearchResponse> SearchAsync(
         int viewId, IReadOnlyList<SearchCriterion> criteria, bool includeDeleted, CancellationToken ct) =>
         Run(nameof(SearchAsync), viewId, null, null, ct, () =>
@@ -1061,6 +1082,11 @@ public sealed class FakeDataStore : IDataStore
         // Parse every criterion before examining rows, as the real store does. Invalid criteria are caller defects.
         public (string Field, ParsedCriterion Predicate)[] ParseCriteria(IReadOnlyList<SearchCriterion> criteria)
         {
+            if (criteria.Count == 0)
+            {
+                throw new InvalidOperationException("A search reached the store without criteria.");
+            }
+
             var predicates = new (string, ParsedCriterion)[criteria.Count];
             var seen = new HashSet<string>(StringComparer.Ordinal);
             for (var i = 0; i < criteria.Count; i++)

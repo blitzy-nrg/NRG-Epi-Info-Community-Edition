@@ -1,7 +1,5 @@
-using System.Net;
 using System.Text;
 using System.Text.Json;
-using EpiInfo.Api.Errors;
 using EpiInfo.Api.OpenApi;
 using EpiInfo.Api.Tests.Infrastructure;
 using Microsoft.AspNetCore.Http;
@@ -13,73 +11,6 @@ using Xunit;
 using Xunit.Sdk;
 
 namespace EpiInfo.Api.Tests.Contract;
-
-/// <summary>
-/// The class fixture of <see cref="OpenApiDocumentTests"/>: one API host over a <see cref="FakeDataStore"/> and the
-/// OpenAPI document it serves, fetched once.
-/// </summary>
-public sealed class DocumentFixture : IAsyncLifetime
-{
-    /// <summary>The route that serves the document.</summary>
-    public const string DocumentPath = "/openapi/v1.json";
-
-    private ApiHost? host;
-    private JsonDocument? document;
-
-    /// <summary>The store behind the host. The document never depends on its content.</summary>
-    public FakeDataStore Store { get; } = new();
-
-    /// <summary>The started host.</summary>
-    /// <exception cref="InvalidOperationException">The fixture has not been initialised.</exception>
-    public ApiHost Host => host ?? throw new InvalidOperationException("The document fixture has not started its host.");
-
-    /// <summary>The document the host served at <see cref="DocumentPath"/>.</summary>
-    /// <exception cref="InvalidOperationException">The fixture has not been initialised.</exception>
-    public JsonDocument Document =>
-        document ?? throw new InvalidOperationException("The document fixture has not fetched the document.");
-
-    /// <summary>Starts the host and fetches the document. A failure stops the host before it propagates.</summary>
-    /// <returns>A task that completes when the document is held.</returns>
-    /// <exception cref="InvalidOperationException">The document route did not answer 200 <c>application/json</c>.</exception>
-    public async Task InitializeAsync()
-    {
-        var started = await ApiHost.StartAsync(new ApiHostOptions { DataStore = Store });
-        try
-        {
-            using var response = await ContractHttp.SendAsync(started.Client, HttpMethod.Get, DocumentPath);
-            var body = await response.Content.ReadAsStringAsync();
-            var mediaType = response.Content.Headers.ContentType?.MediaType;
-            if (response.StatusCode != HttpStatusCode.OK || mediaType != ContractHttp.JsonMediaType)
-            {
-                throw new InvalidOperationException(
-                    $"GET {DocumentPath} answered {(int)response.StatusCode} as {mediaType ?? "no content type"}, "
-                    + $"not 200 {ContractHttp.JsonMediaType}.");
-            }
-
-            document = JsonDocument.Parse(body);
-        }
-        catch
-        {
-            await started.DisposeAsync();
-            throw;
-        }
-
-        host = started;
-    }
-
-    /// <summary>Releases the document and stops the host.</summary>
-    /// <returns>A task that completes when the host has stopped.</returns>
-    public async Task DisposeAsync()
-    {
-        document?.Dispose();
-        document = null;
-        if (host is not null)
-        {
-            await host.DisposeAsync();
-            host = null;
-        }
-    }
-}
 
 /// <summary>
 /// The OpenAPI document that the client's types are generated from, asserted for its meaning, not its bytes: the
@@ -96,7 +27,7 @@ public sealed class DocumentFixture : IAsyncLifetime
 /// parameter or header without <c>required</c> counts as not required, as OpenAPI defines.
 /// </para>
 /// </remarks>
-public sealed class OpenApiDocumentTests : IClassFixture<DocumentFixture>
+public sealed class OpenApiDocumentTests : IClassFixture<OpenApiDocumentFixture>
 {
     private const string JsonMedia = "application/json";
     private const string ProblemMedia = "application/problem+json";
@@ -168,13 +99,13 @@ public sealed class OpenApiDocumentTests : IClassFixture<DocumentFixture>
         new("GET", HealthPath, null, [], [Json(200, "HealthStatus"), Json(503, "HealthStatus")]),
     ];
 
-    // Every component schema the document may hold. FormDefinition need not appear beside the permission-aware form
-    // response, and SearchCriterion and the two enums may be inline; whenever present, each has the shape below.
+    // Every listed component schema must be present. The client contract (contract.ts) asserts named schemas,
+    // including the base FormDefinition alongside FormDefinitionWithPermissions.
     private static readonly ExpectedSchema[] ContractSchemas =
     [
         Required("FormSummary", [new("viewId", Int), new("name", Text), new("pageCount", Int)]),
         Required("FormDefinitionWithPermissions", [.. FormDefinitionMembers(), new("canInsert", Bool), new("canUpdate", Bool)]),
-        Optional("FormDefinition", FormDefinitionMembers()),
+        Required("FormDefinition", FormDefinitionMembers()),
         Required("PageDef", [new("pageId", Int), new("name", Text), new("position", Int), new("fields", ArrayOf(RefTo("FieldDef")))]),
         Required(
             "FieldDef",
@@ -216,7 +147,7 @@ public sealed class OpenApiDocumentTests : IClassFixture<DocumentFixture>
         Required("ListResponse", [new("items", ArrayOf(RefTo("RecordSummary"))), new("total", Int), new("page", Int), new("pageSize", Int)]),
         Required("CountResponse", [new("count", Int)]),
         Required("SearchRequest", [new("criteria", ArrayOf(SearchCriterionObject)), new("includeDeleted", Bool, Optional: true)]),
-        Optional("SearchCriterion", SearchCriterionObject.Members),
+        Required("SearchCriterion", SearchCriterionObject.Members),
         Required("SearchResponse", [new("items", ArrayOf(RefTo("SearchResult"))), new("total", Int), new("truncated", Bool)]),
         Required(
             "FieldEventRequest",
@@ -243,15 +174,15 @@ public sealed class OpenApiDocumentTests : IClassFixture<DocumentFixture>
                 new("errors", new MapShape(ArrayOf(Text)), Optional: true),
             ]),
         Required("HealthStatus", [new("status", Text)]),
-        new("FieldType", new StringEnumShape(FieldTypeNames), Optional: true),
-        new("DiagnosticSeverity", new StringEnumShape(SeverityNames), Optional: true),
+        new("FieldType", new StringEnumShape(FieldTypeNames)),
+        new("DiagnosticSeverity", new StringEnumShape(SeverityNames)),
     ];
 
-    private readonly DocumentFixture fixture;
+    private readonly OpenApiDocumentFixture fixture;
 
-    /// <summary>Creates the tests over the shared host and document.</summary>
+    /// <summary>Creates the tests over the shared read-only document.</summary>
     /// <param name="fixture">The class fixture.</param>
-    public OpenApiDocumentTests(DocumentFixture fixture)
+    public OpenApiDocumentTests(OpenApiDocumentFixture fixture)
     {
         this.fixture = fixture;
     }
@@ -273,7 +204,7 @@ public sealed class OpenApiDocumentTests : IClassFixture<DocumentFixture>
 
     private static ObjectShape SearchCriterionObject => new([new("field", Text), new("value", NullableText)]);
 
-    private JsonElement Root => fixture.Document.RootElement;
+    private JsonElement Root => fixture.Root;
 
     private JsonElement Paths => Member(Root, "paths", "the document");
 
@@ -547,7 +478,7 @@ public sealed class OpenApiDocumentTests : IClassFixture<DocumentFixture>
         var unexpected = actual.Where(name => !allowed.Contains(name)).ToArray();
         Assert.True(unexpected.Length == 0, $"components.schemas holds schemas outside the contract: [{string.Join(", ", unexpected)}].");
 
-        var missing = ContractSchemas.Where(schema => !schema.Optional && !actual.Contains(schema.Name, StringComparer.Ordinal))
+        var missing = ContractSchemas.Where(schema => !actual.Contains(schema.Name, StringComparer.Ordinal))
             .Select(schema => schema.Name)
             .ToArray();
         Assert.True(missing.Length == 0, $"components.schemas lacks contract schemas: [{string.Join(", ", missing)}].");
@@ -560,14 +491,7 @@ public sealed class OpenApiDocumentTests : IClassFixture<DocumentFixture>
         var expected = ContractSchemas.Single(schema => schema.Name == name);
         var context = $"schema {name}";
 
-        if (!ComponentSchemas.TryGetProperty(name, out var schema))
-        {
-            // Absence is allowed only for the schemas the generator may inline; their inline uses are judged by the
-            // schemas that hold them.
-            Assert.True(expected.Optional, $"{context}: components.schemas has no such schema.");
-            return;
-        }
-
+        Assert.True(ComponentSchemas.TryGetProperty(name, out var schema), $"{context}: components.schemas has no such schema.");
         AssertShape(schema, expected.Shape, context);
     }
 
@@ -576,9 +500,11 @@ public sealed class OpenApiDocumentTests : IClassFixture<DocumentFixture>
     [Fact]
     public async Task Every_body_operation_answers_a_non_JSON_body_with_the_same_unsupported_media_type_problem()
     {
-        var store = fixture.Store;
-        var client = fixture.Host.Client;
-        var writesBefore = store.WriteCalls.Count;
+        var store = new FakeDataStore();
+        var recordsBefore = FakeForms.All().Select(form => form.Definition.ViewId)
+            .ToDictionary(viewId => viewId, viewId => JsonSerializer.Serialize(store.Records(viewId)));
+        await using var host = await ApiHost.StartAsync(new ApiHostOptions { DataStore = store });
+        var client = host.Client;
         var active = store.Records(FakeForms.RecordsViewId).First(record => record.RecStatus == 1);
         var typedRecords = $"/api/forms/{FakeForms.TypedViewId}/records";
         var createBody = $$$"""{"values":{"{{{FakeForms.TextField}}}":"text"}}""";
@@ -616,7 +542,7 @@ public sealed class OpenApiDocumentTests : IClassFixture<DocumentFixture>
         // a non-integer viewId before it reads the body, so a 404 on that route proves the request reached the handler.
         using (var probe = await ContractHttp.SendAsync(client, HttpMethod.Post, "/api/forms/abc/records", Untyped(createBody)))
         {
-            await ProblemAssert.AssertProblemAsync(probe, StatusCodes.Status404NotFound, ProblemCodes.FormNotFound);
+            await ProblemAssert.AssertProblemAsync(probe, StatusCodes.Status404NotFound, "form_not_found");
         }
 
         using (var response = await ContractHttp.SendAsync(client, HttpMethod.Post, typedRecords, Untyped(createBody)))
@@ -641,17 +567,21 @@ public sealed class OpenApiDocumentTests : IClassFixture<DocumentFixture>
             }
         }
 
-        Assert.Equal(writesBefore, store.WriteCalls.Count);
+        Assert.Empty(store.WriteCalls);
+        foreach (var (viewId, before) in recordsBefore)
+        {
+            Assert.Equal(before, JsonSerializer.Serialize(store.Records(viewId)));
+        }
     }
 
     private static async Task<JsonElement> AssertUnsupportedMediaTypeAsync(HttpResponseMessage response, string operation)
     {
-        // The shared assertion fixes the status, content type, exact member set and catalog detail.
+        // The shared assertion fixes the status, content type, exact member set and contract detail.
         var problem = await ProblemAssert.AssertProblemAsync(
-            response, StatusCodes.Status415UnsupportedMediaType, ProblemCodes.UnsupportedMediaType);
+            response, StatusCodes.Status415UnsupportedMediaType, "unsupported_media_type");
         Assert.False(problem.TryGetProperty("errors", out var errors), $"{operation} 415: the problem carries errors {Raw(errors)}.");
         Assert.True(
-            StringOf(problem, "detail", $"{operation} 415") == ProblemAssert.Detail(ProblemCodes.UnsupportedMediaType),
+            StringOf(problem, "detail", $"{operation} 415") == ProblemAssert.Detail("unsupported_media_type"),
             $"{operation} 415: detail is not the unsupported_media_type sentence.");
         return problem;
     }
@@ -686,10 +616,7 @@ public sealed class OpenApiDocumentTests : IClassFixture<DocumentFixture>
     private static string StatusText(int status) => status.ToString(System.Globalization.CultureInfo.InvariantCulture);
 
     private static ExpectedSchema Required(string name, IReadOnlyList<MemberSpec> members) =>
-        new(name, new ObjectShape(members), Optional: false);
-
-    private static ExpectedSchema Optional(string name, IReadOnlyList<MemberSpec> members) =>
-        new(name, new ObjectShape(members), Optional: true);
+        new(name, new ObjectShape(members));
 
     private static ScalarShape Scalar(params string[] types) => new(types);
 
@@ -1159,7 +1086,7 @@ public sealed class OpenApiDocumentTests : IClassFixture<DocumentFixture>
 
     private sealed record ExpectedHeader(string Name, bool Required, IReadOnlyList<string>? Enum);
 
-    private sealed record ExpectedSchema(string Name, Shape Shape, bool Optional);
+    private sealed record ExpectedSchema(string Name, Shape Shape);
 
     private sealed record MemberSpec(string Name, Shape Shape, bool Optional = false);
 

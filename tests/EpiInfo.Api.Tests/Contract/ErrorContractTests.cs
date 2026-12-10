@@ -14,277 +14,9 @@ using EpiInfo.Domain.Metadata;
 using EpiInfo.Domain.Search;
 using EpiInfo.Domain.Validation;
 using Microsoft.AspNetCore.Http;
-using Microsoft.AspNetCore.WebUtilities;
 using Xunit;
 
 namespace EpiInfo.Api.Tests.Contract;
-
-/// <summary>Builds and sends the requests of the contract tests.</summary>
-internal static class ContractHttp
-{
-    /// <summary>The media type every JSON request body is sent with.</summary>
-    public const string JsonMediaType = "application/json";
-
-    /// <summary>The media type of <see cref="Text"/>.</summary>
-    public const string TextMediaType = "text/plain";
-
-    /// <summary>A UTF-8 body sent as <c>application/json</c> (with a <c>charset</c> parameter, which the API ignores).</summary>
-    /// <param name="raw">The body text, sent as is, so malformed JSON can be sent too.</param>
-    /// <returns>The content; the request that carries it disposes it.</returns>
-    /// <exception cref="ArgumentNullException"><paramref name="raw"/> is null.</exception>
-    public static HttpContent Json(string raw)
-    {
-        ArgumentNullException.ThrowIfNull(raw);
-        return new StringContent(raw, Encoding.UTF8, JsonMediaType);
-    }
-
-    /// <summary>A UTF-8 body sent as <c>text/plain</c>, for the 415 cases.</summary>
-    /// <param name="raw">The body text.</param>
-    /// <returns>The content; the request that carries it disposes it.</returns>
-    /// <exception cref="ArgumentNullException"><paramref name="raw"/> is null.</exception>
-    public static HttpContent Text(string raw)
-    {
-        ArgumentNullException.ThrowIfNull(raw);
-        return new StringContent(raw, Encoding.UTF8, TextMediaType);
-    }
-
-    /// <summary>Sends one request and returns its buffered response.</summary>
-    /// <param name="client">The host's client; <paramref name="path"/> is resolved against its base address.</param>
-    /// <param name="method">The HTTP method.</param>
-    /// <param name="path">The path and query, for example <c>/api/forms/904/records?page=2</c>.</param>
-    /// <param name="content">The body, or null for none; it is disposed with the request.</param>
-    /// <param name="headers">
-    /// Extra headers, sent without validation; a content header (for example <c>Content-Type</c>) goes on the
-    /// content.
-    /// </param>
-    /// <returns>The response, with its body already read; the caller disposes it.</returns>
-    /// <exception cref="ArgumentNullException"><paramref name="client"/>, <paramref name="method"/> or <paramref name="path"/> is null.</exception>
-    /// <exception cref="ArgumentException">A header can be placed neither on the request nor on its content.</exception>
-    public static async Task<HttpResponseMessage> SendAsync(
-        HttpClient client,
-        HttpMethod method,
-        string path,
-        HttpContent? content = null,
-        IEnumerable<KeyValuePair<string, string>>? headers = null)
-    {
-        ArgumentNullException.ThrowIfNull(client);
-        ArgumentNullException.ThrowIfNull(method);
-        ArgumentNullException.ThrowIfNull(path);
-
-        using var request = new HttpRequestMessage(method, path) { Content = content };
-        foreach (var (name, value) in headers ?? [])
-        {
-            if (!request.Headers.TryAddWithoutValidation(name, value)
-                && (content is null || !content.Headers.TryAddWithoutValidation(name, value)))
-            {
-                throw new ArgumentException($"The header {name} cannot be sent on this request.", nameof(headers));
-            }
-        }
-
-        return await client.SendAsync(request, HttpCompletionOption.ResponseContentRead);
-    }
-}
-
-/// <summary>
-/// The one assertion of the API's problem body: status, exact content type, exact member set,
-/// fixed <c>detail</c>, the <c>errors</c> shape, and the <c>Retry-After</c> and <c>Save-Outcome</c> headers.
-/// </summary>
-internal static class ProblemAssert
-{
-    /// <summary>The <c>detail</c> of a 503 whose commit the database did not confirm, written out as the contract fixes it.</summary>
-    public const string OutcomeUnknownDetail =
-        "The database did not confirm the save; reload the record before saving again.";
-
-    private const string ErrorsMember = "errors";
-
-    private static readonly string[] BaseMembers = ["type", "title", "status", "detail", "code"];
-
-    /// <summary>Asserts a problem response given as raw parts, so a response read off a socket is judged alike.</summary>
-    /// <param name="actualStatus">The response status.</param>
-    /// <param name="contentType">The <c>Content-Type</c> header value, or null when absent.</param>
-    /// <param name="headers">Every response and content header; names are matched ignoring case.</param>
-    /// <param name="body">The response body text.</param>
-    /// <param name="status">The expected status.</param>
-    /// <param name="code">The expected <c>code</c>, one of the <see cref="ProblemCodes"/> constants.</param>
-    /// <param name="outcomeUnknown">
-    /// True when the problem must be the unconfirmed-commit 503: the reload <c>detail</c> and
-    /// <c>Save-Outcome: unknown</c>. False requires the header to be absent.
-    /// </param>
-    /// <returns>A detached copy of the body's root object.</returns>
-    public static JsonElement AssertProblem(
-        int actualStatus,
-        string? contentType,
-        IReadOnlyDictionary<string, string> headers,
-        string body,
-        int status,
-        string code,
-        bool outcomeUnknown = false)
-    {
-        ArgumentNullException.ThrowIfNull(headers);
-        ArgumentNullException.ThrowIfNull(body);
-        ArgumentNullException.ThrowIfNull(code);
-
-        Assert.True(
-            actualStatus == status,
-            $"Expected status {status} ({code}) but got {actualStatus}. Body: {Shorten(body)}");
-        Assert.Equal(ApiProblem.ContentType, contentType);
-
-        using var document = JsonDocument.Parse(body);
-        var root = document.RootElement;
-        Assert.Equal(JsonValueKind.Object, root.ValueKind);
-
-        // Only a 400 that names keys carries errors; empty_record is the one 400 without them.
-        var expectsErrors = status == StatusCodes.Status400BadRequest
-            && !string.Equals(code, ProblemCodes.EmptyRecord, StringComparison.Ordinal);
-        string[] expectedMembers = expectsErrors ? [.. BaseMembers, ErrorsMember] : BaseMembers;
-        Assert.Equal(expectedMembers, root.EnumerateObject().Select(member => member.Name).ToArray());
-
-        Assert.Equal("about:blank", StringMember(root, "type"));
-        Assert.Equal(ReasonPhrases.GetReasonPhrase(status), StringMember(root, "title"));
-        var statusMember = root.GetProperty("status");
-        Assert.Equal(JsonValueKind.Number, statusMember.ValueKind);
-        Assert.Equal(status, statusMember.GetInt32());
-        Assert.Equal(outcomeUnknown ? OutcomeUnknownDetail : Detail(code), StringMember(root, "detail"));
-        Assert.Equal(code, StringMember(root, "code"));
-
-        if (expectsErrors)
-        {
-            var errors = root.GetProperty(ErrorsMember);
-            Assert.Equal(JsonValueKind.Object, errors.ValueKind);
-            Assert.NotEmpty(errors.EnumerateObject());
-            foreach (var entry in errors.EnumerateObject())
-            {
-                Assert.Equal(JsonValueKind.Array, entry.Value.ValueKind);
-                Assert.True(entry.Value.GetArrayLength() > 0, $"The errors entry {entry.Name} has no message.");
-                Assert.All(entry.Value.EnumerateArray(), message => Assert.Equal(JsonValueKind.String, message.ValueKind));
-            }
-        }
-
-        // The API never sets Retry-After, on a 503 or anywhere else.
-        Assert.False(TryGetHeader(headers, "Retry-After", out _), "A problem response carries Retry-After.");
-
-        var hasSaveOutcome = TryGetHeader(headers, ApiProblem.SaveOutcomeHeader, out var saveOutcome);
-        if (outcomeUnknown)
-        {
-            Assert.True(hasSaveOutcome, "The unconfirmed-commit 503 has no Save-Outcome header.");
-            Assert.Equal(ApiProblem.SaveOutcomeUnknown, saveOutcome);
-        }
-        else
-        {
-            Assert.False(hasSaveOutcome, "A problem response other than an unconfirmed commit carries Save-Outcome.");
-        }
-
-        return root.Clone();
-    }
-
-    /// <summary>Reads <paramref name="response"/> and asserts it as <see cref="AssertProblem"/> does.</summary>
-    /// <param name="response">The buffered response.</param>
-    /// <param name="status">The expected status.</param>
-    /// <param name="code">The expected <c>code</c>.</param>
-    /// <param name="outcomeUnknown">Whether the problem must be the unconfirmed-commit 503.</param>
-    /// <returns>A detached copy of the body's root object.</returns>
-    public static async Task<JsonElement> AssertProblemAsync(
-        HttpResponseMessage response,
-        int status,
-        string code,
-        bool outcomeUnknown = false)
-    {
-        ArgumentNullException.ThrowIfNull(response);
-
-        var headers = CollectHeaders(response);
-        var body = await response.Content.ReadAsStringAsync();
-        TryGetHeader(headers, "Content-Type", out var contentType);
-        return AssertProblem((int)response.StatusCode, contentType, headers, body, status, code, outcomeUnknown);
-    }
-
-    /// <summary>
-    /// Every response and content header of <paramref name="response"/> as sent, by name ignoring case; repeated
-    /// values are joined with <c>", "</c>.
-    /// </summary>
-    /// <param name="response">The response.</param>
-    /// <returns>The headers.</returns>
-    public static Dictionary<string, string> CollectHeaders(HttpResponseMessage response)
-    {
-        ArgumentNullException.ThrowIfNull(response);
-
-        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var (name, values) in response.Headers.NonValidated)
-        {
-            headers[name] = values.ToString();
-        }
-
-        foreach (var (name, values) in response.Content.Headers.NonValidated)
-        {
-            headers[name] = values.ToString();
-        }
-
-        return headers;
-    }
-
-    /// <summary>Asserts the <c>errors</c> keys in order, and each key's messages exactly.</summary>
-    /// <param name="problem">A problem body returned by <see cref="AssertProblem"/>.</param>
-    /// <param name="expected">The keys in report order, each with its messages in order.</param>
-    public static void AssertErrors(JsonElement problem, params (string Key, string[] Messages)[] expected)
-    {
-        ArgumentNullException.ThrowIfNull(expected);
-
-        var actual = ErrorsOf(problem);
-        Assert.Equal(expected.Select(entry => entry.Key).ToArray(), actual.Select(entry => entry.Key).ToArray());
-        for (var i = 0; i < expected.Length; i++)
-        {
-            Assert.Equal(expected[i].Messages, actual[i].Messages);
-        }
-    }
-
-    /// <summary>Asserts the <c>errors</c> keys in order, without comparing messages.</summary>
-    /// <param name="problem">A problem body returned by <see cref="AssertProblem"/>.</param>
-    /// <param name="keys">The keys in report order.</param>
-    public static void AssertErrorKeys(JsonElement problem, params string[] keys)
-    {
-        ArgumentNullException.ThrowIfNull(keys);
-        Assert.Equal(keys, ErrorsOf(problem).Select(entry => entry.Key).ToArray());
-    }
-
-    /// <summary>The fixed <c>detail</c> sentence the API's problem catalog gives <paramref name="code"/>.</summary>
-    /// <param name="code">One of the <see cref="ProblemCodes"/> constants.</param>
-    /// <returns>The sentence.</returns>
-    public static string Detail(string code) =>
-        // The catalog accessor itself is internal to the API, so the sentence is read through the public factory
-        // that every problem body is built with, rather than re-typed here.
-        ApiProblem.Create(ProblemCodes.StatusOf(code), code).Detail;
-
-    private static (string Key, string[] Messages)[] ErrorsOf(JsonElement problem)
-    {
-        Assert.True(problem.TryGetProperty(ErrorsMember, out var errors), "The problem body has no errors member.");
-        return errors.EnumerateObject()
-            .Select(entry => (entry.Name, entry.Value.EnumerateArray().Select(message => message.GetString() ?? string.Empty).ToArray()))
-            .ToArray();
-    }
-
-    private static string? StringMember(JsonElement root, string name)
-    {
-        var member = root.GetProperty(name);
-        Assert.Equal(JsonValueKind.String, member.ValueKind);
-        return member.GetString();
-    }
-
-    private static bool TryGetHeader(IReadOnlyDictionary<string, string> headers, string name, out string? value)
-    {
-        foreach (var (key, candidate) in headers)
-        {
-            if (string.Equals(key, name, StringComparison.OrdinalIgnoreCase))
-            {
-                value = candidate;
-                return true;
-            }
-        }
-
-        value = null;
-        return false;
-    }
-
-    private static string Shorten(string body) => body.Length <= 2000 ? body : body[..2000] + "...";
-}
 
 /// <summary>
 /// The API error contract over the in-memory store: every problem code with its status and <c>errors</c> keys,
@@ -303,6 +35,36 @@ public sealed class ErrorContractTests
     private const int WithRecords = FakeForms.RecordsViewId;
 
     private static readonly int[] AllViewIds = [.. FakeForms.All().Select(form => form.Definition.ViewId)];
+
+    // ---------------------------------------------------------------- production code constants
+
+    // A suite that names its expected code through a production constant is only as strict as that constant, so each
+    // one must carry the contract's spelling and be answered with the contract's status.
+    [Theory]
+    [InlineData(ProblemCodes.BadRequest, "bad_request", 400)]
+    [InlineData(ProblemCodes.UnknownField, "unknown_field", 400)]
+    [InlineData(ProblemCodes.UnsupportedField, "unsupported_field", 400)]
+    [InlineData(ProblemCodes.ValidationFailed, "validation_failed", 400)]
+    [InlineData(ProblemCodes.EmptyRecord, "empty_record", 400)]
+    [InlineData(ProblemCodes.InvalidCriteria, "invalid_criteria", 400)]
+    [InlineData(ProblemCodes.PermissionDenied, "permission_denied", 403)]
+    [InlineData(ProblemCodes.FormNotFound, "form_not_found", 404)]
+    [InlineData(ProblemCodes.RecordNotFound, "record_not_found", 404)]
+    [InlineData(ProblemCodes.PositionOutOfRange, "position_out_of_range", 404)]
+    [InlineData(ProblemCodes.NotFound, "not_found", 404)]
+    [InlineData(ProblemCodes.MethodNotAllowed, "method_not_allowed", 405)]
+    [InlineData(ProblemCodes.RecordDeleted, "record_deleted", 409)]
+    [InlineData(ProblemCodes.PayloadTooLarge, "payload_too_large", 413)]
+    [InlineData(ProblemCodes.UnsupportedMediaType, "unsupported_media_type", 415)]
+    [InlineData(ProblemCodes.InternalError, "internal_error", 500)]
+    [InlineData(ProblemCodes.DatabaseUnavailable, "database_unavailable", 503)]
+    public void Each_production_problem_code_carries_its_contract_spelling_and_status(
+        string constant, string code, int status)
+    {
+        Assert.Equal(code, constant);
+        Assert.True(ProblemCodes.IsKnown(constant), $"The production catalog does not know '{constant}'.");
+        Assert.Equal(status, ProblemCodes.StatusOf(constant));
+    }
 
     // ---------------------------------------------------------------- viewId: anything that names no form is 404
 
@@ -340,7 +102,7 @@ public sealed class ErrorContractTests
 
         using var response = await SendAsync(host, kind, viewId, recordId, body);
 
-        await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status404NotFound, ProblemCodes.FormNotFound);
+        await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status404NotFound, "form_not_found");
         AssertNoWrite(store, before);
     }
 
@@ -391,7 +153,7 @@ public sealed class ErrorContractTests
         using var response = await GetAsync(
             host, $"{RecordsPath(WithRecords)}{route}?includeDeleted={Uri.EscapeDataString(value)}");
 
-        var problem = await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status400BadRequest, ProblemCodes.BadRequest);
+        var problem = await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status400BadRequest, "bad_request");
         ProblemAssert.AssertErrors(problem, ("includeDeleted", [QueryParameters.IncludeDeletedMessage]));
     }
 
@@ -429,7 +191,7 @@ public sealed class ErrorContractTests
 
         using var response = await GetAsync(host, $"{RecordsPath(WithRecords)}?page={Uri.EscapeDataString(page)}");
 
-        var problem = await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status400BadRequest, ProblemCodes.BadRequest);
+        var problem = await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status400BadRequest, "bad_request");
         ProblemAssert.AssertErrors(problem, ("page", [QueryParameters.PageMessage]));
         Assert.Empty(store.Calls);
     }
@@ -447,7 +209,7 @@ public sealed class ErrorContractTests
 
         using var response = await GetAsync(host, $"{RecordsPath(WithRecords)}?pageSize={Uri.EscapeDataString(pageSize)}");
 
-        var problem = await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status400BadRequest, ProblemCodes.BadRequest);
+        var problem = await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status400BadRequest, "bad_request");
         ProblemAssert.AssertErrors(problem, ("pageSize", [QueryParameters.PageSizeMessage]));
         Assert.Empty(store.Calls);
     }
@@ -471,7 +233,7 @@ public sealed class ErrorContractTests
 
         using var response = await GetAsync(host, $"{RecordsPath(WithRecords)}?page=0&pageSize=0&includeDeleted=maybe");
 
-        var problem = await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status400BadRequest, ProblemCodes.BadRequest);
+        var problem = await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status400BadRequest, "bad_request");
         ProblemAssert.AssertErrors(
             problem,
             ("page", [QueryParameters.PageMessage]),
@@ -488,7 +250,7 @@ public sealed class ErrorContractTests
 
         using var response = await GetAsync(host, $"{RecordsPath(WithRecords)}/at/{position}");
 
-        var problem = await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status400BadRequest, ProblemCodes.BadRequest);
+        var problem = await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status400BadRequest, "bad_request");
         ProblemAssert.AssertErrors(problem, ("position", [QueryParameters.PositionMessage]));
     }
 
@@ -514,7 +276,7 @@ public sealed class ErrorContractTests
 
         using var response = await GetAsync(host, $"{RecordsPath(WithRecords)}/at/{position}");
 
-        await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status404NotFound, ProblemCodes.PositionOutOfRange);
+        await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status404NotFound, "position_out_of_range");
     }
 
     [Fact]
@@ -525,7 +287,7 @@ public sealed class ErrorContractTests
 
         using var response = await GetAsync(host, $"{RecordsPath(99999)}/at/2147483648");
 
-        await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status404NotFound, ProblemCodes.FormNotFound);
+        await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status404NotFound, "form_not_found");
         Assert.Equal(nameof(IDataStore.GetRecordAtAsync), Assert.Single(store.Calls).Method);
     }
 
@@ -576,9 +338,75 @@ public sealed class ErrorContractTests
 
         using var response = await GetAsync(host, $"{RecordsPath(WithRecords)}?q={Uri.EscapeDataString(q)}");
 
-        var problem = await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status400BadRequest, ProblemCodes.BadRequest);
+        var problem = await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status400BadRequest, "bad_request");
         ProblemAssert.AssertErrors(problem, ("q", [QueryParameters.QTooLongMessage]));
         Assert.Empty(store.Calls);
+    }
+
+    [Theory]
+    [InlineData('a', 3999, "")]
+    [InlineData('a', 3997, "_")]
+    [InlineData('é', 3999, "")]
+    [InlineData('中', 3999, "")]
+    public async Task The_fake_list_rejects_q_whose_escaped_pattern_exceeds_the_limit(char character, int length, string suffix)
+    {
+        var store = new FakeDataStore();
+        var q = new string(character, length) + suffix;
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            store.ListRecordsAsync(WithRecords, q, includeDeleted: false, page: 1, pageSize: 50, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task The_fake_list_resolves_the_form_before_checking_the_q_limit()
+    {
+        const int UnknownViewId = 99999;
+        var store = new FakeDataStore();
+        var q = new string('a', 3999);
+
+        var exception = await Assert.ThrowsAsync<FormNotFoundException>(() =>
+            store.ListRecordsAsync(UnknownViewId, q, includeDeleted: false, page: 1, pageSize: 50, CancellationToken.None));
+
+        Assert.Equal(UnknownViewId, exception.ViewId);
+    }
+
+    [Theory]
+    [InlineData(3998, "")]
+    [InlineData(3996, "_")]
+    public async Task The_fake_list_accepts_q_at_the_escaped_pattern_limit_and_matches_it_literally(int length, string suffix)
+    {
+        var q = new string('a', length) + suffix;
+        var matchingName = $"x{q}y";
+        var form = FakeForms.WithRecords() with
+        {
+            // A shortened q (or a wildcard underscore) would also match the second record.
+            Records =
+            [
+                new FakeRecordSeed(1, new Dictionary<string, object?> { [FakeForms.Name] = matchingName }),
+                new FakeRecordSeed(1, new Dictionary<string, object?> { [FakeForms.Name] = q[..^1] + "b" }),
+            ],
+        };
+        var store = new FakeDataStore(form);
+
+        var page = await store.ListRecordsAsync(
+            WithRecords, q, includeDeleted: false, page: 1, pageSize: 50, CancellationToken.None);
+
+        Assert.Equal(1, page.Total);
+        Assert.Equal(matchingName, Assert.IsType<string>(Assert.Single(page.Items).Values[FakeForms.Name]));
+    }
+
+    [Fact]
+    public async Task The_fake_list_does_not_apply_the_pattern_limit_to_blank_q()
+    {
+        var store = new FakeDataStore();
+        var q = new string(' ', 3999);
+        var expectedKeys = store.Records(WithRecords).Where(record => record.RecStatus == 1).Select(record => record.UniqueKey);
+
+        var page = await store.ListRecordsAsync(
+            WithRecords, q, includeDeleted: false, page: 1, pageSize: 50, CancellationToken.None);
+
+        Assert.Equal(expectedKeys.Count(), page.Total);
+        Assert.Equal(expectedKeys, page.Items.Select(item => item.UniqueKey));
     }
 
     // ---------------------------------------------------------------- body shape
@@ -604,7 +432,7 @@ public sealed class ErrorContractTests
 
         using var response = await PostJsonAsync(host, RecordsPath(WithRecords), body);
 
-        var problem = await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status400BadRequest, ProblemCodes.BadRequest);
+        var problem = await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status400BadRequest, "bad_request");
         ProblemAssert.AssertErrors(problem, ("body", [message]));
         AssertNoWrite(store, before);
     }
@@ -641,7 +469,7 @@ public sealed class ErrorContractTests
 
         using var response = await ContractHttp.SendAsync(host.Client, method, path, content);
 
-        var problem = await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status400BadRequest, ProblemCodes.BadRequest);
+        var problem = await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status400BadRequest, "bad_request");
         ProblemAssert.AssertErrors(problem, ("body", [JsonBodyReader.MalformedBodyMessage]));
         AssertNoWrite(store, before);
         Assert.Empty(store.Calls);
@@ -694,7 +522,7 @@ public sealed class ErrorContractTests
             ? await PostJsonAsync(host, RecordsPath(WithRecords), body)
             : await PutJsonAsync(host, RecordPath(WithRecords, ActiveRecord(store, WithRecords).GlobalRecordId), body);
 
-        var problem = await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status400BadRequest, ProblemCodes.BadRequest);
+        var problem = await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status400BadRequest, "bad_request");
         ProblemAssert.AssertErrors(problem, ("values", [message]));
         AssertNoWrite(store, before);
     }
@@ -724,7 +552,7 @@ public sealed class ErrorContractTests
 
         using var response = await PostJsonAsync(host, SearchPath(Typed), body);
 
-        var problem = await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status400BadRequest, ProblemCodes.BadRequest);
+        var problem = await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status400BadRequest, "bad_request");
         ProblemAssert.AssertErrors(problem, ("criteria", [RequestShape.CriteriaMessage]));
         Assert.DoesNotContain(store.Calls, call => call.Method == nameof(IDataStore.SearchAsync));
     }
@@ -743,7 +571,7 @@ public sealed class ErrorContractTests
             SearchPath(Typed),
             $$$"""{"criteria":[{"field":"{{{field}}}","value":"x"}],"includeDeleted":{{{includeDeleted}}}}""");
 
-        var problem = await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status400BadRequest, ProblemCodes.BadRequest);
+        var problem = await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status400BadRequest, "bad_request");
         ProblemAssert.AssertErrors(problem, ("includeDeleted", [RequestShape.IncludeDeletedMessage]));
         Assert.DoesNotContain(store.Calls, call => call.Method == nameof(IDataStore.SearchAsync));
     }
@@ -783,7 +611,7 @@ public sealed class ErrorContractTests
 
         using var response = body is null ? await GetAsync(host, path) : await PostJsonAsync(host, path, body);
 
-        var problem = await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status400BadRequest, ProblemCodes.BadRequest);
+        var problem = await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status400BadRequest, "bad_request");
         ProblemAssert.AssertErrors(problem, (key, [message]));
         AssertNoWrite(store, before);
     }
@@ -824,7 +652,7 @@ public sealed class ErrorContractTests
 
         using var response = await PostJsonAsync(host, FieldEventPath(Typed), body);
 
-        var problem = await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status400BadRequest, ProblemCodes.BadRequest);
+        var problem = await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status400BadRequest, "bad_request");
         var errors = keys.Select(key => (key, new[]
         {
             key switch
@@ -860,7 +688,7 @@ public sealed class ErrorContractTests
 
         using var response = await PostFieldEventValuesAsync(host, TextFieldOf(form), values);
 
-        var problem = await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status400BadRequest, ProblemCodes.BadRequest);
+        var problem = await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status400BadRequest, "bad_request");
         var messages = invalidValues.Select(entry => FieldEventContractTests.TypeMessage(entry.Field)).ToArray();
         ProblemAssert.AssertErrors(problem, ("values", messages));
         AssertFieldEventNotRun(store, interpreter);
@@ -878,7 +706,7 @@ public sealed class ErrorContractTests
         using var response = await PostFieldEventValuesAsync(
             host, TextFieldOf(FakeForms.Typed()), new Dictionary<string, object?> { [UnknownName] = "x" });
 
-        var problem = await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status400BadRequest, ProblemCodes.UnknownField);
+        var problem = await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status400BadRequest, "unknown_field");
         ProblemAssert.AssertErrors(problem, (UnknownName, ["Unknown field."]));
         AssertFieldEventNotRun(store, interpreter);
         AssertNoWrite(store, before);
@@ -954,7 +782,7 @@ public sealed class ErrorContractTests
                 host, FieldEventPath(Typed), $$$"""{"event":"FieldBefore","fieldName":"{{{UnknownName}}}","values":{}}"""),
         };
 
-        var problem = await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status400BadRequest, ProblemCodes.UnknownField);
+        var problem = await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status400BadRequest, "unknown_field");
         ProblemAssert.AssertErrors(problem, (UnknownName, ["Unknown field."]));
         AssertNoWrite(store, before);
         Assert.DoesNotContain(store.Calls, call => call.Method == nameof(IDataStore.SearchAsync));
@@ -986,7 +814,7 @@ public sealed class ErrorContractTests
             host, SearchPath(Typed), $$$"""{"criteria":[{"field":"{{{supplied}}}","value":"x"}]}""");
 
         var problem = await ProblemAssert.AssertProblemAsync(
-            response, StatusCodes.Status400BadRequest, ProblemCodes.UnsupportedField);
+            response, StatusCodes.Status400BadRequest, "unsupported_field");
         ProblemAssert.AssertErrors(problem, (storedName, ["The field type is not supported here."]));
         Assert.DoesNotContain(store.Calls, call => call.Method == nameof(IDataStore.SearchAsync));
     }
@@ -1004,7 +832,7 @@ public sealed class ErrorContractTests
         using var response = await PostJsonAsync(host, RecordsPath(Typed), $$$"""{"values":{"{{{supplied}}}":"x"}}""");
 
         var problem = await ProblemAssert.AssertProblemAsync(
-            response, StatusCodes.Status400BadRequest, ProblemCodes.ValidationFailed);
+            response, StatusCodes.Status400BadRequest, "validation_failed");
         ProblemAssert.AssertErrors(problem, (number, ["Please enter a valid number."]));
         AssertNoWrite(store, before);
     }
@@ -1034,7 +862,7 @@ public sealed class ErrorContractTests
 
         using var response = await PostJsonAsync(host, RecordsPath(Typed), body);
 
-        await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status400BadRequest, ProblemCodes.EmptyRecord);
+        await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status400BadRequest, "empty_record");
         AssertNoWrite(store, before);
     }
 
@@ -1077,9 +905,27 @@ public sealed class ErrorContractTests
         using var response = await PostJsonAsync(host, SearchPath(Typed), body);
 
         var problem = await ProblemAssert.AssertProblemAsync(
-            response, StatusCodes.Status400BadRequest, ProblemCodes.InvalidCriteria);
+            response, StatusCodes.Status400BadRequest, "invalid_criteria");
         ProblemAssert.AssertErrors(problem, (key, [message]));
         Assert.DoesNotContain(store.Calls, call => call.Method == nameof(IDataStore.SearchAsync));
+    }
+
+    [Theory]
+    [InlineData(WithRecords, false, typeof(InvalidOperationException), "A search reached the store without criteria.")]
+    [InlineData(WithRecords, true, typeof(InvalidOperationException), "A search reached the store without criteria.")]
+    [InlineData(99999, false, typeof(FormNotFoundException), FormNotFoundException.DefaultMessage)]
+    public async Task A_direct_search_with_empty_criteria_checks_form_first_and_logs_the_call(
+        int viewId, bool includeDeleted, Type exceptionType, string message)
+    {
+        var store = new FakeDataStore(FakeForms.WithRecords());
+
+        var exception = await Assert.ThrowsAsync(exceptionType,
+            () => store.SearchAsync(viewId, [], includeDeleted, CancellationToken.None));
+
+        Assert.Equal(message, exception.Message);
+        var call = Assert.Single(store.Calls);
+        Assert.Equal(nameof(IDataStore.SearchAsync), call.Method);
+        Assert.Equal(viewId, call.ViewId);
     }
 
     [Theory]
@@ -1101,7 +947,7 @@ public sealed class ErrorContractTests
             _ => await ContractHttp.SendAsync(host.Client, HttpMethod.Delete, path),
         };
 
-        await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status404NotFound, ProblemCodes.RecordNotFound);
+        await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status404NotFound, "record_not_found");
         if (method == "DELETE")
         {
             // The soft delete itself reports the absent row; it wrote nothing.
@@ -1130,7 +976,7 @@ public sealed class ErrorContractTests
         {
             using var response = await GetAsync(
                 host, $"{RecordsPath(WithRecords)}/at/{position}?includeDeleted={flag}");
-            await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status404NotFound, ProblemCodes.PositionOutOfRange);
+            await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status404NotFound, "position_out_of_range");
         }
 
         using var last = await GetAsync(host, $"{RecordsPath(WithRecords)}/at/{count}?includeDeleted={flag}");
@@ -1149,7 +995,7 @@ public sealed class ErrorContractTests
         using var response = await PutJsonAsync(
             host, RecordPath(WithRecords, deleted.GlobalRecordId), $$$"""{"values":{"{{{name}}}":"x"}}""");
 
-        await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status409Conflict, ProblemCodes.RecordDeleted);
+        await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status409Conflict, "record_deleted");
         AssertNoWrite(store, before);
     }
 
@@ -1190,7 +1036,7 @@ public sealed class ErrorContractTests
 
         using var response = await SendValidAsync(host, store, kind);
 
-        await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status403Forbidden, ProblemCodes.PermissionDenied);
+        await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status403Forbidden, "permission_denied");
         AssertNoWrite(store, before);
     }
 
@@ -1198,6 +1044,10 @@ public sealed class ErrorContractTests
         ApiHost.StartAsync(new ApiHostOptions { DataStore = store, Permissions = permissions });
 
     // ---------------------------------------------------------------- 415 and 413 on the four body endpoints
+
+    // The contract's byte counts, written independently of the server's configured limit.
+    private const int OneMegabyte = 1_048_576;
+    private const int OverOneMegabyte = 1_048_577;
 
     private static readonly string[] BodyEndpoints = ["create", "update", "search", "field-event"];
 
@@ -1208,6 +1058,17 @@ public sealed class ErrorContractTests
         {
             data.Add(endpoint, ContractHttp.TextMediaType);
             data.Add(endpoint, "application/xml");
+        }
+
+        return data;
+    }
+
+    public static TheoryData<string> BodyEndpointCases()
+    {
+        var data = new TheoryData<string>();
+        foreach (var endpoint in BodyEndpoints)
+        {
+            data.Add(endpoint);
         }
 
         return data;
@@ -1240,21 +1101,20 @@ public sealed class ErrorContractTests
         using var response = await ContractHttp.SendAsync(host.Client, method, path, content);
 
         await ProblemAssert.AssertProblemAsync(
-            response, StatusCodes.Status415UnsupportedMediaType, ProblemCodes.UnsupportedMediaType);
+            response, StatusCodes.Status415UnsupportedMediaType, "unsupported_media_type");
         AssertNoWrite(store, before);
     }
 
     [Theory]
-    [MemberData(nameof(BodySizeCases))]
-    public async Task A_body_over_one_megabyte_is_payload_too_large_whether_declared_or_streamed(string endpoint, bool chunked)
+    [MemberData(nameof(BodyEndpointCases))]
+    public async Task A_declared_length_over_one_megabyte_is_payload_too_large_before_any_body_byte(string endpoint)
     {
         var store = new FakeDataStore();
         var before = SnapshotAll(store);
         await using var host = await StartAsync(store);
-        var (method, path, json) = BodyEndpoint(endpoint, store);
+        var (method, path, _) = BodyEndpoint(endpoint, store);
 
-        var response = await SendSizedBodyAsync(
-            host, method, path, Padded(json, ApiApplication.MaxRequestBodyBytes + 1), chunked);
+        var response = await RawHttp.SendHeadersOnlyAsync(host.BaseAddress, method, path, OverOneMegabyte);
 
         ProblemAssert.AssertProblem(
             response.Status,
@@ -1262,7 +1122,29 @@ public sealed class ErrorContractTests
             response.Headers,
             response.Body,
             StatusCodes.Status413PayloadTooLarge,
-            ProblemCodes.PayloadTooLarge);
+            "payload_too_large");
+        AssertNoWrite(store, before);
+    }
+
+    [Theory]
+    [MemberData(nameof(BodyEndpointCases))]
+    public async Task A_streamed_body_over_one_megabyte_is_payload_too_large(string endpoint)
+    {
+        var store = new FakeDataStore();
+        var before = SnapshotAll(store);
+        await using var host = await StartAsync(store);
+        var (method, path, json) = BodyEndpoint(endpoint, store);
+
+        var response = await SendSizedBodyAsync(
+            host, method, path, Padded(json, OverOneMegabyte), chunked: true);
+
+        ProblemAssert.AssertProblem(
+            response.Status,
+            response.ContentType,
+            response.Headers,
+            response.Body,
+            StatusCodes.Status413PayloadTooLarge,
+            "payload_too_large");
         AssertNoWrite(store, before);
     }
 
@@ -1274,24 +1156,26 @@ public sealed class ErrorContractTests
         await using var host = await StartAsync(store);
         var (method, path, json) = BodyEndpoint(endpoint, store);
 
-        var response = await SendSizedBodyAsync(
-            host, method, path, Padded(json, ApiApplication.MaxRequestBodyBytes), chunked);
+        var body = Padded(json, OneMegabyte);
+        Assert.Equal(OneMegabyte, body.Length);
+        Assert.Equal((byte)'}', body[^1]);
+
+        var response = await SendSizedBodyAsync(host, method, path, body, chunked);
 
         Assert.NotEqual(StatusCodes.Status413PayloadTooLarge, response.Status);
 
-        // Each base object is valid JSON, so the outcome is the one its content decides: proof that the whole body
-        // was read and parsed rather than cut off.
+        // The last byte closes the object, so a truncated read cannot reach the content-decided outcome.
         switch (endpoint)
         {
             case "create":
                 ProblemAssert.AssertProblem(
                     response.Status, response.ContentType, response.Headers, response.Body,
-                    StatusCodes.Status400BadRequest, ProblemCodes.EmptyRecord);
+                    StatusCodes.Status400BadRequest, "empty_record");
                 break;
             case "search":
                 ProblemAssert.AssertProblem(
                     response.Status, response.ContentType, response.Headers, response.Body,
-                    StatusCodes.Status400BadRequest, ProblemCodes.InvalidCriteria);
+                    StatusCodes.Status400BadRequest, "invalid_criteria");
                 break;
             default:
                 Assert.True(
@@ -1301,7 +1185,7 @@ public sealed class ErrorContractTests
         }
     }
 
-    // Method, path and a body object that is valid JSON for the endpoint, so only the content type or size decides.
+    // Method, path and a syntactically valid JSON object for each body endpoint.
     private static (HttpMethod Method, string Path, string Json) BodyEndpoint(string endpoint, FakeDataStore store) =>
         endpoint switch
         {
@@ -1318,9 +1202,14 @@ public sealed class ErrorContractTests
             _ => throw new ArgumentOutOfRangeException(nameof(endpoint), endpoint, "Unknown body endpoint."),
         };
 
-    // The JSON object padded with trailing spaces, which JSON allows, to exactly size bytes of UTF-8.
-    private static byte[] Padded(string json, long size)
+    // Pad inside the JSON object so its closing brace is the last byte of the UTF-8 body.
+    private static byte[] Padded(string json, int size)
     {
+        if (!json.EndsWith('}'))
+        {
+            throw new ArgumentException("The JSON text must end with a closing brace.", nameof(json));
+        }
+
         var text = Encoding.UTF8.GetBytes(json);
         if (text.Length > size)
         {
@@ -1328,8 +1217,9 @@ public sealed class ErrorContractTests
         }
 
         var body = new byte[size];
-        text.CopyTo(body, 0);
-        body.AsSpan(text.Length).Fill((byte)' ');
+        text.AsSpan(0, text.Length - 1).CopyTo(body);
+        body.AsSpan(text.Length - 1, size - text.Length).Fill((byte)' ');
+        body[^1] = (byte)'}';
         return body;
     }
 
@@ -1427,15 +1317,35 @@ public sealed class ErrorContractTests
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 
-    // One HTTP/1.1 exchange over a socket. It stops uploading as soon as response bytes arrive, swallows write
-    // failures once the server has closed, and parses the response that was written before the close.
+    // HTTP/1.1 exchanges over a socket. A body upload stops when response bytes arrive or the server closes.
     private static class RawHttp
     {
         private const int PieceSize = 64 * 1024;
 
-        private static readonly TimeSpan EarlyResponseWait = TimeSpan.FromSeconds(5);
+        private static readonly TimeSpan HeadersOnlyTimeout = TimeSpan.FromSeconds(5);
 
         private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(10);
+
+        public static async Task<RawResponse> SendHeadersOnlyAsync(Uri baseAddress, HttpMethod method, string path, int length)
+        {
+            using var client = new TcpClient();
+            using var deadline = new CancellationTokenSource(HeadersOnlyTimeout);
+            try
+            {
+                await client.ConnectAsync(baseAddress.Host, baseAddress.Port, deadline.Token);
+                var stream = client.GetStream();
+                await stream.WriteAsync(RequestHead(baseAddress, method, path, ContentLength(length)), deadline.Token);
+
+                // Keep the connection open without sending a body, so EOF cannot trigger the response either.
+                return await ReadResponseAsync(stream, deadline.Token);
+            }
+            catch (OperationCanceledException exception) when (deadline.IsCancellationRequested)
+            {
+                throw new TimeoutException(
+                    $"No complete HTTP response to {method} {path} arrived within {HeadersOnlyTimeout.TotalSeconds:0} s without sending a body.",
+                    exception);
+            }
+        }
 
         public static async Task<RawResponse> SendAsync(Uri baseAddress, HttpMethod method, string path, byte[] body, bool chunked)
         {
@@ -1446,35 +1356,35 @@ public sealed class ErrorContractTests
             }
 
             var stream = client.GetStream();
-            var framing = chunked
-                ? "Transfer-Encoding: chunked"
-                : "Content-Length: " + body.Length.ToString(CultureInfo.InvariantCulture);
-            var head = new StringBuilder()
+            var framing = chunked ? "Transfer-Encoding: chunked" : ContentLength(body.Length);
+            using (var sendDeadline = new CancellationTokenSource(Timeout))
+            {
+                await stream.WriteAsync(RequestHead(baseAddress, method, path, framing), sendDeadline.Token);
+                await SendBodyAsync(stream, body, chunked, sendDeadline.Token);
+            }
+
+            using var receiveDeadline = new CancellationTokenSource(Timeout);
+            try
+            {
+                return await ReadResponseAsync(stream, receiveDeadline.Token);
+            }
+            catch (OperationCanceledException exception) when (receiveDeadline.IsCancellationRequested)
+            {
+                throw new TimeoutException($"No complete HTTP response arrived within {Timeout.TotalSeconds:0} s.", exception);
+            }
+        }
+
+        private static string ContentLength(int length) =>
+            "Content-Length: " + length.ToString(CultureInfo.InvariantCulture);
+
+        private static byte[] RequestHead(Uri baseAddress, HttpMethod method, string path, string framing) =>
+            Encoding.ASCII.GetBytes(new StringBuilder()
                 .Append(method.Method).Append(' ').Append(path).Append(" HTTP/1.1\r\n")
                 .Append("Host: ").Append(baseAddress.Authority).Append("\r\n")
                 .Append("Content-Type: ").Append(ContractHttp.JsonMediaType).Append("\r\n")
                 .Append(framing).Append("\r\n")
                 .Append("Connection: close\r\n\r\n")
-                .ToString();
-
-            using (var sendDeadline = new CancellationTokenSource(Timeout))
-            {
-                await stream.WriteAsync(Encoding.ASCII.GetBytes(head), sendDeadline.Token);
-                if (!chunked)
-                {
-                    // A declared length over the limit is answered before any body byte is read.
-                    var waited = System.Diagnostics.Stopwatch.StartNew();
-                    while (!stream.DataAvailable && waited.Elapsed < EarlyResponseWait)
-                    {
-                        await Task.Delay(TimeSpan.FromMilliseconds(20), sendDeadline.Token);
-                    }
-                }
-
-                await SendBodyAsync(stream, body, chunked, sendDeadline.Token);
-            }
-
-            return await ReadResponseAsync(stream);
-        }
+                .ToString());
 
         private static async Task SendBodyAsync(NetworkStream stream, byte[] body, bool chunked, CancellationToken ct)
         {
@@ -1524,9 +1434,8 @@ public sealed class ErrorContractTests
             }
         }
 
-        private static async Task<RawResponse> ReadResponseAsync(NetworkStream stream)
+        private static async Task<RawResponse> ReadResponseAsync(NetworkStream stream, CancellationToken ct)
         {
-            using var deadline = new CancellationTokenSource(Timeout);
             using var received = new MemoryStream();
             var buffer = new byte[16 * 1024];
             while (true)
@@ -1534,16 +1443,12 @@ public sealed class ErrorContractTests
                 int read;
                 try
                 {
-                    read = await stream.ReadAsync(buffer, deadline.Token);
+                    read = await stream.ReadAsync(buffer, ct);
                 }
                 catch (IOException)
                 {
                     // A reset after the response was written ends the exchange as a close does.
                     read = 0;
-                }
-                catch (OperationCanceledException) when (deadline.IsCancellationRequested)
-                {
-                    throw new TimeoutException($"No complete HTTP response arrived within {Timeout.TotalSeconds:0} s.");
                 }
 
                 if (read == 0)
@@ -1603,7 +1508,7 @@ public sealed class ErrorContractTests
                 : new RawResponse(status, headers.GetValueOrDefault("Content-Type"), headers, Encoding.UTF8.GetString(body));
         }
 
-        // Null until the final zero-size chunk has arrived; trailer fields are ignored.
+        // Null until the zero-size chunk and the blank line ending the trailers arrive; trailer fields are ignored.
         private static byte[]? Dechunk(ReadOnlySpan<byte> data)
         {
             using var output = new MemoryStream();
@@ -1625,7 +1530,10 @@ public sealed class ErrorContractTests
                 position += lineEnd + 2;
                 if (size == 0)
                 {
-                    return output.ToArray();
+                    var trailers = data[position..];
+                    return trailers.StartsWith("\r\n"u8) || trailers.IndexOf("\r\n\r\n"u8) >= 0
+                        ? output.ToArray()
+                        : null;
                 }
 
                 if (data.Length < position + size + 2)
@@ -1651,7 +1559,7 @@ public sealed class ErrorContractTests
 
         using var response = await GetAsync(host, path);
 
-        await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status404NotFound, ProblemCodes.NotFound);
+        await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status404NotFound, "not_found");
     }
 
     [Theory]
@@ -1667,7 +1575,7 @@ public sealed class ErrorContractTests
         using var response = await ContractHttp.SendAsync(host.Client, new HttpMethod(method), target);
 
         await ProblemAssert.AssertProblemAsync(
-            response, StatusCodes.Status405MethodNotAllowed, ProblemCodes.MethodNotAllowed);
+            response, StatusCodes.Status405MethodNotAllowed, "method_not_allowed");
         AssertNoWrite(store, before);
     }
 
@@ -1713,8 +1621,54 @@ public sealed class ErrorContractTests
         using var response = await SendValidAsync(host, store, kind);
 
         await ProblemAssert.AssertProblemAsync(
-            response, StatusCodes.Status500InternalServerError, ProblemCodes.InternalError);
+            response, StatusCodes.Status500InternalServerError, "internal_error");
         AssertFailedCallWroteNothing(store, member, before);
+    }
+
+    // A collaborator can cancel its own work without the client abandoning the request.
+    [Theory]
+    [MemberData(nameof(UnavailableCases))]
+    public async Task A_cancellation_on_a_live_request_is_internal_error_and_writes_nothing(string kind, string member)
+    {
+        var store = new FakeDataStore();
+        var before = SnapshotAll(store);
+        using var collaborator = new CancellationTokenSource();
+        collaborator.Cancel();
+        store.FailWith(name => name == member ? new OperationCanceledException(collaborator.Token) : null);
+        await using var host = await StartCancellationHostAsync(store);
+
+        using var response = await SendValidAsync(host, store, kind);
+
+        await ProblemAssert.AssertProblemAsync(
+            response, StatusCodes.Status500InternalServerError, "internal_error");
+        AssertFailedCallWroteNothing(store, member, before);
+
+        var entries = host.Logs.InCategory(ExceptionMappingCategory);
+        var failure = Assert.Single(entries, entry => entry.EventId.Id == 1);
+        Assert.Equal(Microsoft.Extensions.Logging.LogLevel.Error, failure.Level);
+        Assert.Equal(typeof(OperationCanceledException).FullName, failure.State["ExceptionType"]);
+        Assert.DoesNotContain(entries, entry => entry.EventId.Id == 3);
+    }
+
+    // Abandon a fully sent request while its store call still waits on the request token.
+    [Theory]
+    [MemberData(nameof(UnavailableCases))]
+    public async Task A_request_the_client_aborts_gets_no_response_and_writes_nothing(string kind, string member)
+    {
+        var store = new FakeDataStore();
+        var before = SnapshotAll(store);
+        var waitingStore = new AbortWaitingStore(store, member);
+        var host = await StartCancellationHostAsync(waitingStore, new FakeFormPermissions(store.KnownViewIds));
+        await using (host)
+        {
+            await SendAndAbortAsync(host, store, waitingStore, kind);
+        }
+
+        // Inspect the final log snapshot: the abort must be the only event from this middleware.
+        var abort = Assert.Single(host.Logs.InCategory(ExceptionMappingCategory));
+        Assert.Equal(3, abort.EventId.Id);
+        Assert.Equal(Microsoft.Extensions.Logging.LogLevel.Debug, abort.Level);
+        AssertNoWrite(store, before);
     }
 
     [Theory]
@@ -1730,7 +1684,7 @@ public sealed class ErrorContractTests
 
         // ProblemAssert requires Save-Outcome and Retry-After to be absent unless the outcome is unknown.
         await ProblemAssert.AssertProblemAsync(
-            response, StatusCodes.Status503ServiceUnavailable, ProblemCodes.DatabaseUnavailable);
+            response, StatusCodes.Status503ServiceUnavailable, "database_unavailable");
         AssertFailedCallWroteNothing(store, member, before);
     }
 
@@ -1745,12 +1699,18 @@ public sealed class ErrorContractTests
         using var response = await SendValidAsync(host, store, kind);
 
         await ProblemAssert.AssertProblemAsync(
-            response, StatusCodes.Status503ServiceUnavailable, ProblemCodes.DatabaseUnavailable, outcomeUnknown: true);
+            response, StatusCodes.Status503ServiceUnavailable, "database_unavailable", outcomeUnknown: true);
         Assert.Contains(store.Calls, call => call.Method == member);
     }
 
-    // A request of each kind that succeeds against an unfailed store, on form 904 and its first active record.
     private static Task<HttpResponseMessage> SendValidAsync(ApiHost host, FakeDataStore store, string kind)
+    {
+        var (viewId, recordId, body) = ValidRequest(store, kind);
+        return SendAsync(host, kind, viewId, recordId, body);
+    }
+
+    // A request of each kind that succeeds against an unfailed store, on form 904 and its first active record.
+    private static (string ViewId, string RecordId, string? Body) ValidRequest(FakeDataStore store, string kind)
     {
         var name = TextFieldOf(FakeForms.WithRecords());
         string? body = kind switch
@@ -1760,7 +1720,73 @@ public sealed class ErrorContractTests
             _ => null,
         };
         var viewId = WithRecords.ToString(CultureInfo.InvariantCulture);
-        return SendAsync(host, kind, viewId, ActiveRecord(store, WithRecords).GlobalRecordId, body);
+        return (viewId, ActiveRecord(store, WithRecords).GlobalRecordId, body);
+    }
+
+    private static readonly string ExceptionMappingCategory = typeof(ExceptionMappingMiddleware).FullName!;
+
+    // Enable the abort event in both tests so its absence on a live request is meaningful.
+    private static Task<ApiHost> StartCancellationHostAsync(IDataStore store, FakeFormPermissions? permissions = null) =>
+        ApiHost.StartAsync(new ApiHostOptions
+        {
+            DataStore = store,
+            Permissions = permissions,
+            Settings = new Dictionary<string, string?> { [$"Logging:LogLevel:{ExceptionMappingCategory}"] = "Debug" },
+        });
+
+    private static async Task SendAndAbortAsync(ApiHost host, FakeDataStore store, AbortWaitingStore waitingStore, string kind)
+    {
+        var (viewId, recordId, body) = ValidRequest(store, kind);
+        var (method, path) = Route(kind, viewId, recordId);
+        byte[] payload = body is null ? [] : Encoding.UTF8.GetBytes(body);
+        string headers = $"{method} {path} HTTP/1.1\r\nHost: {host.BaseAddress.Authority}\r\nConnection: close\r\n";
+        if (body is not null)
+        {
+            headers += $"Content-Type: {ContractHttp.JsonMediaType}\r\n"
+                + FormattableString.Invariant($"Content-Length: {payload.Length}\r\n");
+        }
+
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        using var client = new TcpClient(AddressFamily.InterNetwork);
+        await client.ConnectAsync(IPAddress.Loopback, host.BaseAddress.Port, deadline.Token);
+        using var stream = client.GetStream();
+        await stream.WriteAsync(Encoding.ASCII.GetBytes(headers + "\r\n"), deadline.Token);
+        await stream.WriteAsync(payload, deadline.Token);
+
+        var requestToken = await waitingStore.Entered.WaitAsync(deadline.Token);
+        Assert.True(requestToken.CanBeCanceled, "The store did not receive a cancellable request token.");
+        Assert.False(requestToken.IsCancellationRequested, "The request was already canceled before the client left.");
+
+        // Send a FIN while retaining the receive side: any byte before EOF or reset is a response.
+        client.Client.Shutdown(SocketShutdown.Send);
+        try
+        {
+            Assert.Equal(0, await stream.ReadAsync(new byte[1], deadline.Token));
+        }
+        catch (IOException ex) when (ex.InnerException is SocketException { SocketErrorCode: SocketError.ConnectionReset })
+        {
+            // The peer reset the connection before there were any bytes to read.
+        }
+
+        await WaitForClientAbortLogAsync(host.Logs);
+    }
+
+    private static async Task WaitForClientAbortLogAsync(LogCapture logs)
+    {
+        // Kestrel can finish the transport before middleware logs on the request thread.
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        do
+        {
+            if (logs.InCategory(ExceptionMappingCategory).Any(entry => entry.EventId.Id == 3))
+            {
+                return;
+            }
+
+            await Task.Delay(TimeSpan.FromMilliseconds(20));
+        }
+        while (System.Diagnostics.Stopwatch.GetElapsedTime(started) < TimeSpan.FromSeconds(10));
+
+        Assert.Fail("The middleware did not log a client abort after the TCP send half-close.");
     }
 
     // The failing member was reached, and the injected failure left every record as it was; a failing write is
@@ -1771,6 +1797,70 @@ public sealed class ErrorContractTests
         Assert.All(store.WriteCalls, call => Assert.Equal(member, call.Method));
         Assert.True(store.WriteCalls.Count <= 1, "More than one write was attempted.");
         Assert.Equal(before, SnapshotAll(store));
+    }
+
+    // Delegate normal calls, but wait for RequestAborted at the selected boundary without calling the inner store.
+    private sealed class AbortWaitingStore(FakeDataStore inner, string member) : IDataStore
+    {
+        private readonly TaskCompletionSource<CancellationToken> entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task<CancellationToken> Entered => entered.Task;
+
+        public Task<IReadOnlyList<FormSummary>> ListFormsAsync(CancellationToken ct) =>
+            ForwardAsync(() => inner.ListFormsAsync(ct), ct);
+
+        public Task<FormDefinition> GetFormAsync(int viewId, CancellationToken ct) =>
+            inner.GetFormAsync(viewId, ct);
+
+        public Task<string?> GetCheckCodeAsync(int viewId, CancellationToken ct) =>
+            inner.GetCheckCodeAsync(viewId, ct);
+
+        public Task<int> CountRecordsAsync(int viewId, bool includeDeleted, CancellationToken ct) =>
+            ForwardAsync(() => inner.CountRecordsAsync(viewId, includeDeleted, ct), ct);
+
+        public Task<ListResponse> ListRecordsAsync(int viewId, string? q, bool includeDeleted, int page, int pageSize, CancellationToken ct) =>
+            ForwardAsync(() => inner.ListRecordsAsync(viewId, q, includeDeleted, page, pageSize, ct), ct);
+
+        public Task<RecordDto?> GetRecordAtAsync(int viewId, int position, bool includeDeleted, CancellationToken ct) =>
+            ForwardAsync(() => inner.GetRecordAtAsync(viewId, position, includeDeleted, ct), ct);
+
+        public Task<RecordDto?> GetRecordAsync(int viewId, string globalRecordId, CancellationToken ct) =>
+            ForwardAsync(() => inner.GetRecordAsync(viewId, globalRecordId, ct), ct);
+
+        public Task<RecordDto> CreateRecordAsync(int viewId, IReadOnlyDictionary<string, object?> values, CancellationToken ct) =>
+            ForwardAsync(() => inner.CreateRecordAsync(viewId, values, ct), ct);
+
+        public Task<RecordDto?> UpdateRecordAsync(int viewId, string globalRecordId, IReadOnlyDictionary<string, object?> values, CancellationToken ct) =>
+            ForwardAsync(() => inner.UpdateRecordAsync(viewId, globalRecordId, values, ct), ct);
+
+        public Task<bool> SoftDeleteRecordAsync(int viewId, string globalRecordId, CancellationToken ct) =>
+            ForwardAsync(() => inner.SoftDeleteRecordAsync(viewId, globalRecordId, ct), ct);
+
+        public Task<SearchResponse> SearchAsync(int viewId, IReadOnlyList<SearchCriterion> criteria, bool includeDeleted, CancellationToken ct) =>
+            ForwardAsync(() => inner.SearchAsync(viewId, criteria, includeDeleted, ct), ct);
+
+        public Task PingAsync(CancellationToken ct) => inner.PingAsync(ct);
+
+        private Task<T> ForwardAsync<T>(
+            Func<Task<T>> forward, CancellationToken ct, [System.Runtime.CompilerServices.CallerMemberName] string caller = "") =>
+            caller == member ? WaitForAbortAsync<T>(ct) : forward();
+
+        private async Task<T> WaitForAbortAsync<T>(CancellationToken ct)
+        {
+            var canceled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var registration = ct.Register(() => canceled.TrySetResult());
+            entered.TrySetResult(ct);
+            try
+            {
+                await canceled.Task.WaitAsync(TimeSpan.FromSeconds(30));
+            }
+            catch (TimeoutException ex)
+            {
+                throw new TimeoutException($"{member} did not receive request cancellation.", ex);
+            }
+
+            throw new OperationCanceledException(ct);
+        }
     }
 
     // ---------------------------------------------------------------- health: the plain JSON exception
@@ -1804,7 +1894,7 @@ public sealed class ErrorContractTests
 
         using var response = await GetAsync(host, $"{RecordsPath(Empty)}/at/1");
 
-        await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status404NotFound, ProblemCodes.PositionOutOfRange);
+        await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status404NotFound, "position_out_of_range");
     }
 
     [Fact]

@@ -1,6 +1,5 @@
 using System.Text;
 using System.Text.Json;
-using EpiInfo.Api.Errors;
 using EpiInfo.Api.Hosting;
 using EpiInfo.Api.Tests.Infrastructure;
 using Microsoft.AspNetCore.Http;
@@ -25,6 +24,8 @@ namespace EpiInfo.Api.Tests.Contract;
 public sealed class ClientHostingTests : IAsyncLifetime
 {
     private const string DistDirectoryPrefix = "epiinfo-dist-";
+
+    private const string DistCleanupFailureKey = "ClientHostingTests.DistCleanupFailure";
 
     private const string ReservedApiPrefix = "reserved-api-";
 
@@ -72,7 +73,10 @@ public sealed class ClientHostingTests : IAsyncLifetime
         { "GET", "/health" },
     };
 
-    /// <summary>Writes the client and the decoys, then starts the API over a fake store with that dist directory.</summary>
+    /// <summary>
+    /// Writes the client and the decoys, then starts the API over a fake store. If setup fails, attempts to delete
+    /// the dist directory before rethrowing the setup exception with any cleanup failure type attached.
+    /// </summary>
     public async Task InitializeAsync()
     {
         try
@@ -89,21 +93,33 @@ public sealed class ClientHostingTests : IAsyncLifetime
                 Settings = new Dictionary<string, string?> { [ClientAssets.DistPathKey] = dist },
             });
         }
-        catch
+        catch (Exception failure)
         {
-            // A failed start leaves no host to release the directory, and the test framework may not dispose an
-            // instance whose initialisation failed, so the directory is removed here before the failure propagates.
-            await DeleteDistAsync();
+            await DeleteDistAfterFailureAsync(failure);
             throw;
         }
     }
 
-    /// <summary>Stops the host first, so its file provider releases the directory, then deletes the directory.</summary>
+    /// <summary>
+    /// Clears the host reference and disposes the host before attempting to delete the dist directory, even if
+    /// disposal fails. If both fail, rethrows the host failure with the cleanup failure type attached.
+    /// </summary>
     public async Task DisposeAsync()
     {
-        if (host is not null)
+        var activeHost = host;
+        host = null;
+
+        try
         {
-            await host.DisposeAsync();
+            if (activeHost is not null)
+            {
+                await activeHost.DisposeAsync();
+            }
+        }
+        catch (Exception failure)
+        {
+            await DeleteDistAfterFailureAsync(failure);
+            throw;
         }
 
         await DeleteDistAsync();
@@ -159,7 +175,7 @@ public sealed class ClientHostingTests : IAsyncLifetime
     {
         using var response = await GetAsync(Host, path);
 
-        await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status404NotFound, ProblemCodes.NotFound);
+        await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status404NotFound, "not_found");
         AssertNeitherClientNorDecoy(await response.Content.ReadAsStringAsync());
     }
 
@@ -171,7 +187,7 @@ public sealed class ClientHostingTests : IAsyncLifetime
         await ProblemAssert.AssertProblemAsync(
             response,
             StatusCodes.Status405MethodNotAllowed,
-            ProblemCodes.MethodNotAllowed);
+            "method_not_allowed");
         AssertNeitherClientNorDecoy(await response.Content.ReadAsStringAsync());
     }
 
@@ -237,7 +253,7 @@ public sealed class ClientHostingTests : IAsyncLifetime
         }
 
         using var api = await GetAsync(bare, "/api/nope");
-        await ProblemAssert.AssertProblemAsync(api, StatusCodes.Status404NotFound, ProblemCodes.NotFound);
+        await ProblemAssert.AssertProblemAsync(api, StatusCodes.Status404NotFound, "not_found");
     }
 
     // ---------------------------------------------------------------- helpers
@@ -250,7 +266,7 @@ public sealed class ClientHostingTests : IAsyncLifetime
     {
         Assert.Equal(StatusCodes.Status200OK, (int)response.StatusCode);
         Assert.Equal(JsonMediaType, response.Content.Headers.ContentType?.MediaType);
-        Assert.NotEqual(ApiProblem.ContentType, response.Content.Headers.ContentType?.MediaType);
+        Assert.NotEqual(ProblemAssert.MediaType, response.Content.Headers.ContentType?.MediaType);
 
         using var document = JsonDocument.Parse(body);
         var root = document.RootElement;
@@ -276,8 +292,20 @@ public sealed class ClientHostingTests : IAsyncLifetime
         await File.WriteAllTextAsync(path, content, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
     }
 
-    // One retry covers a handle the stopped host's file provider has not yet released; a second failure fails the
-    // test, so a leaked directory is reported rather than left behind silently.
+    private async Task DeleteDistAfterFailureAsync(Exception failure)
+    {
+        try
+        {
+            await DeleteDistAsync();
+        }
+        catch (Exception cleanupFailure)
+        {
+            failure.Data[DistCleanupFailureKey] = cleanupFailure.GetType().FullName;
+        }
+    }
+
+    // Retry once for a file handle the host has not yet released. A second failure is reported either directly or
+    // on the earlier lifecycle exception.
     private async Task DeleteDistAsync()
     {
         try

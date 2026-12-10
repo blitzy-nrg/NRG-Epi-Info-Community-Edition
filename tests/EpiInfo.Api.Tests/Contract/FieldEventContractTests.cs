@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -6,7 +7,9 @@ using EpiInfo.Api.Http;
 using EpiInfo.Api.Services;
 using EpiInfo.Api.Tests.Infrastructure;
 using EpiInfo.CheckCode;
+using EpiInfo.Domain;
 using EpiInfo.Domain.Contracts;
+using EpiInfo.Domain.Exceptions;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging;
 using Xunit;
@@ -16,13 +19,14 @@ namespace EpiInfo.Api.Tests.Contract;
 /// <summary>
 /// The field-event contract over the in-memory store: the request shape of
 /// <c>POST /api/forms/{viewId}/checkcode/field-event</c>, its value typing and field resolution, the complete
-/// record handed to the interpreter, assignment conversion, the empty response of a form with no program, and the
-/// <c>GET /api/forms/{viewId}</c> fallback when the interpreter's analysis throws. No test needs a database.
+/// record handed to the interpreter, assignment conversion, and the empty response of a form with no program.
+/// Also covers the <c>GET /api/forms/{viewId}</c> analysis fallback and the DATA-01 guarantee that record GETs
+/// by id and ordinal return stored values without loading or running check code or writing. No test needs a database.
 /// </summary>
 /// <remarks>
 /// <para>
-/// Every test starts its own <see cref="FakeDataStore"/> and <see cref="ApiHost"/>. Fields are chosen at run time
-/// from the definition of <see cref="FakeForms.Typed"/> by their field type, so no field name is repeated here.
+/// Each test uses its own <see cref="FakeDataStore"/>, and HTTP tests also start their own <see cref="ApiHost"/>.
+/// The typed field-event cases choose fields at run time from the definition of <see cref="FakeForms.Typed"/> by their field type.
 /// </para>
 /// <para>
 /// No test depends on check-code evaluation. A <see cref="RecordingInterpreter"/> captures what the service
@@ -360,6 +364,168 @@ public sealed class FieldEventContractTests
         var assigned = root.GetProperty("assigned");
         Assert.Equal(JsonValueKind.Object, assigned.ValueKind);
         Assert.Empty(assigned.EnumerateObject());
+    }
+
+    // ---------------------------------------------------------------- program loading
+
+    public static TheoryData<string?, string?> StoredProgramCases()
+    {
+        var program = $" \r\n{TypedWithProgram().Program}\r\n\t ";
+        return new TheoryData<string?, string?>
+        {
+            { null, null },
+            { "", null },
+            { "   ", null },
+            { "\r\n\t ", null },
+            { program, program },
+        };
+    }
+
+    [Theory]
+    [MemberData(nameof(StoredProgramCases))]
+    public async Task A_stored_program_is_passed_to_the_interpreter_unchanged_unless_blank(string? program, string? expected)
+    {
+        var store = new FakeDataStore(FakeForms.Typed().WithProgram(program));
+        var storedProgram = await store.GetCheckCodeAsync(FakeForms.TypedViewId, CancellationToken.None);
+        var interpreter = new RecordingInterpreter();
+        await using var host = await StartAsync(interpreter, store);
+
+        using var response = await PostFieldEventAsync(
+            host, Body(Quote(FieldAfter), Quote(TypedField(FieldType.Text).Name), "{}"));
+
+        await ReadJsonAsync(response);
+        var call = Assert.Single(interpreter.Calls);
+        Assert.Multiple(
+            () => Assert.Equal(expected, storedProgram),
+            () => Assert.Equal(expected, call.Program));
+    }
+
+    [Fact]
+    public async Task Reading_a_program_for_an_unknown_form_throws_form_not_found()
+    {
+        var store = new FakeDataStore(FakeForms.Typed());
+
+        var exception = await Assert.ThrowsAsync<FormNotFoundException>(
+            () => store.GetCheckCodeAsync(FakeForms.EmptyViewId, CancellationToken.None));
+
+        Assert.Equal(FakeForms.EmptyViewId, exception.ViewId);
+    }
+
+    // ---------------------------------------------------------------- DATA-01: record loads are read-only
+
+    [Fact]
+    public async Task Record_reads_by_ordinal_and_id_return_stored_values_without_check_code_or_writes()
+    {
+        var form = FakeForms.WithRecords().WithProgram($"""
+            FIELD {FakeForms.Name}
+              BEFORE
+                ASSIGN {FakeForms.Score} = (.)
+              END-BEFORE
+              AFTER
+                CLEAR {FakeForms.Name}
+              END-AFTER
+            END-FIELD
+            FIELD {FakeForms.Score}
+              BEFORE
+                DISABLE {FakeForms.Name}
+              END-BEFORE
+              AFTER
+                ASSIGN {FakeForms.Score} = (.)
+              END-AFTER
+            END-FIELD
+            """);
+        var seeds = form.Records.Select((seed, index) => seed with
+        {
+            GlobalRecordId = $"00000000-0000-0000-0000-{index + 1:D12}",
+        }).ToArray();
+        var store = new FakeDataStore(form with { Records = seeds });
+        var interpreter = new RecordLoadInterpreterSpy();
+        await using var host = await StartAsync(interpreter, store);
+        var viewId = form.Definition.ViewId;
+        var recordsPath = $"{FormPath(form)}/records";
+        var expectedReads = new List<FakeCall>();
+
+        // The fake assigns consecutive keys in seed order, which also gives the ordinal with deleted rows included.
+        for (var i = 0; i < seeds.Length; i++)
+        {
+            var seed = seeds[i];
+            var ordinal = i + 1;
+            await AssertStoredRecordAsync(host, $"{recordsPath}/at/{ordinal}?includeDeleted=true", seed, ordinal);
+            await AssertStoredRecordAsync(host, $"{recordsPath}/{seed.GlobalRecordId}", seed, ordinal);
+            expectedReads.Add(new FakeCall(nameof(IDataStore.GetRecordAtAsync), viewId, null, null));
+            expectedReads.Add(new FakeCall(nameof(IDataStore.GetRecordAsync), viewId, seed.GlobalRecordId, null));
+        }
+
+        Assert.Empty(interpreter.Calls);
+        Assert.Equal(expectedReads, store.Calls);
+        Assert.Empty(store.WriteCalls);
+        Assert.Empty(host.Logs.CheckCodeEntries);
+
+        var storedRows = store.Records(viewId);
+        Assert.Equal(seeds.Select(seed => seed.GlobalRecordId), storedRows.Select(row => row.GlobalRecordId));
+        for (var i = 0; i < seeds.Length; i++)
+        {
+            Assert.Equal(i + 1, storedRows[i].UniqueKey);
+            Assert.Equal(seeds[i].RecStatus, storedRows[i].RecStatus);
+            Assert.Equal(
+                seeds[i].Values.OrderBy(field => field.Key, StringComparer.Ordinal),
+                storedRows[i].Values.OrderBy(field => field.Key, StringComparer.Ordinal));
+        }
+    }
+
+    private static async Task AssertStoredRecordAsync(ApiHost host, string path, FakeRecordSeed seed, int uniqueKey)
+    {
+        using var response = await ContractHttp.SendAsync(host.Client, HttpMethod.Get, path);
+        var root = await ReadJsonAsync(response);
+        Assert.Equal(seed.GlobalRecordId, root.GetProperty("globalRecordId").GetString());
+        Assert.Equal(uniqueKey, root.GetProperty("uniqueKey").GetInt32());
+        Assert.Equal(seed.RecStatus, root.GetProperty("recStatus").GetInt32());
+
+        var values = root.GetProperty("values");
+        Assert.Equal(
+            new[] { FakeForms.Name, FakeForms.Score },
+            values.EnumerateObject().Select(field => field.Name).Order(StringComparer.Ordinal));
+        Assert.Equal(Assert.IsType<string>(seed.Values[FakeForms.Name]), values.GetProperty(FakeForms.Name).GetString());
+        var score = values.GetProperty(FakeForms.Score);
+        if (seed.Values[FakeForms.Score] is { } storedScore)
+        {
+            Assert.Equal(Assert.IsType<double>(storedScore), score.GetDouble());
+        }
+        else
+        {
+            Assert.Equal(JsonValueKind.Null, score.ValueKind);
+        }
+    }
+
+    /// <summary>Records every interpreter entry point, even if the caller discards its result.</summary>
+    private sealed class RecordLoadInterpreterSpy : CheckCodeInterpreter
+    {
+        private readonly ConcurrentQueue<string> calls = new();
+
+        public IReadOnlyList<string> Calls => calls.ToArray();
+
+        public override IReadOnlyList<Diagnostic> Analyze(string formName, string? program)
+        {
+            calls.Enqueue(nameof(Analyze));
+            return base.Analyze(formName, program);
+        }
+
+        public override FieldEventResponse Run(
+            string formName,
+            string? program,
+            string eventName,
+            string fieldName,
+            IReadOnlyDictionary<string, object?> values)
+        {
+            calls.Enqueue(nameof(Run));
+            return base.Run(formName, program, eventName, fieldName, values);
+        }
+
+        public override IReadOnlyList<CheckCodeBlock> ListBlocks(string? program)
+        {
+            calls.Enqueue(nameof(ListBlocks));
+            return base.ListBlocks(program);
+        }
     }
 
     // ---------------------------------------------------------------- assignment conversion

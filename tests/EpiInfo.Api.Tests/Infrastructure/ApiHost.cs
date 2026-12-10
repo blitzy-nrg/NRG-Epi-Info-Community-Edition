@@ -1,5 +1,8 @@
 using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
+using System.Net;
+using System.Text;
+using System.Text.Json;
 using EpiInfo.Api.Hosting;
 using EpiInfo.CheckCode;
 using EpiInfo.Domain;
@@ -9,11 +12,13 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using Xunit;
 
 namespace EpiInfo.Api.Tests.Infrastructure;
 
@@ -412,6 +417,380 @@ public sealed class ApiHost : IAsyncDisposable
         {
             failure.Data[DisposeFailureKey] = disposeFailure.GetType().FullName;
         }
+    }
+}
+
+/// <summary>Builds and sends the requests of the contract tests.</summary>
+internal static class ContractHttp
+{
+    /// <summary>The media type every JSON request body is sent with.</summary>
+    public const string JsonMediaType = "application/json";
+
+    /// <summary>The media type of <see cref="Text"/>.</summary>
+    public const string TextMediaType = "text/plain";
+
+    /// <summary>A UTF-8 body sent as <c>application/json</c> (with a <c>charset</c> parameter, which the API ignores).</summary>
+    /// <param name="raw">The body text, sent as is, so malformed JSON can be sent too.</param>
+    /// <returns>The content; the request that carries it disposes it.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="raw"/> is null.</exception>
+    public static HttpContent Json(string raw)
+    {
+        ArgumentNullException.ThrowIfNull(raw);
+        return new StringContent(raw, Encoding.UTF8, JsonMediaType);
+    }
+
+    /// <summary>A UTF-8 body sent as <c>text/plain</c>, for the 415 cases.</summary>
+    /// <param name="raw">The body text.</param>
+    /// <returns>The content; the request that carries it disposes it.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="raw"/> is null.</exception>
+    public static HttpContent Text(string raw)
+    {
+        ArgumentNullException.ThrowIfNull(raw);
+        return new StringContent(raw, Encoding.UTF8, TextMediaType);
+    }
+
+    /// <summary>Sends one request and returns its buffered response.</summary>
+    /// <param name="client">The host's client; <paramref name="path"/> is resolved against its base address.</param>
+    /// <param name="method">The HTTP method.</param>
+    /// <param name="path">The path and query, for example <c>/api/forms/904/records?page=2</c>.</param>
+    /// <param name="content">The body, or null for none; it is disposed with the request.</param>
+    /// <param name="headers">
+    /// Extra headers, sent without validation; a content header (for example <c>Content-Type</c>) goes on the
+    /// content.
+    /// </param>
+    /// <returns>The response, with its body already read; the caller disposes it.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="client"/>, <paramref name="method"/> or <paramref name="path"/> is null.</exception>
+    /// <exception cref="ArgumentException">A header can be placed neither on the request nor on its content.</exception>
+    public static async Task<HttpResponseMessage> SendAsync(
+        HttpClient client,
+        HttpMethod method,
+        string path,
+        HttpContent? content = null,
+        IEnumerable<KeyValuePair<string, string>>? headers = null)
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        ArgumentNullException.ThrowIfNull(method);
+        ArgumentNullException.ThrowIfNull(path);
+
+        using var request = new HttpRequestMessage(method, path) { Content = content };
+        foreach (var (name, value) in headers ?? [])
+        {
+            if (!request.Headers.TryAddWithoutValidation(name, value)
+                && (content is null || !content.Headers.TryAddWithoutValidation(name, value)))
+            {
+                throw new ArgumentException($"The header {name} cannot be sent on this request.", nameof(headers));
+            }
+        }
+
+        return await client.SendAsync(request, HttpCompletionOption.ResponseContentRead);
+    }
+}
+
+/// <summary>
+/// The one assertion of the API's problem body: status, exact content type, exact member set,
+/// fixed <c>detail</c>, the <c>errors</c> shape, and the <c>Retry-After</c> and <c>Save-Outcome</c> headers.
+/// </summary>
+internal static class ProblemAssert
+{
+    /// <summary>The exact media type of a contract problem response.</summary>
+    public const string MediaType = "application/problem+json";
+
+    /// <summary>The <c>detail</c> of a 503 whose commit the database did not confirm, written out as the contract fixes it.</summary>
+    public const string OutcomeUnknownDetail =
+        "The database did not confirm the save; reload the record before saving again.";
+
+    private const string ErrorsMember = "errors";
+
+    private static readonly string[] BaseMembers = ["type", "title", "status", "detail", "code"];
+
+    // Pin the wire contract independently of the production catalog, including codes passed by callers.
+    private static readonly Dictionary<string, (int Status, string Detail)> ExpectedProblems = new(StringComparer.Ordinal)
+    {
+        ["bad_request"] = (400, "The request is not valid."),
+        ["unknown_field"] = (400, "The request names a field that is not on this form."),
+        ["unsupported_field"] = (400, "The request names a field whose type is not supported here."),
+        ["validation_failed"] = (400, "One or more fields failed validation."),
+        ["empty_record"] = (400, "An empty record cannot be saved."),
+        ["invalid_criteria"] = (400, "The search criteria are not valid."),
+        ["permission_denied"] = (403, "The database login does not have permission for this change."),
+        ["form_not_found"] = (404, "The form was not found."),
+        ["record_not_found"] = (404, "The record was not found."),
+        ["position_out_of_range"] = (404, "There is no record at that position."),
+        ["not_found"] = (404, "The requested resource was not found."),
+        ["method_not_allowed"] = (405, "The HTTP method is not allowed for this resource."),
+        ["record_deleted"] = (409, "The record has been deleted and cannot be edited."),
+        ["payload_too_large"] = (413, "The request body is larger than 1 MB."),
+        ["unsupported_media_type"] = (415, "The request content type must be application/json."),
+        ["internal_error"] = (500, "An unexpected error occurred."),
+        ["database_unavailable"] = (503, "The database is unavailable; try again later."),
+    };
+
+    /// <summary>Asserts a problem response given as raw parts, so a response read off a socket is judged alike.</summary>
+    /// <param name="actualStatus">The response status.</param>
+    /// <param name="contentType">The <c>Content-Type</c> header value, or null when absent.</param>
+    /// <param name="headers">Every response and content header; names are matched ignoring case.</param>
+    /// <param name="body">The response body text.</param>
+    /// <param name="status">The expected status.</param>
+    /// <param name="code">The expected contract code.</param>
+    /// <param name="outcomeUnknown">
+    /// True when the problem must be the unconfirmed-commit 503 <c>database_unavailable</c>: the reload <c>detail</c> and
+    /// <c>Save-Outcome: unknown</c>. False requires the header to be absent.
+    /// </param>
+    /// <returns>A detached copy of the body's root object.</returns>
+    public static JsonElement AssertProblem(
+        int actualStatus,
+        string? contentType,
+        IReadOnlyDictionary<string, string> headers,
+        string body,
+        int status,
+        string code,
+        bool outcomeUnknown = false)
+    {
+        ArgumentNullException.ThrowIfNull(headers);
+        ArgumentNullException.ThrowIfNull(body);
+
+        var expected = ExpectationFor(code);
+        Assert.True(expected.Status == status, $"Contract code '{code}' requires status {expected.Status}, not {status}.");
+        Assert.True(
+            !outcomeUnknown || (status == 503 && code == "database_unavailable"),
+            $"Save-Outcome: unknown applies only to 503 database_unavailable, not {status} {code}.");
+
+        Assert.True(
+            actualStatus == status,
+            $"Expected status {status} ({code}) but got {actualStatus}. Body: {Shorten(body)}");
+        Assert.Equal(MediaType, contentType);
+
+        using var document = JsonDocument.Parse(body);
+        var root = document.RootElement;
+        Assert.Equal(JsonValueKind.Object, root.ValueKind);
+
+        // Only a 400 that names keys carries errors; empty_record is the one 400 without them.
+        var expectsErrors = status == 400 && code != "empty_record";
+        string[] expectedMembers = expectsErrors ? [.. BaseMembers, ErrorsMember] : BaseMembers;
+        Assert.Equal(expectedMembers, root.EnumerateObject().Select(member => member.Name).ToArray());
+
+        Assert.Equal("about:blank", StringMember(root, "type"));
+        Assert.Equal(ReasonPhrases.GetReasonPhrase(status), StringMember(root, "title"));
+        var statusMember = root.GetProperty("status");
+        Assert.Equal(JsonValueKind.Number, statusMember.ValueKind);
+        Assert.Equal(status, statusMember.GetInt32());
+        Assert.Equal(outcomeUnknown ? OutcomeUnknownDetail : expected.Detail, StringMember(root, "detail"));
+        Assert.Equal(code, StringMember(root, "code"));
+
+        if (expectsErrors)
+        {
+            var errors = root.GetProperty(ErrorsMember);
+            Assert.Equal(JsonValueKind.Object, errors.ValueKind);
+            Assert.NotEmpty(errors.EnumerateObject());
+            foreach (var entry in errors.EnumerateObject())
+            {
+                Assert.Equal(JsonValueKind.Array, entry.Value.ValueKind);
+                Assert.True(entry.Value.GetArrayLength() > 0, $"The errors entry {entry.Name} has no message.");
+                Assert.All(entry.Value.EnumerateArray(), message => Assert.Equal(JsonValueKind.String, message.ValueKind));
+            }
+        }
+
+        // The API never sets Retry-After, on a 503 or anywhere else.
+        Assert.False(TryGetHeader(headers, "Retry-After", out _), "A problem response carries Retry-After.");
+
+        var hasSaveOutcome = TryGetHeader(headers, "Save-Outcome", out var saveOutcome);
+        if (outcomeUnknown)
+        {
+            Assert.True(hasSaveOutcome, "The unconfirmed-commit 503 has no Save-Outcome header.");
+            Assert.Equal("unknown", saveOutcome);
+        }
+        else
+        {
+            Assert.False(hasSaveOutcome, "A problem response other than an unconfirmed commit carries Save-Outcome.");
+        }
+
+        return root.Clone();
+    }
+
+    /// <summary>Reads <paramref name="response"/> and asserts it as <see cref="AssertProblem"/> does.</summary>
+    /// <param name="response">The buffered response.</param>
+    /// <param name="status">The expected status.</param>
+    /// <param name="code">The expected <c>code</c>.</param>
+    /// <param name="outcomeUnknown">Whether the problem must be the unconfirmed-commit 503.</param>
+    /// <returns>A detached copy of the body's root object.</returns>
+    public static async Task<JsonElement> AssertProblemAsync(
+        HttpResponseMessage response,
+        int status,
+        string code,
+        bool outcomeUnknown = false)
+    {
+        ArgumentNullException.ThrowIfNull(response);
+
+        var headers = CollectHeaders(response);
+        var body = await response.Content.ReadAsStringAsync();
+        TryGetHeader(headers, "Content-Type", out var contentType);
+        return AssertProblem((int)response.StatusCode, contentType, headers, body, status, code, outcomeUnknown);
+    }
+
+    /// <summary>
+    /// Every response and content header of <paramref name="response"/> as sent, by name ignoring case; repeated
+    /// values are joined with <c>", "</c>.
+    /// </summary>
+    /// <param name="response">The response.</param>
+    /// <returns>The headers.</returns>
+    public static Dictionary<string, string> CollectHeaders(HttpResponseMessage response)
+    {
+        ArgumentNullException.ThrowIfNull(response);
+
+        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (name, values) in response.Headers.NonValidated)
+        {
+            headers[name] = values.ToString();
+        }
+
+        foreach (var (name, values) in response.Content.Headers.NonValidated)
+        {
+            headers[name] = values.ToString();
+        }
+
+        return headers;
+    }
+
+    /// <summary>Asserts the <c>errors</c> keys in order, and each key's messages exactly.</summary>
+    /// <param name="problem">A problem body returned by <see cref="AssertProblem"/>.</param>
+    /// <param name="expected">The keys in report order, each with its messages in order.</param>
+    public static void AssertErrors(JsonElement problem, params (string Key, string[] Messages)[] expected)
+    {
+        ArgumentNullException.ThrowIfNull(expected);
+
+        var actual = ErrorsOf(problem);
+        Assert.Equal(expected.Select(entry => entry.Key).ToArray(), actual.Select(entry => entry.Key).ToArray());
+        for (var i = 0; i < expected.Length; i++)
+        {
+            Assert.Equal(expected[i].Messages, actual[i].Messages);
+        }
+    }
+
+    /// <summary>Asserts the <c>errors</c> keys in order, without comparing messages.</summary>
+    /// <param name="problem">A problem body returned by <see cref="AssertProblem"/>.</param>
+    /// <param name="keys">The keys in report order.</param>
+    public static void AssertErrorKeys(JsonElement problem, params string[] keys)
+    {
+        ArgumentNullException.ThrowIfNull(keys);
+        Assert.Equal(keys, ErrorsOf(problem).Select(entry => entry.Key).ToArray());
+    }
+
+    /// <summary>The contract's fixed <c>detail</c> sentence for <paramref name="code"/>.</summary>
+    /// <param name="code">The contract code.</param>
+    /// <returns>The sentence.</returns>
+    public static string Detail(string code) => ExpectationFor(code).Detail;
+
+    private static (int Status, string Detail) ExpectationFor(string code)
+    {
+        ArgumentNullException.ThrowIfNull(code);
+        Assert.True(ExpectedProblems.TryGetValue(code, out var expectation), $"'{code}' is not a contract problem code.");
+        return expectation;
+    }
+
+    private static (string Key, string[] Messages)[] ErrorsOf(JsonElement problem)
+    {
+        Assert.True(problem.TryGetProperty(ErrorsMember, out var errors), "The problem body has no errors member.");
+        return errors.EnumerateObject()
+            .Select(entry => (entry.Name, entry.Value.EnumerateArray().Select(message => message.GetString() ?? string.Empty).ToArray()))
+            .ToArray();
+    }
+
+    private static string? StringMember(JsonElement root, string name)
+    {
+        var member = root.GetProperty(name);
+        Assert.Equal(JsonValueKind.String, member.ValueKind);
+        return member.GetString();
+    }
+
+    private static bool TryGetHeader(IReadOnlyDictionary<string, string> headers, string name, out string? value)
+    {
+        foreach (var (key, candidate) in headers)
+        {
+            if (string.Equals(key, name, StringComparison.OrdinalIgnoreCase))
+            {
+                value = candidate;
+                return true;
+            }
+        }
+
+        value = null;
+        return false;
+    }
+
+    private static string Shorten(string body) => body.Length <= 2000 ? body : body[..2000] + "...";
+}
+
+/// <summary>Shares only the parsed OpenAPI document, fetched once from a host over a fresh <see cref="FakeDataStore"/>.</summary>
+public sealed class OpenApiDocumentFixture : IAsyncLifetime
+{
+    private const string DocumentPath = "/openapi/v1.json";
+    private const string DisposeFailureKey = "OpenApiDocumentFixture.DisposeFailure";
+
+    private JsonDocument? document;
+
+    /// <summary>The read-only root of the document the host served.</summary>
+    /// <exception cref="InvalidOperationException">The fixture has not been initialised or has been disposed.</exception>
+    public JsonElement Root =>
+        (document ?? throw new InvalidOperationException("The document fixture does not hold a document.")).RootElement;
+
+    /// <summary>Fetches the document and disposes the host before returning or propagating a failure.</summary>
+    /// <returns>A task that completes when the document is held and the host has stopped.</returns>
+    /// <exception cref="InvalidOperationException">The document route did not answer 200 <c>application/json</c>.</exception>
+    public async Task InitializeAsync()
+    {
+        var host = await ApiHost.StartAsync(new ApiHostOptions { DataStore = new FakeDataStore() });
+        JsonDocument? fetched = null;
+        Exception? fetchFailure = null;
+        try
+        {
+            string body;
+            using (var response = await ContractHttp.SendAsync(host.Client, HttpMethod.Get, DocumentPath))
+            {
+                var mediaType = response.Content.Headers.ContentType?.MediaType;
+                if (response.StatusCode != HttpStatusCode.OK || mediaType != ContractHttp.JsonMediaType)
+                {
+                    throw new InvalidOperationException(
+                        $"GET {DocumentPath} answered {(int)response.StatusCode} as {mediaType ?? "no content type"}, "
+                        + $"not 200 {ContractHttp.JsonMediaType}.");
+                }
+
+                body = await response.Content.ReadAsStringAsync();
+            }
+
+            fetched = JsonDocument.Parse(body);
+        }
+        catch (Exception failure)
+        {
+            fetchFailure = failure;
+            throw;
+        }
+        finally
+        {
+            try
+            {
+                await host.DisposeAsync();
+            }
+            catch (Exception disposeFailure)
+            {
+                if (fetchFailure is null)
+                {
+                    fetched?.Dispose();
+                    throw;
+                }
+
+                fetchFailure.Data[DisposeFailureKey] = disposeFailure.GetType().FullName;
+            }
+        }
+
+        document = fetched;
+    }
+
+    /// <summary>Releases the parsed document.</summary>
+    public Task DisposeAsync()
+    {
+        document?.Dispose();
+        document = null;
+        return Task.CompletedTask;
     }
 }
 
