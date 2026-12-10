@@ -10,12 +10,6 @@ using EpiInfo.Domain.Values;
 
 namespace EpiInfo.Api.Tests.Infrastructure;
 
-// The in-memory store behind every database-free API test. It honours the IDataStore rules the services rely
-// on (unknown form, own-status positions, null for absent records, 409 and 204 semantics, the 200-item search
-// cap) without SQL, so contract tests prove the API layer alone. Search applies the shared parser's typed
-// predicates in memory. The list q filter matches substrings of the grid values' SQL text forms. Both use
-// ordinal case-insensitive text matching, not database collation, which integration tests exercise against SQL Server.
-
 /// <summary>One form the fake store holds: its definition, its check-code program and its seeded records.</summary>
 /// <param name="Definition">
 /// The form definition, with pages in position order. Each page's field sequence supplies the store's tab order:
@@ -48,8 +42,8 @@ public sealed record FakeForm(FormDefinition Definition, string? Program, IReadO
 public sealed record FakeRecordSeed(int RecStatus, IReadOnlyDictionary<string, object?> Values, string? GlobalRecordId = null);
 
 /// <summary>
-/// The synthetic forms of the database-free tests. Every view id, page and field name is a constant here, so
-/// tests never repeat a literal.
+/// Shared definitions of the synthetic forms 901 to 904 that the database-free tests run over: their view and page
+/// ids, form, page and field names and field settings, and one factory per form.
 /// </summary>
 /// <remarks>
 /// None of these forms exists in <c>EpiRehearsal</c>: the seeded forms have no required field and no empty form,
@@ -60,7 +54,6 @@ public static class FakeForms
     /// <summary>The view id of <see cref="Empty"/>.</summary>
     public const int EmptyViewId = 901;
 
-    /// <summary>The name of <see cref="Empty"/>.</summary>
     public const string EmptyFormName = "EmptyForm";
 
     /// <summary>The page id of the only page of <see cref="Empty"/>.</summary>
@@ -75,7 +68,6 @@ public static class FakeForms
     /// <summary>The view id of <see cref="Required"/>.</summary>
     public const int RequiredViewId = 902;
 
-    /// <summary>The name of <see cref="Required"/>.</summary>
     public const string RequiredFormName = "RequiredForm";
 
     /// <summary>The page id of the first page of <see cref="Required"/>.</summary>
@@ -93,7 +85,6 @@ public static class FakeForms
     /// <summary>Page One, tab 1: text, required, prompt <see cref="FirstNamePrompt"/>.</summary>
     public const string FirstName = "FirstName";
 
-    /// <summary>The prompt of <see cref="FirstName"/>.</summary>
     public const string FirstNamePrompt = "First name";
 
     /// <summary>Page One, tab 2: number, required, no prompt, so messages name the field itself.</summary>
@@ -117,7 +108,6 @@ public static class FakeForms
     /// <summary>Page Two, tab 1: date, required, prompt <see cref="VisitDatePrompt"/>.</summary>
     public const string VisitDate = "VisitDate";
 
-    /// <summary>The prompt of <see cref="VisitDate"/>.</summary>
     public const string VisitDatePrompt = "Visit date";
 
     /// <summary>Page Two, tab 2: multiline, optional.</summary>
@@ -126,7 +116,6 @@ public static class FakeForms
     /// <summary>The view id of <see cref="Typed"/>.</summary>
     public const int TypedViewId = 903;
 
-    /// <summary>The name of <see cref="Typed"/>.</summary>
     public const string TypedFormName = "TypedForm";
 
     /// <summary>The page id of the only page of <see cref="Typed"/>.</summary>
@@ -138,7 +127,6 @@ public static class FakeForms
     /// <summary>Text, at most <see cref="TextFieldMaxLength"/> characters.</summary>
     public const string TextField = "TextField";
 
-    /// <summary>The maximum length of <see cref="TextField"/>.</summary>
     public const int TextFieldMaxLength = 20;
 
     /// <summary>Multiline text.</summary>
@@ -149,13 +137,10 @@ public static class FakeForms
     /// </summary>
     public const string Amount = "Amount";
 
-    /// <summary>The lower bound of <see cref="Amount"/>.</summary>
     public const double AmountLower = 0;
 
-    /// <summary>The upper bound of <see cref="Amount"/>.</summary>
     public const double AmountUpper = 120;
 
-    /// <summary>The digit pattern of <see cref="Amount"/>.</summary>
     public const string AmountPattern = "###";
 
     /// <summary>Date, no bounds.</summary>
@@ -191,13 +176,11 @@ public static class FakeForms
     /// <summary>Unsupported, of type <see cref="GridType"/>.</summary>
     public const string Grid = "Grid";
 
-    /// <summary>The <c>metaFieldTypes</c> name of <see cref="Grid"/>.</summary>
     public const string GridType = "Grid";
 
     /// <summary>The view id of <see cref="WithRecords"/>.</summary>
     public const int RecordsViewId = 904;
 
-    /// <summary>The name of <see cref="WithRecords"/>.</summary>
     public const string RecordsFormName = "RecordsForm";
 
     /// <summary>The page id of the only page of <see cref="WithRecords"/>.</summary>
@@ -307,7 +290,6 @@ public static class FakeForms
             Field(Score, FieldType.Number, "Score", 2, RecordsPageId),
         ]));
 
-    /// <summary>Returns the four forms: 901, 902, 903 and 904.</summary>
     public static IReadOnlyList<FakeForm> All() => [Empty(), Required(), Typed(), WithRecords()];
 
     private static FakeForm Build(

@@ -4,13 +4,14 @@ import type { FieldControlProps } from '../fieldRegistry';
 type Draft = FieldControlProps['draft'];
 
 /**
- * The control of a `number` field: a text input with the decimal keypad, in place of the legacy masked text box.
- * It holds the text exactly as typed and never parses, rounds, trims or reformats it, because validateField judges
- * that text on blur: the number grammar, the canonical decimal of digit patterns and the 39-character limit of a
- * `None` pattern all read what the user typed. For the same reason it is not `type="number"`, which hides the typed
- * text, and it sets no maxLength, min, max, step or pattern attribute: bounds and patterns are reported with the
- * legacy messages rather than blocked by the browser. The label, error text and field events belong to FieldView;
- * a number field raises no Click, so onControlClick is not used.
+ * The control of a `number` field: a decimal-keypad text input in place of the legacy masked text box. It keeps
+ * the typed text verbatim, never parsing, rounding, trimming or reformatting it: on blur, validateField checks the
+ * trimmed draft against the number grammar and counts the untrimmed draft against the 39-character limit of a
+ * `None` pattern, while a digit pattern is judged on the canonical decimal of the parsed number. It is not
+ * `type="number"`, which hides the typed text those two checks need, and it sets no maxLength, min, max, step or
+ * pattern attribute: bounds and patterns are reported with the legacy messages rather than blocked by the browser.
+ * FieldView handles the label, error text and field events; a number field raises no Click, so onControlClick is
+ * unused.
  */
 export function NumberInput({
   inputId,

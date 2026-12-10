@@ -39,8 +39,6 @@ import { useRecordSession } from './useRecordSession';
 
 // The record session against an in-memory backend that applies the server's ordinal rules and logs its calls.
 
-/* ---------------------------------------------------------------------- Form fixture */
-
 const VIEW_ID = 7;
 
 type FieldSpec = {
@@ -94,8 +92,6 @@ const definition: FormDefinition = {
 /** The drafts of a new record: one null per data field; the label has none. */
 const BLANK_VALUES: Values = { Name: null, Age: null, Visited: null, Code: null };
 
-/* ---------------------------------------------------------------------- Stored rows */
-
 type Row = { globalRecordId: string; uniqueKey: number; recStatus: 0 | 1; values: Values };
 
 const idOf = (uniqueKey: number): string => `rec-${String(uniqueKey).padStart(4, '0')}`;
@@ -120,8 +116,6 @@ function problem(status: number, code: string, errors: { [key: string]: string[]
 function networkFailure(): ApiError {
   return new ApiError({ status: 0, code: 'network_error', detail: 'The server could not be reached.', network: true });
 }
-
-/* ---------------------------------------------------------------------- Fake backend */
 
 type Method = keyof SessionDeps;
 type Call = { method: Method; args: unknown[] };
@@ -294,8 +288,6 @@ function createFakeStore(initial: readonly Row[]): FakeStore {
   };
 }
 
-/* ---------------------------------------------------------------------- Session harness */
-
 type TestStore = SessionStore & { readonly state: RecordSessionState };
 
 function makeStore(initial: RecordSessionState): TestStore {
@@ -360,8 +352,6 @@ function shownRecord(state: RecordSessionState): RecordDto {
 
   return state.record;
 }
-
-/* ---------------------------------------------------------------------- Pure helpers */
 
 describe('isBlankQuery', () => {
   it.each([
@@ -445,8 +435,6 @@ describe('position display and toolbar moves', () => {
     expect(parseGoTo(text, 4)).toEqual(expected);
   });
 });
-
-/* ---------------------------------------------------------------------- Navigation */
 
 describe('record navigation', () => {
   let h: Harness;
@@ -1350,8 +1338,6 @@ describe('record session effect lifecycle', () => {
   });
 });
 
-/* ---------------------------------------------------------------------- Delete and recovery */
-
 describe('deleting a record', () => {
   it.each<[boolean, Method, ApiError]>([
     [false, 'countRecords', networkFailure()],
@@ -1694,8 +1680,6 @@ describe('retrying a post-write read', () => {
     expect(writesOf(h.fake)).toEqual([call('createRecord', VIEW_ID, { values: { Name: 'Neo' } })]);
   });
 });
-
-/* ---------------------------------------------------------------------- Saving */
 
 describe('saving a record', () => {
   it('uses PUT after a confirmed POST even when the locate and its recovery fail', async () => {
@@ -2130,8 +2114,6 @@ describe('saving a record', () => {
   });
 });
 
-/* ---------------------------------------------------------------------- Uncertain create */
-
 describe('a create whose outcome is unknown', () => {
   it.each([false, true])('reconciles New after toggling during a save check (check fails=%s)', async (fails) => {
     const h = await mounted();
@@ -2422,8 +2404,6 @@ describe('retrying a count refresh', () => {
     expect(h.store.state.dirty.has('Name')).toBe(true);
   });
 });
-
-/* ---------------------------------------------------------------------- Reducer */
 
 function dto(entry: Row, position: number, count: number): RecordDto {
   return {
@@ -2749,8 +2729,6 @@ describe('recordSessionReducer', () => {
     expect(state).toEqual(before);
   });
 });
-
-/* ---------------------------------------------------------------------- Permissions */
 
 type PermissionedDefinition = FormDefinition & { canInsert: boolean; canUpdate: boolean };
 

@@ -20,8 +20,10 @@ namespace EpiInfo.Api.Endpoints;
 /// </para>
 /// <para>
 /// The four read routes only read. Opening a record runs no check-code block and saves nothing, so the values
-/// returned are the stored values. The delete route only sets <c>RecStatus</c> to 0 on the record itself: no page
-/// row is rewritten and no related-view record is deleted with it. No route restores a deleted record.
+/// returned are the stored values. The delete route writes only to the record's base row. For an active record,
+/// it sets <c>RecStatus</c> to 0 and writes each last-save stamp (<c>LastSaveLogonName</c>, <c>LastSaveTime</c>)
+/// whose column exists. A successful delete of an already-deleted record still returns 204 but writes nothing.
+/// No page row is rewritten and no related-view record is deleted with it. No route restores a deleted record.
 /// </para>
 /// <para>
 /// On the POST create and PUT update routes, <c>Accepts</c> makes routing reject a supplied non-JSON
@@ -120,10 +122,7 @@ public static class RecordsEndpoints
                 StatusCodes.Status500InternalServerError,
                 StatusCodes.Status503ServiceUnavailable);
 
-        // The body is read by JsonBodyReader, never bound, so Accepts is what describes it in the document. It also
-        // makes routing reject a content type other than JSON with a body-less 415, which the exception-mapping
-        // middleware rewrites to the same unsupported_media_type body the reader writes. The Location header of the
-        // 201 and the Save-Outcome header of the 503 are added by the OpenAPI operation transformer.
+        // The OpenAPI operation transformer adds the 201 Location and 503 Save-Outcome headers to the document.
         app.MapPost(ListRoute, CreateRecordAsync)
             .WithName("CreateRecord")
             .Accepts<SaveRequest>(JsonContentType)

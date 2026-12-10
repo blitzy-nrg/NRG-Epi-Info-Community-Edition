@@ -100,13 +100,20 @@ export type RecordSessionState = {
   readonly pendingError: PendingError | null;
   readonly uncertainSave: UncertainSave | null;
   readonly busy: Busy | null;
-  /** Incremented on every record load, New and form change; the field-event queue uses it as its session id. */
+  /**
+   * Per-workspace epoch used as the field-event `sessionId`. It starts at 0 on mount and increments on every record
+   * load and on New; `recordSaved` leaves it unchanged. A form change remounts the workspace and resets the epoch
+   * to 0. Each form gets a fresh queue object when active, so equal epochs across forms never share a queue.
+   */
   readonly loadSeq: number;
   /** The sequence of the latest request; a completion carrying an older sequence is stale and ignored. */
   readonly requestSeq: number;
 };
 
-/** The field-event seam: check-code overrides and values, marked dirty so that the next save sends them. */
+/**
+ * The field-event seam: check-code overrides and values. When `markDirty` is set, patched values are marked dirty
+ * so the next save sends the writable ones. Patched read-only values are shown but never sent in a save request (C-17).
+ */
 export type FieldPatch = {
   fieldStates?: Readonly<Record<string, FieldState>>;
   values?: Values;
@@ -196,8 +203,6 @@ const INVALID_CRITERIA = 'invalid_criteria';
 
 // After trimming, only optionally signed decimal digits form a position.
 const INTEGER_ENTRY = /^[+-]?\d+$/;
-
-/* ------------------------------------------------------------------ Pure helpers */
 
 /** Mirrors the records API's LikePatterns.IsBlank (string.IsNullOrWhiteSpace). */
 export function isBlankQuery(q: string): boolean {
@@ -410,9 +415,6 @@ export function canDelete(state: RecordSessionState): boolean {
 export function hasUnsavedChanges(state: Pick<RecordSessionState, 'dirty'>): boolean {
   return state.dirty.size > 0;
 }
-
-
-/* ----------------------------------------------------------------------- Reducer */
 
 function isStale(state: RecordSessionState, seq: number | undefined): boolean {
   return seq !== undefined && seq < state.requestSeq;
@@ -734,9 +736,6 @@ export function recordSessionReducer(state: RecordSessionState, action: RecordSe
   }
 }
 
-
-/* ----------------------------------------------------------------- Async helpers */
-
 /** Where an opened record stands in the selected set, or why its ordinal is unknown. */
 export type LocateResult =
   | { kind: 'located'; record: RecordDto; position: number; count: number }
@@ -890,9 +889,6 @@ export async function findLateCommits(
 
   return candidates;
 }
-
-
-/* -------------------------------------------------------------------- Controller */
 
 export type SessionOptions = { initialPosition?: number };
 

@@ -358,6 +358,10 @@ internal sealed class SqlProxy : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// Cancels the forwarding loop, including a pending accept or an active relay, and waits for it to finish, then
+    /// stops the listener and disposes the shutdown cancellation source, even when that wait fails.
+    /// </summary>
     public async ValueTask DisposeAsync()
     {
         try

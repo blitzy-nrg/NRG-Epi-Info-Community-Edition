@@ -23,8 +23,8 @@ namespace EpiInfo.Data.Permissions;
 /// to see the complete catalog. When a page is unresolved, both flags are denied for other logins.
 /// </para>
 /// <para>
-/// Legacy <c>Epi.Data.SqlServer/SqlDatabase.cs</c> (L1804-1918) checked every table of the database for four
-/// permissions, with each unqualified name concatenated in the statement text, and
+/// Legacy <c>Epi.Data.SqlServer/SqlDatabase.cs</c> (L1804-1918) checked INSERT, UPDATE and DELETE on every table
+/// of the database, with each unqualified name concatenated in the statement text, and
 /// <c>Epi.Windows.Enter/Forms/EnterMainForm.cs</c> (L1458-1505) combined the results per form. That method checked
 /// UPDATE on the page tables only when insert was allowed (L1492); the gate is a legacy defect and is deliberately
 /// not reproduced, so update permission covers the base table and every page table independently of insert.

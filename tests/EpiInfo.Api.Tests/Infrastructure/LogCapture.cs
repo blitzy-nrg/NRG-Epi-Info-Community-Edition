@@ -120,7 +120,6 @@ public sealed class LogCapture : ILoggerProvider
     /// <summary>Releases nothing, so the entries stay readable after the host stops and disposes its providers.</summary>
     public void Dispose()
     {
-        // The store is plain memory owned by the test; disposing the host must not discard what it captured.
     }
 
     private void Add(CapturedLog entry)
@@ -187,7 +186,6 @@ public sealed class LogCapture : ILoggerProvider
 
         public void Dispose()
         {
-            // Nothing was opened, so ending the scope has nothing to undo.
         }
     }
 }

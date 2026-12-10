@@ -604,8 +604,8 @@ export function validateField(field: FieldDef, pageName: string, draft: FieldDra
 
 /**
  * Coerces a draft to its JSON scalar without applying required, length, configured bounds, pattern or option
- * membership checks. Empty or ill-typed drafts become null, as do option integers outside smallint: the field-event
- * endpoint also treats those integers as missing.
+ * membership checks. Empty drafts become null. Ill-typed drafts and option integers outside smallint become null
+ * to keep the complete field-event record acceptable; the endpoint would reject either with `bad_request`.
  */
 export function coerceFieldDraft(field: FieldDef, draft: FieldDraft): Scalar {
   if (draft === null || isEmptyDraft(field, draft)) {

@@ -11,7 +11,8 @@ namespace EpiInfo.Api.Services;
 
 /// <summary>
 /// Serves the records of a form: the list, the count, a record by position or by id, and the three writes
-/// (create, update and soft delete), each validated against the form definition before the store is called.
+/// (create, update and soft delete). Reads delegate to the store; only create (POST) and update (PUT) validate
+/// values against the form definition before writing.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -23,12 +24,16 @@ namespace EpiInfo.Api.Services;
 /// reaches the client as one 503.
 /// </para>
 /// <para>
-/// A write decides its outcome in this order, after the endpoint has checked the request shape: the form is
-/// resolved (404 <c>form_not_found</c>); the database login's permission is checked (403
-/// <c>permission_denied</c>); an update reads the stored record (404 <c>record_not_found</c>, 409
-/// <c>record_deleted</c>); then <see cref="RecordValidator"/> decides <c>unknown_field</c>, drops read-only and
-/// non-data values, and decides <c>empty_record</c> (create only) and <c>validation_failed</c>; only then is the
-/// store written.
+/// After the endpoint has checked the request shape, POST and PUT load the form definition (404
+/// <c>form_not_found</c>), then check the database login's INSERT or UPDATE permission, respectively (403
+/// <c>permission_denied</c>). PUT then reads the stored record (404 <c>record_not_found</c>, 409
+/// <c>record_deleted</c>). Next, <see cref="RecordValidator"/> decides <c>unknown_field</c>, drops read-only and
+/// non-data values, and decides <c>empty_record</c> (POST only) and <c>validation_failed</c>; only then is the
+/// store written. DELETE resolves the form through <see cref="IFormPermissions.GetAsync"/> (404
+/// <c>form_not_found</c>) and requires UPDATE permission (403 <c>permission_denied</c>). The service makes no
+/// <see cref="IDataStore.GetFormAsync"/> call, pre-reads no record and validates no values.
+/// <see cref="IDataStore.SoftDeleteRecordAsync"/> decides 404 <c>record_not_found</c> or 204, including when the
+/// record was already deleted.
 /// </para>
 /// <para>
 /// The class holds no mutable state; the composition root creates one per request, sharing that request's store
@@ -209,7 +214,10 @@ public sealed class RecordService
             ?? throw ApiProblemException.NotFound(ProblemCodes.RecordNotFound);
     }
 
-    /// <summary>Soft-deletes a record, setting its <c>RecStatus</c> to 0.</summary>
+    /// <summary>
+    /// Soft-deletes an active record by setting <c>RecStatus</c> to 0 on its base row and writing each last-save
+    /// stamp (<c>LastSaveLogonName</c>, <c>LastSaveTime</c>) whose column exists.
+    /// </summary>
     /// <remarks>
     /// The record is not read first: the store decides, under its own lock, whether the record exists and whether it
     /// was already deleted, in which case it writes nothing and the call still succeeds. Page rows are never

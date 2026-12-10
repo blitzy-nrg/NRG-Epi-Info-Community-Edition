@@ -126,8 +126,10 @@ export class ApiError extends Error {
  * confirm the commit, or the server answered with a 2xx status and an unusable body.
  */
 export function isUncertainSave(error: unknown): boolean {
-  // A 2xx status means the server applied the write, and a POST repeated after it would create the record
-  // twice; only a 500, or a 503 without Save-Outcome, is known to have written nothing.
+  // A 2xx with an unusable body, no response, or a 503 with `Save-Outcome: unknown` leaves the write uncertain.
+  // Retry must not replay the create POST: the record may already exist.
+  // A 400, 403, 404, 409, 413 or 415 rejects the create before any write, so there is no Retry.
+  // A 500 or a 503 without `Save-Outcome: unknown` follows a rollback, so Retry resends the same POST.
   return error instanceof ApiError && (error.network || error.saveOutcomeUnknown || isSuccessStatus(error.status));
 }
 

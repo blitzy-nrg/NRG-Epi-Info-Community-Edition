@@ -23,8 +23,6 @@ public sealed class SearchCriterionParserTests
 {
     private static readonly FormIndex Index = BuildIndex();
 
-    // ---- Text and legal values ---------------------------------------------------------------------------------
-
     [Theory]
     [InlineData(FieldType.Text, null)]
     [InlineData(FieldType.Text, "")]
@@ -144,8 +142,6 @@ public sealed class SearchCriterionParserTests
         Assert.Equal(value, Assert.IsType<string>(criterion.Operand));
     }
 
-    // ---- Multiline ---------------------------------------------------------------------------------------------
-
     [Theory]
     [InlineData(null)]
     [InlineData("")]
@@ -183,8 +179,6 @@ public sealed class SearchCriterionParserTests
         Assert.Equal(300, Assert.IsType<string>(criterion.Operand).Length);
         Assert.Equal(value, criterion.Operand);
     }
-
-    // ---- Number ------------------------------------------------------------------------------------------------
 
     // The two-character operators are recognised before > and <, in legacy ParseComparisonType's order, so "<=5"
     // is never "<" with the operand "=5" and "<>" is never "<" with ">2.5".
@@ -246,8 +240,6 @@ public sealed class SearchCriterionParserTests
     public void UnparsableNumberOperandIsRejected(string? value) =>
         Assert.Equal(ValidationMessages.CriteriaNumber, Fail(FieldType.Number, value));
 
-    // ---- Option ------------------------------------------------------------------------------------------------
-
     // The option column is smallint, so the operand is a short across the whole Int16 range.
     [Theory]
     [InlineData(">=2", SearchOperator.GreaterOrEqual, 2)]
@@ -278,8 +270,6 @@ public sealed class SearchCriterionParserTests
     [InlineData("")]
     public void OptionOperandOutsideTheSmallintRangeOrNotWholeIsRejected(string? value) =>
         Assert.Equal(ValidationMessages.CriteriaWholeNumber, Fail(FieldType.Option, value));
-
-    // ---- Date --------------------------------------------------------------------------------------------------
 
     [Theory]
     [InlineData(null)]
@@ -329,8 +319,6 @@ public sealed class SearchCriterionParserTests
     public void DateOperandThatIsNotARealIsoDateIsRejected(string value) =>
         Assert.Equal(ValidationMessages.CriteriaDate, Fail(FieldType.Date, value));
 
-    // ---- Checkbox ----------------------------------------------------------------------------------------------
-
     [Theory]
     [InlineData("true", true)]
     [InlineData("TRUE", true)]
@@ -353,8 +341,6 @@ public sealed class SearchCriterionParserTests
     [InlineData(">=true")]
     public void CheckboxValueOtherThanTrueOrFalseIsRejected(string? value) =>
         Assert.Equal(ValidationMessages.CriteriaBoolean, Fail(FieldType.Checkbox, value));
-
-    // ---- Shared parse contract ---------------------------------------------------------------------------------
 
     public static TheoryData<FieldType, string, SearchOperator, object> PaddedValues => new()
     {
@@ -448,8 +434,6 @@ public sealed class SearchCriterionParserTests
     public void ParseValidatedReturnsTheCriterionParseReturns(FieldType type, string? value) =>
         Assert.Equal(Ok(type, value), SearchCriterionParser.ParseValidated(type, value));
 
-    // ---- Records list q ----------------------------------------------------------------------------------------
-
     [Fact]
     public void LikePatternLimitIsTheSqlServerLimitInCodeUnits() =>
         Assert.Equal(4000, LikePatterns.MaxPatternLength);
@@ -507,9 +491,6 @@ public sealed class SearchCriterionParserTests
     [InlineData(4000, "")]
     public void ContainsPatternOverTheLimitIsRejected(int letters, string suffix) =>
         Assert.False(LikePatterns.TryBuildContains(new string('a', letters) + suffix, out _));
-
-
-    // ---- SearchCriteriaValidator over the synthetic form ------------------------------------------------------
 
     [Fact]
     public void SyntheticFormExposesExactlyItsDataFields() =>
@@ -704,8 +685,6 @@ public sealed class SearchCriterionParserTests
             },
             outcome.Criteria);
     }
-
-    // ---- Helpers -----------------------------------------------------------------------------------------------
 
     private static ParsedCriterion Ok(FieldType type, string? value)
     {

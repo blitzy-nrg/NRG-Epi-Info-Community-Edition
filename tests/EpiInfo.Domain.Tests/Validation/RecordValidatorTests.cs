@@ -35,8 +35,6 @@ public class RecordValidatorTests
 
     private static readonly Lazy<XElement> ResxRoot = new(LoadResx);
 
-    // ---- Message texts -------------------------------------------------------------------------------------------
-
     [Theory]
     [InlineData("FIELD_IS_REQUIRED_LONG", true)]
     [InlineData("VALUE_NOT_IN_RANGE", false)]
@@ -144,8 +142,6 @@ public class RecordValidatorTests
         }
     }
 
-    // ---- Fixture ---------------------------------------------------------------------------------------------------
-
     [Fact]
     public void FixtureDataFieldsAreInPagePositionThenTabIndexOrder()
     {
@@ -159,8 +155,6 @@ public class RecordValidatorTests
         Assert.Equal(dataFields, Form.Index.DataFields.Select(field => field.Name));
         Assert.Equal(dataFields.Take(8), Form.Definition.GridColumns);
     }
-
-    // ---- Outcome order -------------------------------------------------------------------------------------------
 
     [Theory]
     [InlineData(false)]
@@ -308,8 +302,6 @@ public class RecordValidatorTests
         Assert.Empty(outcome.Values);
     }
 
-    // ---- Required ------------------------------------------------------------------------------------------------
-
     // When supplied, the required keys are sent in reverse page/tab order.
     public static TheoryData<bool, string[]> MissingRequiredFieldCases => new()
     {
@@ -415,8 +407,6 @@ public class RecordValidatorTests
         Assert.Equal(RequiredField, error.Key);
         Assert.Equal(new[] { RequiredNoteMessage }, error.Messages);
     }
-
-    // ---- Type, length, range, pattern and options ------------------------------------------------------------------
 
     // A type failure ends the field's checks, so each row has exactly one message.
     public static TheoryData<string, string, string[]> TypeFailures => new()
@@ -619,8 +609,6 @@ public class RecordValidatorTests
         Assert.Equal((short)index, Assert.IsType<short>(outcome.Values["Outcome"]));
     }
 
-    // ---- Name resolution and typed values --------------------------------------------------------------------------
-
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -700,8 +688,6 @@ public class RecordValidatorTests
         Assert.Equal(30.0, Assert.IsType<double>(outcome.Values["Age"]));
         Assert.Null(outcome.Values["Ill"]);
     }
-
-    // ---- Helpers ---------------------------------------------------------------------------------------------------
 
     private static ValidationOutcome Validate(bool asUpdate, IReadOnlyList<KeyValuePair<string, JsonInput>> values) =>
         asUpdate
@@ -813,8 +799,6 @@ public class RecordValidatorTests
         Assert.NotNull(value);
         return value.Value;
     }
-
-    // ---- Synthetic form --------------------------------------------------------------------------------------------
 
     private static (FormIndex Index, FormDefinition Definition) BuildForm()
     {

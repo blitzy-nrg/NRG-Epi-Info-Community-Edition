@@ -18,8 +18,11 @@ namespace EpiInfo.Domain.Search;
 /// </summary>
 /// <remarks>
 /// The outcome is list-shaped rather than a <see cref="ValidationOutcome"/>, because a search passes an ordered list
-/// of criteria to <c>IDataStore.SearchAsync</c>, not a dictionary of typed values. The factories copy their inputs
-/// into read-only collections, so an outcome they create cannot change after it is returned.
+/// of criteria to <c>IDataStore.SearchAsync</c>, not a dictionary of typed values. The factories copy the supplied
+/// criteria and error lists into new arrays, rejecting null elements, and expose the copies through read-only
+/// wrappers. Later changes to the supplied outer lists do not affect the outcome.
+/// The copy is shallow: each <see cref="FieldErrors"/> keeps its original <see cref="FieldErrors.Messages"/> list.
+/// To keep the messages fixed, pass a list that nothing else changes.
 /// </remarks>
 /// <param name="Code">
 /// Null on success; otherwise <see cref="OutcomeCodes.UnknownField"/>, <see cref="OutcomeCodes.UnsupportedField"/>

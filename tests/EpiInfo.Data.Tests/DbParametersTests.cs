@@ -22,8 +22,6 @@ namespace EpiInfo.Data.Tests;
 /// </summary>
 public sealed class DbParametersTests
 {
-    // ---- Writes: type, size and code page per column family ---------------------------------------------------------
-
     [Theory]
     [InlineData(ColumnFamily.Text, 4000, 4000, 4000)]
     [InlineData(ColumnFamily.Text, 20, 5, 20)]
@@ -199,8 +197,6 @@ public sealed class DbParametersTests
         Assert.Equal(new PhysicalColumn(ColumnStatus.Resolved, "Notes", sqlType, expectedCapacity, expectedCodePage), column);
     }
 
-    // ---- Search operands: type, size and unchanged values -----------------------------------------------------------
-
     [Theory]
     [MemberData(nameof(SearchOperandCases.Supported), MemberType = typeof(SearchOperandCases))]
     public void AddSearchOperand_binds_the_expected_type_and_size_without_changing_the_value(
@@ -303,8 +299,6 @@ public sealed class DbParametersTests
         AssertBinding(bound, "c0", expectedType, expectedSqlType, expectedSize ?? 0, expectedOperand);
     }
 
-    // ---- LIKE text: criteria and the records list's q ---------------------------------------------------------------
-
     [Fact]
     public void The_like_limit_is_8000_bytes_counted_as_utf16_code_units() =>
         Assert.Equal(4000, LikePatterns.MaxPatternLength);
@@ -327,8 +321,6 @@ public sealed class DbParametersTests
         Assert.Single(bound);
         AssertBinding(bound, "q", DbType.String, SqlDbType.NVarChar, -1, pattern);
     }
-
-    // ---- Explicitly typed values, lookup text and application text --------------------------------------------------
 
     [Fact]
     public void Add_records_the_given_type_and_leaves_the_size_to_the_provider()
@@ -386,8 +378,6 @@ public sealed class DbParametersTests
         Assert.Empty(parameters.Entries);
     }
 
-    // ---- Names ------------------------------------------------------------------------------------------------------
-
     [Theory]
     [InlineData("@p")]
     [InlineData("")]
@@ -417,8 +407,6 @@ public sealed class DbParametersTests
         Assert.Throws<InvalidOperationException>(() => parameters.AddSearchOperand("V0", 1d));
         Assert.Equal(new[] { "v0" }, parameters.Entries.Select(entry => entry.Name));
     }
-
-    // ---- Order and the Dapper parameter object ----------------------------------------------------------------------
 
     [Fact]
     public void Entries_keep_insertion_order_across_every_add_method()
@@ -545,8 +533,6 @@ public sealed class DbParametersTests
             }
         }
     }
-
-    // ---- Reads: decimal and numeric values beyond the CLR decimal range ---------------------------------------------
 
     [Theory]
     [InlineData("99999999999999999999999999999999999999", 1E+38)]

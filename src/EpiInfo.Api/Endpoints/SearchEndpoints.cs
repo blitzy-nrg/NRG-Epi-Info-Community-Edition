@@ -58,10 +58,6 @@ public static class SearchEndpoints
     {
         ArgumentNullException.ThrowIfNull(app);
 
-        // The body is read by JsonBodyReader, never bound, so Accepts is what describes it in the document. It also
-        // makes routing reject a content type other than JSON with a body-less 415, which the exception-mapping
-        // middleware rewrites to the same unsupported_media_type body the reader writes. The handler returns
-        // IResult, which contributes no response metadata, so these declarations are the complete response set.
         // includeDeleted is a body member here, not a query parameter, so the operation declares no parameter
         // beyond the viewId route value.
         app.MapPost(Route, SearchRecordsAsync)

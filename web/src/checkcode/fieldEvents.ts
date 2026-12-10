@@ -27,7 +27,9 @@ export type FieldEventName = FieldEventRequest['event'];
 /**
  * What one response changes in the editor: exactly the record session's `patchFields` payload. `values` holds the
  * drafts of the cleared and assigned fields and `fieldStates` the check-code enabled overrides, both keyed by stored
- * field name; `markDirty` is set, so the next save sends every patched value (a cleared field is stored as NULL).
+ * field name. `markDirty` is set, so the next save sends each patched writable value (a cleared writable field is
+ * stored as NULL). A value patched into a read-only field is only shown; the client omits read-only fields from
+ * save requests (C-17).
  */
 export type FieldEventPatch = FieldPatch;
 
@@ -53,7 +55,11 @@ export type AppliedFieldEvent = {
 
 export type UseFieldEventsOptions = {
   definition: FormDefinition;
-  /** The editor session (`RecordSessionState.loadSeq`): it changes on every record load, New and form change. */
+  /**
+   * Per-workspace epoch (`RecordSessionState.loadSeq`). It starts at 0 on mount and increments on every record
+   * load and on New; `recordSaved` leaves it unchanged. A form change remounts the workspace and resets the epoch
+   * to 0. Each form gets a fresh queue object when active, so equal epochs across forms never share a queue.
+   */
   sessionId: number;
   /** The current drafts, keyed by stored field name. */
   drafts: Readonly<Record<string, FieldDraft>>;
@@ -177,9 +183,9 @@ function draftsOf(fields: ReadonlyMap<string, FieldDef>, entries: readonly [stri
  * Reduces a response to the editor's changes, in the order they apply: the enabled and disabled overrides, the cleared
  * fields (a null draft), the assigned values, the dialogs in execution order, and one notice per `error` diagnostic.
  * Names are matched exactly, as the response carries stored casing, and a name that is no data field of the definition
- * is ignored. A value assigned to a read-only field is shown, and the server drops it on save (C-17). Info and warning
- * diagnostics reach users through the form definition's unsupportedCheckCode instead. The server already keeps each
- * field in at most one of enabled and disabled, and of cleared and assigned.
+ * is ignored. A value assigned to a read-only field is shown but not sent: the client omits read-only fields from
+ * save requests (C-17). Info and warning diagnostics reach users through the form definition's unsupportedCheckCode
+ * instead. The server already keeps each field in at most one of enabled and disabled, and of cleared and assigned.
  */
 export function applyFieldEventResponse(definition: FormDefinition, response: FieldEventResponse): AppliedFieldEvent {
   const fields = new Map(dataFieldsOf(definition).map(({ field }): [string, FieldDef] => [field.name, field]));
@@ -250,10 +256,11 @@ function createSession(): Session {
 /**
  * Raises the editor's field events and applies their responses.
  *
- * FieldBefore fires when a field gains focus. FieldAfter fires when it loses focus holding a value that passes the
- * field's type, length, range, pattern and option checks. FieldClick fires per the click rules above, carrying the
- * control's post-click value. Nothing fires while `active` is false, so a deleted record and a record being loaded
- * raise no events.
+ * FieldBefore fires when a field gains focus. FieldAfter fires when it loses focus holding a value that passes client
+ * validation (`validateField`): the required, type, length, range, pattern and option checks. Building the request is
+ * separate: the client coerces the field drafts to JSON scalars without running `validateField` on the payload.
+ * FieldClick fires per the click rules above, carrying the control's post-click value. Nothing fires while `active`
+ * is false, so a deleted record and a record being loaded raise no events.
  *
  * Every qualifying event joins the session's queue in trigger order. One request is in flight at a time, with a
  * 35-second deadline measured from send time. Each request uses the drafts left by earlier responses; effects,

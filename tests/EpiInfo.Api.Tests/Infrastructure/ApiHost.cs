@@ -925,6 +925,7 @@ internal sealed class RecordingInterpreter : CheckCodeInterpreter
 {
     private readonly ConcurrentQueue<RunCall> calls = new();
 
+    /// <summary>A detached snapshot of the calls recorded so far, in queue order. Later calls do not change it.</summary>
     public IReadOnlyList<RunCall> Calls => [.. calls];
 
     public override FieldEventResponse Run(

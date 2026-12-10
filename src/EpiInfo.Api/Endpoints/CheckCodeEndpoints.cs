@@ -31,9 +31,12 @@ namespace EpiInfo.Api.Endpoints;
 /// interpreter call belong to <see cref="FieldEventService"/>.
 /// </para>
 /// <para>
-/// The handler never writes an error response itself: every failure is thrown for the exception-mapping
-/// middleware to write as <c>application/problem+json</c>. A check-code problem is not an HTTP error; it reaches
-/// the client as a 200 whose diagnostics hold an <see cref="DiagnosticSeverity.Error"/> entry.
+/// The handler never writes an error response itself: its HTTP failures are thrown for the exception-mapping
+/// middleware to write as <c>application/problem+json</c>. Check-code outcomes are not HTTP errors. In the 200
+/// response, <c>diagnostics</c> use <see cref="DiagnosticSeverity.Error"/> for a runtime error, including an
+/// assignment the target field cannot hold (the statement is skipped and earlier effects are kept);
+/// <see cref="DiagnosticSeverity.Warning"/> for an unsupported command, function or syntax in the executed section
+/// (the construct is skipped); and <see cref="DiagnosticSeverity.Info"/> for a skipped <c>GEOCODE</c>.
 /// </para>
 /// </remarks>
 public static class CheckCodeEndpoints
@@ -60,10 +63,6 @@ public static class CheckCodeEndpoints
     {
         ArgumentNullException.ThrowIfNull(app);
 
-        // The body is read by JsonBodyReader, never bound, so Accepts is what describes it in the document. It also
-        // makes routing reject a content type other than JSON with a body-less 415, which the exception-mapping
-        // middleware rewrites to the same unsupported_media_type body the reader writes. The handler returns
-        // IResult, which contributes no response metadata, so these declarations are the complete response set.
         app.MapPost(Route, RunFieldEventAsync)
             .WithName("RunFieldEvent")
             .Accepts<FieldEventRequest>(JsonContentType)

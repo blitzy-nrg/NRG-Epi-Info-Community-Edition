@@ -5,8 +5,9 @@ using EpiInfo.Domain.Values;
 
 namespace EpiInfo.Domain.Validation;
 
-// The one server-side validator of record saves. It reads only the form definition, through FormIndex, because
-// that is all the store hands the API, and it touches no database, configuration or log. The client's
+// The one server-side validator of record saves. Its rules come only from the form definition, through FormIndex,
+// and on PUT it overlays the submitted values on the stored RecordDto it is passed, whose values decide the required
+// check of a field the update omits or drops. It touches no database, configuration or log. The client's
 // web/src/validation/validateField.ts mirrors these per-field rules, check order and messages for feedback before
 // a save. It sees the draft, not the raw JSON token or values only the store has, so outcomes can differ. For
 // a number with pattern None, the client counts draft characters and the server counts raw token characters.
@@ -127,6 +128,11 @@ public static class RecordValidator
             return ValidationOutcome.Failure(OutcomeCodes.UnknownField, unknown.AsReadOnly());
         }
 
+        // Drop read-only values regardless of source. The client shows check-code assignments to these fields,
+        // but the save never persists them. Legacy saved such assignments because its save paths had no
+        // read-only filter (Epi.Core/Data/Services/CollectedDataProvider.cs:1225-1392).
+        // The separate required gate still uses IsEffectivelyEmpty for dropped or omitted read-only fields:
+        // the stored value on PUT, or NULL on POST.
         var kept = new Dictionary<string, SuppliedValue>(StringComparer.Ordinal);
         for (var i = 0; i < resolutions.Length; i++)
         {

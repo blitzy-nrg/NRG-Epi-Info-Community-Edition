@@ -118,8 +118,6 @@ function runtimeError(line: number, message: string): Diagnostic {
   return { severity: 'error', form: 'Synthetic', line, command: 'ASSIGN', message };
 }
 
-/* ------------------------------------------------------------------ Stub transport */
-
 type Deferred<T> = { promise: Promise<T>; resolve: (value: T) => void; reject: (reason: unknown) => void };
 
 function deferred<T>(): Deferred<T> {
@@ -229,8 +227,6 @@ async function settleQueue(): Promise<void> {
     await events().drain();
   });
 }
-
-/* ------------------------------------------------------------------------- Harness */
 
 type HarnessProps = {
   sessionId: number;
@@ -349,8 +345,6 @@ afterEach(() => {
   resetApi();
   latest = undefined;
 });
-
-/* --------------------------------------------------------------------------- Tests */
 
 describe('applyFieldEventResponse', () => {
   it('turns a cleared field into the empty draft and marks it dirty', () => {

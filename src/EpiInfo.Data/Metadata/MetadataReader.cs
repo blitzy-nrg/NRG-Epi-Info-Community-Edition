@@ -51,7 +51,8 @@ public sealed class FormLoadScope : IDisposable
     /// <param name="ct">Cancels the wait and discards a load that completes after cancellation.</param>
     /// <returns>
     /// The held entry when it exists and, if <paramref name="requireOptions"/> is true, read options; otherwise the
-    /// result of <paramref name="load"/>, which replaces the held entry. A failed or cancelled load keeps nothing.
+    /// result of <paramref name="load"/>, which replaces the held entry.
+    /// A failed or cancelled load is not cached, and any entry already held remains.
     /// </returns>
     internal async Task<LoadedForm> GetAsync(
         int viewId, bool requireOptions, Func<Task<LoadedForm>> load, CancellationToken ct)
@@ -316,7 +317,10 @@ internal static class MetadataReader
         return new LoadedForm(result.Definition, schema, notes.AsReadOnly(), OptionsRead: readOptions);
     }
 
-    /// <summary>Reads every resolved legal-values source in one batch and shares the list between its fields.</summary>
+    /// <summary>
+    /// Reads legal values in one batch, with one query and one list per distinct pair of resolved source and
+    /// <c>Sort</c> flag. Fields with the same pair share the list.
+    /// </summary>
     /// <remarks>
     /// Only fields that <see cref="FieldTypeMapper"/> types as legal values get code lists. Unresolved sources
     /// leave the list null; a resolved source returning no rows produces an empty list.
@@ -389,7 +393,10 @@ internal static class MetadataReader
         return raw with { Fields = Array.AsReadOnly(fields) };
     }
 
-    /// <summary>Builds a batch of one query per distinct source, in first-occurrence order.</summary>
+    /// <summary>
+    /// Builds a batch with one query per distinct pair of resolved source and <c>Sort</c> flag,
+    /// in first-occurrence order.
+    /// </summary>
     /// <param name="sources">The legal-values fields with resolved sources, in field order.</param>
     /// <returns>The statement text, each field's zero-based result-set index and the number of sets.</returns>
     internal static (string Sql, IReadOnlyDictionary<int, int> SetByField, int SetCount) BuildCodeListBatch(

@@ -55,7 +55,7 @@ public sealed class SqlFailureClassifierTests
     [InlineData(2627, 14)]    // duplicate key
     [InlineData(208, 16)]     // invalid object name
     [InlineData(8152, 16)]    // string or binary data would be truncated
-    [InlineData(229, 14)]     // permission denied: a 500 until permission awareness is delivered
+    [InlineData(229, 14)]     // permission denied by SQL Server: propagates unchanged
     [InlineData(0, 19)]       // class 19 is below the fatal range
     public void IsUnavailable_is_false_for_an_ordinary_error_after_open(int number, int errorClass)
     {

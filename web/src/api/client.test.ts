@@ -945,7 +945,7 @@ describe('unexpected responses', () => {
     },
   ];
 
-  // A 2xx means the server applied the request, so an unreadable success leaves a save's outcome uncertain.
+  // The client cannot rule out a write after an unreadable success, so it reports the save outcome as uncertain.
   it.each(unreadableSuccesses)('maps $name to unexpected_response', async ({ call, respond, status }) => {
     stub.mockResolvedValueOnce(respond());
 

@@ -179,9 +179,14 @@ public sealed class FieldEventService
     }
 
     /// <summary>
-    /// Builds the interpreter's values: every data field of the form under its stored name, in page, then tab,
-    /// order, holding the supplied value or null when the field was omitted.
+    /// Builds the interpreter's record with each field in <see cref="FormIndex.DataFields"/> under its stored name,
+    /// in page, then tab, order. Omitted or explicitly null fields hold null (<c>false</c> for checkboxes);
+    /// all other fields hold their decoded values.
     /// </summary>
+    /// <remarks>
+    /// The record implements <see cref="IAssignmentTargetCheck"/>, so the interpreter rejects an <c>ASSIGN</c>
+    /// before applying it if the value cannot be converted to the target data field's JSON scalar.
+    /// </remarks>
     private static AssignmentCheckedRecord CompleteRecord(FormIndex index, Dictionary<string, object?> decoded)
     {
         var values = new OrderedDictionary<string, object?>(index.DataFields.Count, StringComparer.OrdinalIgnoreCase);

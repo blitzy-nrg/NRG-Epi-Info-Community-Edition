@@ -19,8 +19,6 @@ namespace EpiInfo.Data.Metadata;
 /// The code page of a <c>char</c>, <c>varchar</c> or <c>text</c> column, which text writes must fit; null for
 /// every other type.
 /// </param>
-// CodePage is carried beside the capacity because DbParameters.AddWrite needs both to guard a text write, and
-// the record writer takes every column detail from this schema rather than from the resolution.
 internal sealed record SchemaColumn(string CatalogName, string SqlTypeName, int? Capacity, int? CodePage = null);
 
 /// <summary>A resolved page table of a form.</summary>

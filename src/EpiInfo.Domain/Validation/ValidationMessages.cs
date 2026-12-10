@@ -150,8 +150,9 @@ public static class ValidationMessages
 
     /// <summary>The type-failure message of a data field.</summary>
     /// <remarks>
-    /// The field-event request check prefixes this message with the field name, so the number and date
-    /// messages, which carry no prompt, read naturally there and no message names the field twice.
+    /// The field-event request check prefixes every type message with the field's stored name. The prefix names the
+    /// field in number and date messages, which have no prompt. Checkbox and text-family messages include the prompt,
+    /// so the prefixed message can name the field twice when the prompt is missing and falls back to the stored name.
     /// </remarks>
     /// <param name="field">A data field.</param>
     /// <returns>

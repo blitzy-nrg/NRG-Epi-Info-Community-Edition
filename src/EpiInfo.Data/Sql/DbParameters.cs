@@ -62,9 +62,10 @@ internal sealed class DbParameters
     internal IReadOnlyList<DbParameterEntry> Entries { get; }
 
     /// <summary>
-    /// Adds a parameter with an explicitly chosen type, for values that are not field values: keys, offsets
-    /// and counts (<see cref="DbType.Int32"/>), <c>RecStatus</c> (<see cref="DbType.Int16"/>, a
-    /// <c>smallint</c> column) and stamps.
+    /// Adds a parameter with an explicitly chosen type, for values that are not field values: keys and counts
+    /// (<see cref="DbType.Int32"/>), row offsets (<see cref="DbType.Int64"/>, calculated in 64 bits to avoid overflow),
+    /// <c>RecStatus</c> (<see cref="DbType.Int16"/>, a <c>smallint</c> column) and save stamps (logon name as
+    /// <see cref="DbType.String"/> with a size, time as <see cref="DbType.DateTime"/>).
     /// </summary>
     /// <param name="name">The positional parameter name, without <c>@</c>.</param>
     /// <param name="value">The value; null or <see cref="DBNull.Value"/> binds SQL NULL and is recorded as null.</param>
@@ -231,9 +232,8 @@ internal sealed class DbParameters
     }
 
     /// <summary>
-    /// Adds a text the application itself produces, as <see cref="DbType.String"/> with the given size: a new
-    /// <c>GlobalRecordId</c> (255), a stamp logon name (the column's capacity) or the application-lock
-    /// resource.
+    /// Adds application-supplied text as <see cref="DbType.String"/> with the given size: the schema name
+    /// (<c>sysname</c>, 128) or the application-lock resource (255).
     /// </summary>
     /// <param name="name">The positional parameter name, without <c>@</c>.</param>
     /// <param name="value">The text.</param>

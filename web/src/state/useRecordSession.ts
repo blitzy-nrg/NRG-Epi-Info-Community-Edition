@@ -110,8 +110,9 @@ export function useRecordSession(
   const initialPosition = options?.initialPosition;
   const [state, reactDispatch] = useReducer(recordSessionReducer, definition, initialSessionState);
 
-  // The controller reads the state between its own dispatches, before React re-renders, so the store keeps a mirror
-  // updated by the same pure reducer; it always equals the state React holds.
+  // The store applies each action to the ref synchronously before dispatching it to React, so the next command
+  // sees the updated state even before React commits. React applies the same actions in the same order with the
+  // same pure reducer, so the ref and React state converge.
   const stateRef = useRef(state);
 
   // initialPosition is read once, by the initial load; a later value must not restart the session.

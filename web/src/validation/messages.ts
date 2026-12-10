@@ -5,48 +5,36 @@ import { fieldTraits } from '../fields/fieldRegistry';
 // where present. The four supplemental templates use named items here and positional items in
 // ValidationMessages.cs. Finished sentences match the server's byte for byte except for date range bounds
 // whose patterns need the server's time zone; the client writes those bounds as YYYY-MM-DD.
+// PlanMessages mirrors ValidationMessages.MustBeAtMost, MustBeTrueOrFalse, MustBeText and MustMatchPattern;
+// FindMessages mirrors its CriteriaNumber, CriteriaWholeNumber, CriteriaDate, CriteriaBoolean and CriteriaTooLong.
 
 type MessageArg = string | number;
 
-/** The six legacy SharedStrings.resx texts, as ValidationMessages carries them (server counterparts per member). */
+/** The six legacy SharedStrings.resx texts under their resource keys, as ValidationMessages carries them. */
 export const LegacyMessages = Object.freeze({
   /** ValidationMessages.FieldIsRequiredLong: {0} is the prompt, {1} the page name; the resource's trailing space is dropped. */
   FIELD_IS_REQUIRED_LONG: '{0} is a required field (page {1}). Please fill in this field before attempting to leave the record, save data, or close the form.',
   /** ValidationMessages.ValueNotInRange: {0} is the lower bound, {1} the upper; two spaces precede "Maximum", as in the resource. */
   VALUE_NOT_IN_RANGE: 'Value is not in the given range. Minimum Range: {0}  Maximum Range: {1}',
-  /** ValidationMessages.EnterValidNumber: the type failure of a number or option field. */
   ENTER_VALID_NUMBER: 'Please enter a valid number.',
-  /** ValidationMessages.EnterValidDate: the type failure of a date field. */
   ENTER_VALID_DATE: 'Please enter a valid date.',
   /** ValidationMessages.MaxNoneMaskDigitsExceeded: a number over its digit pattern or the None length limit. */
   MAX_NONE_MASK_DIGITS_EXCEEDED: 'Mask digit of type None cannot exceed 40 digits. Please make smaller.',
-  /** ValidationMessages.InvalidDropdownValue: a value that is not one of the field's options. */
   INVALID_DROPDOWN_VALUE: 'The value entered is invalid. Please click the drop-down arrow or press the down arrow key to see a list of valid choices.',
 } as const);
 
-/** The messages with no legacy key, as ValidationMessages.MustBeAtMost, MustBeTrueOrFalse, MustBeText and MustMatchPattern. */
 export const PlanMessages = Object.freeze({
-  /** ValidationMessages.MustBeAtMost: a text-family value longer than the effective maximum length. */
   MAX_LENGTH: '{prompt} must be at most {maxLength} characters.',
-  /** ValidationMessages.MustBeTrueOrFalse: the type failure of a checkbox field. */
   CHECKBOX_TYPE: '{prompt} must be true or false.',
-  /** ValidationMessages.MustBeText: the type failure of a text, multiline or legal-values field. */
   TEXT_TYPE: '{prompt} must be text.',
-  /** ValidationMessages.MustMatchPattern: a text value that does not match its digit pattern. */
   PATTERN: '{prompt} must match the pattern {pattern}.',
 } as const);
 
-/** The invalid_criteria texts of a search, as ValidationMessages.CriteriaNumber, CriteriaWholeNumber, CriteriaDate, CriteriaBoolean and CriteriaTooLong. */
 export const FindMessages = Object.freeze({
-  /** ValidationMessages.CriteriaNumber: a number operand that does not parse, or is empty. */
   NUMBER: 'Enter a number.',
-  /** ValidationMessages.CriteriaWholeNumber: an option operand outside the smallint range. */
   WHOLE_NUMBER: 'Enter a whole number from -32768 to 32767.',
-  /** ValidationMessages.CriteriaDate: a date operand that is not a real YYYY-MM-DD date. */
   DATE: 'Enter a date as YYYY-MM-DD.',
-  /** ValidationMessages.CriteriaBoolean: a checkbox operand other than true or false. */
   BOOLEAN: 'Enter true or false.',
-  /** ValidationMessages.CriteriaTooLong: a LIKE pattern longer than SQL Server accepts. */
   TOO_LONG: 'The search value is too long.',
 } as const);
 
@@ -80,12 +68,10 @@ export function promptOf(field: Pick<FieldDef, 'name' | 'prompt'>): string {
   return field.prompt ?? field.name;
 }
 
-/** The required-field message of a field on the named page, as ValidationMessages.Required. */
 export function requiredMessage(field: FieldDef, pageName: string): string {
   return formatMessage(LegacyMessages.FIELD_IS_REQUIRED_LONG, promptOf(field), pageName);
 }
 
-/** The type-failure message of a data field, as ValidationMessages.TypeMessage. */
 export function typeMessage(field: FieldDef): string {
   switch (fieldTraits(field.fieldType).typeMessage) {
     case 'number':
@@ -101,7 +87,6 @@ export function typeMessage(field: FieldDef): string {
   }
 }
 
-/** The maximum-length message of a text-family field, as ValidationMessages.MaxLength. */
 export function maxLengthMessage(field: FieldDef): string {
   const { maxLength } = field.validation;
   // Throws as the server does: a message for an unset limit would read "null".
@@ -111,7 +96,6 @@ export function maxLengthMessage(field: FieldDef): string {
   return formatMessage(PlanMessages.MAX_LENGTH, { prompt: promptOf(field), maxLength: String(maxLength) });
 }
 
-/** The pattern message of a text field with a digit pattern, as ValidationMessages.Pattern. */
 export function patternMessage(field: FieldDef): string {
   const { pattern } = field.validation;
   // Throws as the server does: a message for an unset pattern would read "null".

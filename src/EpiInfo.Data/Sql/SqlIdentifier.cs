@@ -8,9 +8,9 @@ namespace EpiInfo.Data.Sql;
 /// </summary>
 /// <remarks>
 /// <para>
-/// Names passed here come only from metadata and catalog rows read in the same call (the catalog spelling
-/// that the physical-schema resolution chose); text supplied by a caller is never written as SQL. This class
-/// decides how a name is written, never which name is used.
+/// Names passed here are trusted spellings: catalog spellings chosen by physical-schema resolution from metadata and
+/// catalog rows read for the current request, or fixed or generated identifiers of this project such as result aliases.
+/// They are never caller-supplied text. This class decides how a name is written, never which name is used.
 /// </para>
 /// <para>
 /// It is not a sanitiser for values: every value reaches SQL Server as a typed parameter
@@ -33,7 +33,9 @@ internal static class SqlIdentifier
     /// <c>Select</c> becomes <c>[Select]</c>, <c>Weird]Name</c> becomes <c>[Weird]]Name]</c>, and
     /// <c>[a</c> becomes <c>[[a]</c>.
     /// </summary>
-    /// <param name="part">The catalog spelling of the name, used exactly as given: neither trimmed nor re-cased.</param>
+    /// <param name="part">
+    /// A resolved catalog spelling or a fixed or generated identifier, used exactly as given: neither trimmed nor re-cased.
+    /// </param>
     /// <returns>The bracket-quoted identifier part.</returns>
     /// <exception cref="ArgumentException"><paramref name="part"/> is null or empty.</exception>
     internal static string Quote(string part)

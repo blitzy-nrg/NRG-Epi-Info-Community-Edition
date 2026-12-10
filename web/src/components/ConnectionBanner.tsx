@@ -3,7 +3,12 @@ import type { RefObject } from 'react';
 export type ConnectionBannerProps = {
   /** The problem's `detail`, or the caller's own sentence for a network failure. */
   detail: string;
-  /** Repeats exactly the failed request; the caller decides what that is. */
+  /**
+   * Runs the caller's recovery action, usually resending the failed request.
+   * After an uncertain create, the workspace checks for a late commit with
+   * read-only requests, without replaying the POST. Only "Save as a new record"
+   * sends another POST.
+   */
   onRetry: () => void;
   /** True when Retry is temporarily unavailable. */
   busy?: boolean;
@@ -19,9 +24,8 @@ export type ConnectionBannerProps = {
  * changes the screen's unsaved values.
  */
 export function ConnectionBanner({ detail, onRetry, busy = false, retrying = busy, retryButtonRef }: ConnectionBannerProps): JSX.Element {
-  // onRetry is called with no argument rather than passed as the handler: a
-  // retry function with an optional parameter would otherwise receive the
-  // click event as that argument and stop repeating the identical request.
+  // Call onRetry with no argument so a retry function with an optional
+  // parameter does not receive the click event as that argument.
   const retry = (): void => {
     onRetry();
   };
