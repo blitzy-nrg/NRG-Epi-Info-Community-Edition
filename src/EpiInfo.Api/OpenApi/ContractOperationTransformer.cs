@@ -178,24 +178,23 @@ public sealed class ContractOperationTransformer : IOpenApiOperationTransformer
 
     private static string OperationKey(string method, string path) => method + " " + path;
 
-    // Returns the relative path with no leading slash and no query part, every route parameter reduced to {name},
-    // and collects the parameter names in template order. A parameter's catch-all marker (* or **), constraints
-    // (:int), default (=1) and optional marker (?) are dropped; doubled braces are literal braces.
+    // Returns the relative path with no leading slash or query suffix and collects route parameter names in
+    // template order. Only a '?' outside a parameter starts the query. Each parameter is reduced to {name},
+    // dropping catch-all markers, constraints, defaults and optional markers. Doubled braces are literals.
     private static string NormalisePath(string? relativePath, out List<string> routeParameterNames)
     {
         routeParameterNames = [];
         string path = (relativePath ?? string.Empty).TrimStart('/');
-        int queryStart = path.IndexOf('?', StringComparison.Ordinal);
-        if (queryStart >= 0)
-        {
-            path = path[..queryStart];
-        }
-
         var normalised = new StringBuilder(path.Length);
         int index = 0;
         while (index < path.Length)
         {
             char current = path[index];
+            if (current == '?')
+            {
+                break;
+            }
+
             bool doubled = index + 1 < path.Length && path[index + 1] == current;
             if ((current == '{' || current == '}') && doubled)
             {
@@ -204,7 +203,7 @@ public sealed class ContractOperationTransformer : IOpenApiOperationTransformer
                 continue;
             }
 
-            int close = current == '{' ? path.IndexOf('}', index + 1) : -1;
+            int close = current == '{' ? FindParameterEnd(path, index + 1) : -1;
             if (close < 0)
             {
                 normalised.Append(current);
@@ -219,6 +218,17 @@ public sealed class ContractOperationTransformer : IOpenApiOperationTransformer
         }
 
         return normalised.ToString();
+    }
+
+    private static int FindParameterEnd(string path, int start)
+    {
+        int close = path.IndexOf('}', start);
+        while (close >= 0 && close + 1 < path.Length && path[close + 1] == '}')
+        {
+            close = path.IndexOf('}', close + 2);
+        }
+
+        return close;
     }
 
     private static string ParameterName(ReadOnlySpan<char> placeholder)

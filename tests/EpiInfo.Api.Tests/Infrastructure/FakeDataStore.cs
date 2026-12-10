@@ -439,7 +439,12 @@ public sealed class FakeDataStore : IDataStore
                 throw new ArgumentException("Two fake forms share one view id.", nameof(forms));
             }
         }
+
+        KnownViewIds = Array.AsReadOnly(this.forms.Keys.ToArray());
     }
+
+    /// <summary>The view ids of the forms this store holds, used to resolve forms without a store call.</summary>
+    internal IReadOnlyList<int> KnownViewIds { get; }
 
     /// <summary>A snapshot of every call received so far, in arrival order.</summary>
     public IReadOnlyList<FakeCall> Calls
@@ -1246,26 +1251,15 @@ public static class FakeFailures
 }
 
 /// <summary>
-/// An <see cref="IFormPermissions"/> with settable answers, so no database-free test reaches the real reader.
-/// It allows every write until a test clears a flag.
+/// An <see cref="IFormPermissions"/> with configurable grants for known forms. Both grants default to true.
 /// </summary>
-/// <remarks>
-/// Built with known view ids, it resolves the form as <see cref="IFormPermissions"/> requires: any other id
-/// throws <see cref="FormNotFoundException"/>. Built without them, it answers for every id, so a host whose
-/// permissions nobody configured never changes which store member reports an unknown form.
-/// </remarks>
 public sealed class FakeFormPermissions : IFormPermissions
 {
     private readonly object gate = new();
     private readonly List<int> calls = [];
-    private readonly HashSet<int>? knownViewIds;
+    private readonly HashSet<int> knownViewIds;
     private bool canInsert = true;
     private bool canUpdate = true;
-
-    /// <summary>Creates permissions that answer for every view id, known to a store or not.</summary>
-    public FakeFormPermissions()
-    {
-    }
 
     /// <summary>
     /// Creates permissions that know only <paramref name="knownViewIds"/>; <see cref="GetAsync"/> logs any other id
@@ -1347,7 +1341,7 @@ public sealed class FakeFormPermissions : IFormPermissions
             return Task.FromCanceled<FormPermissions>(ct);
         }
 
-        return knownViewIds is null || knownViewIds.Contains(viewId)
+        return knownViewIds.Contains(viewId)
             ? Task.FromResult(snapshot)
             : Task.FromException<FormPermissions>(new FormNotFoundException(viewId));
     }

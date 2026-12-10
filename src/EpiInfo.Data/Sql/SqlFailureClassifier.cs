@@ -126,3 +126,26 @@ internal static class SqlFailureClassifier
         return false;
     }
 }
+
+/// <summary>Redacted numeric facts about a SQL Server failure, without provider text or types.</summary>
+/// <param name="Number">The provider's error number.</param>
+/// <param name="Class">The provider's error class (severity).</param>
+public readonly record struct SqlErrorFacts(int Number, byte Class)
+{
+    /// <summary>
+    /// Reads the number and class of the first SQL Server exception on the <see cref="Exception.InnerException"/>
+    /// chain, starting with <paramref name="failure"/> itself. Returns null when there is none.
+    /// </summary>
+    public static SqlErrorFacts? FromException(Exception? failure)
+    {
+        for (Exception? current = failure; current is not null; current = current.InnerException)
+        {
+            if (current is SqlException sql)
+            {
+                return new SqlErrorFacts(sql.Number, sql.Class);
+            }
+        }
+
+        return null;
+    }
+}

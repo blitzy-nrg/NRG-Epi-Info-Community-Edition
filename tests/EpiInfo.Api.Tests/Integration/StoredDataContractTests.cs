@@ -28,6 +28,11 @@ namespace EpiInfo.Api.Tests.Integration;
 /// row rewritten; and nothing at all written by a delete of a record that is already deleted.
 /// </para>
 /// <para>
+/// Distinct last-save sentinels on the test's own row prove that PUT and the first DELETE replace both stamps even
+/// when the API operations share a whole-second timestamp and process identity. The second DELETE preserves its
+/// sentinels and every other stored value.
+/// </para>
+/// <para>
 /// Tables and columns are read from <c>metaViews</c>, <c>metaPages</c>, <c>sys.tables</c> and <c>sys.columns</c>, and the
 /// fields written are chosen from the form definition, so nothing about the seeded forms is hard-coded beyond the marker
 /// field. The test writes only its own record, marked <c>it-&lt;guid&gt;</c>, and compares that record's rows with
@@ -42,7 +47,6 @@ public sealed class StoredDataContractTests
     private const string UpdateSuffix = "-u";
     private const string GlobalRecordIdPattern = "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$";
     private const string DateFormat = "yyyy-MM-dd";
-    private const string SentinelLogonName = "it-sentinel";
 
     private const string UniqueKeyColumn = "UniqueKey";
     private const string RecStatusColumn = "RecStatus";
@@ -53,7 +57,13 @@ public sealed class StoredDataContractTests
     private const string LastSaveLogonNameColumn = "LastSaveLogonName";
     private const string LastSaveTimeColumn = "LastSaveTime";
 
-    private static readonly DateTime SentinelTime = new(2000, 1, 1, 0, 0, 0);
+    // A colon keeps the PUT and first DELETE sentinel names distinct from platform logon names.
+    private static readonly (string LogonName, DateTime Time) PutSentinel =
+        ("it-sentinel:put", new(2000, 1, 2, 0, 0, 0));
+    private static readonly (string LogonName, DateTime Time) DeleteSentinel =
+        ("it-sentinel:delete", new(2000, 1, 3, 0, 0, 0));
+    private static readonly (string LogonName, DateTime Time) SecondDeleteSentinel =
+        ("it-sentinel", new(2000, 1, 1, 0, 0, 0));
 
     // A date the seeded unbounded date fields accept; bounded fields use their own bounds instead.
     private static readonly DateOnly UnboundedDate = new(2012, 6, 1);
@@ -166,7 +176,8 @@ public sealed class StoredDataContractTests
             }
         }
 
-        // PUT: new values on every page; only the supplied columns and the last-save stamps change.
+        // PUT must replace both sentinel stamps and store the new values on every page without other changes.
+        var beforePut = await SetLastSaveSentinelAsync(connection, tables, id, afterPost, PutSentinel, ct);
         var (putStart, putEnd, put) = await SendTimedAsync(
             host.Client, HttpMethod.Put, $"/api/forms/{viewId}/records/{id}", Body(supplied, updated: true), ct);
         using (put)
@@ -178,8 +189,9 @@ public sealed class StoredDataContractTests
         }
 
         var afterPut = await ReadRowsAsync(connection, tables, id, ct);
-        Assert.Equal(logonName, afterPut.Base[tables.Base.Column(LastSaveLogonNameColumn)]);
-        AssertStampInWindow(afterPut.Base, tables.Base.Column(LastSaveTimeColumn), putStart, putEnd);
+        AssertLastSaveReplaced(tables.Base, beforePut, afterPut, logonName, putStart, putEnd);
+        AssertUnchangedExcept(beforePut.Base, afterPut.Base, tables.Base.Name,
+            tables.Base.Column(LastSaveLogonNameColumn), tables.Base.Column(LastSaveTimeColumn));
         AssertUnchangedExcept(afterPost.Base, afterPut.Base, tables.Base.Name,
             tables.Base.Column(LastSaveLogonNameColumn), tables.Base.Column(LastSaveTimeColumn));
         foreach (var page in tables.Pages)
@@ -190,11 +202,13 @@ public sealed class StoredDataContractTests
                 AssertStored(value.Stored(updated: true), afterPut.Pages[page.Name][value.Column], page.Name, value.Column);
             }
 
-            AssertUnchangedExcept(afterPost.Pages[page.Name], afterPut.Pages[page.Name], page.Name,
-                [.. pageValues.Select(value => value.Column)]);
+            var suppliedColumns = pageValues.Select(value => value.Column).ToArray();
+            AssertUnchangedExcept(beforePut.Pages[page.Name], afterPut.Pages[page.Name], page.Name, suppliedColumns);
+            AssertUnchangedExcept(afterPost.Pages[page.Name], afterPut.Pages[page.Name], page.Name, suppliedColumns);
         }
 
-        // DELETE: RecStatus 0 and the last-save stamps; the page rows are not rewritten.
+        // DELETE must replace both sentinel stamps, set RecStatus to 0 and leave all page values unchanged.
+        var beforeDelete = await SetLastSaveSentinelAsync(connection, tables, id, afterPut, DeleteSentinel, ct);
         var (deleteStart, deleteEnd, deleted) = await SendTimedAsync(
             host.Client, HttpMethod.Delete, $"/api/forms/{viewId}/records/{id}", body: null, ct);
         using (deleted)
@@ -204,15 +218,14 @@ public sealed class StoredDataContractTests
 
         var afterDelete = await ReadRowsAsync(connection, tables, id, ct);
         Assert.Equal(0, Convert.ToInt32(afterDelete.Base[tables.Base.Column(RecStatusColumn)], CultureInfo.InvariantCulture));
-        Assert.Equal(logonName, afterDelete.Base[tables.Base.Column(LastSaveLogonNameColumn)]);
-        AssertStampInWindow(afterDelete.Base, tables.Base.Column(LastSaveTimeColumn), deleteStart, deleteEnd);
-        AssertUnchangedExcept(afterPut.Base, afterDelete.Base, tables.Base.Name,
+        AssertLastSaveReplaced(tables.Base, beforeDelete, afterDelete, logonName, deleteStart, deleteEnd);
+        AssertUnchangedExcept(beforeDelete.Base, afterDelete.Base, tables.Base.Name,
             tables.Base.Column(RecStatusColumn),
             tables.Base.Column(LastSaveLogonNameColumn),
             tables.Base.Column(LastSaveTimeColumn));
         foreach (var page in tables.Pages)
         {
-            AssertUnchangedExcept(afterPut.Pages[page.Name], afterDelete.Pages[page.Name], page.Name);
+            AssertUnchangedExcept(beforeDelete.Pages[page.Name], afterDelete.Pages[page.Name], page.Name);
         }
 
         // A deleted record is still readable by id, with its stored values.
@@ -223,31 +236,22 @@ public sealed class StoredDataContractTests
             AssertResponseValues(read.RootElement, supplied, updated: true);
         }
 
-        // Second DELETE: sentinel stamps on this test's own row make any write visible; none may happen.
-        await connection.ExecuteAsync(new CommandDefinition(
-            $"UPDATE {QuoteTable(tables.Base.Name)} SET {QuoteColumn(tables.Base.Column(LastSaveLogonNameColumn))} = @name, " +
-            $"{QuoteColumn(tables.Base.Column(LastSaveTimeColumn))} = @time " +
-            $"WHERE {QuoteColumn(tables.Base.Column(GlobalRecordIdColumn))} = @id",
-            new { name = SentinelLogonName, time = SentinelTime, id },
-            cancellationToken: ct));
-        var afterSentinel = await ReadRowsAsync(connection, tables, id, ct);
-        Assert.Equal(SentinelLogonName, afterSentinel.Base[tables.Base.Column(LastSaveLogonNameColumn)]);
-        Assert.Equal(SentinelTime, afterSentinel.Base[tables.Base.Column(LastSaveTimeColumn)]);
-
+        // Second DELETE must preserve both sentinel stamps and every other stored value.
+        var beforeSecondDelete = await SetLastSaveSentinelAsync(connection, tables, id, afterDelete, SecondDeleteSentinel, ct);
         using (var again = await host.Client.DeleteAsync($"/api/forms/{viewId}/records/{id}", ct))
         {
             await AssertNoContentAsync(again, "second DELETE", ct);
         }
 
         var afterSecondDelete = await ReadRowsAsync(connection, tables, id, ct);
-        AssertUnchangedExcept(afterSentinel.Base, afterSecondDelete.Base, tables.Base.Name);
+        AssertUnchangedExcept(beforeSecondDelete.Base, afterSecondDelete.Base, tables.Base.Name);
         foreach (var page in tables.Pages)
         {
-            AssertUnchangedExcept(afterSentinel.Pages[page.Name], afterSecondDelete.Pages[page.Name], page.Name);
+            AssertUnchangedExcept(beforeSecondDelete.Pages[page.Name], afterSecondDelete.Pages[page.Name], page.Name);
         }
 
-        Assert.Equal(SentinelLogonName, afterSecondDelete.Base[tables.Base.Column(LastSaveLogonNameColumn)]);
-        Assert.Equal(SentinelTime, afterSecondDelete.Base[tables.Base.Column(LastSaveTimeColumn)]);
+        Assert.Equal(SecondDeleteSentinel.LogonName, afterSecondDelete.Base[tables.Base.Column(LastSaveLogonNameColumn)]);
+        Assert.Equal(SecondDeleteSentinel.Time, afterSecondDelete.Base[tables.Base.Column(LastSaveTimeColumn)]);
 
         AssertAuditEntries(host.Logs, viewId, id, marker, supplied);
     }
@@ -371,6 +375,17 @@ public sealed class StoredDataContractTests
         return stamp;
     }
 
+    private static void AssertLastSaveReplaced(
+        TableInfo table, FormRows before, FormRows after, string logonName, DateTime startSecond, DateTime end)
+    {
+        var nameColumn = table.Column(LastSaveLogonNameColumn);
+        var timeColumn = table.Column(LastSaveTimeColumn);
+        Assert.NotEqual(before.Base[nameColumn], after.Base[nameColumn]);
+        Assert.NotEqual(before.Base[timeColumn], after.Base[timeColumn]);
+        Assert.Equal(logonName, after.Base[nameColumn]);
+        AssertStampInWindow(after.Base, timeColumn, startSecond, end);
+    }
+
     private static void AssertUnchangedExcept(
         IReadOnlyDictionary<string, object?> before,
         IReadOnlyDictionary<string, object?> after,
@@ -483,6 +498,32 @@ public sealed class StoredDataContractTests
             cancellationToken: ct))).ToArray();
         Assert.True(columns.Length > 0, $"sys.columns lists no column of {name}");
         return new TableInfo(name, pageId, columns);
+    }
+
+    // Snapshot the sentinel setup itself so only the API call is responsible for differences after this point.
+    private static async Task<FormRows> SetLastSaveSentinelAsync(
+        SqlConnection connection, FormTables tables, string id, FormRows before,
+        (string LogonName, DateTime Time) sentinel, CancellationToken ct)
+    {
+        var nameColumn = tables.Base.Column(LastSaveLogonNameColumn);
+        var timeColumn = tables.Base.Column(LastSaveTimeColumn);
+        var affected = await connection.ExecuteAsync(new CommandDefinition(
+            $"UPDATE {QuoteTable(tables.Base.Name)} SET {QuoteColumn(nameColumn)} = @name, {QuoteColumn(timeColumn)} = @time " +
+            $"WHERE {QuoteColumn(tables.Base.Column(GlobalRecordIdColumn))} = @id",
+            new { name = sentinel.LogonName, time = sentinel.Time, id },
+            cancellationToken: ct));
+        Assert.Equal(1, affected);
+
+        var snapshot = await ReadRowsAsync(connection, tables, id, ct);
+        Assert.Equal(sentinel.LogonName, snapshot.Base[nameColumn]);
+        Assert.Equal(sentinel.Time, snapshot.Base[timeColumn]);
+        AssertUnchangedExcept(before.Base, snapshot.Base, tables.Base.Name, nameColumn, timeColumn);
+        foreach (var page in tables.Pages)
+        {
+            AssertUnchangedExcept(before.Pages[page.Name], snapshot.Pages[page.Name], page.Name);
+        }
+
+        return snapshot;
     }
 
     private static async Task<FormRows> ReadRowsAsync(

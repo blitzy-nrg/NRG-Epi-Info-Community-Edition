@@ -1,7 +1,9 @@
+using System.Collections;
+using System.Globalization;
 using System.Text;
 using EpiInfo.Api.Hosting;
+using EpiInfo.Data.Sql;
 using EpiInfo.Domain.Exceptions;
-using Microsoft.Data.SqlClient;
 
 namespace EpiInfo.Api.Errors;
 
@@ -160,7 +162,7 @@ public sealed partial class ExceptionMappingMiddleware(RequestDelegate next, ILo
 
     private async Task HandleExceptionAsync(HttpContext context, Exception ex)
     {
-        string method = context.Request.Method;
+        string method = MethodLabelOf(context.Request.Method);
         string? route = RouteTemplateOf(context);
 
         if (IsClientGone(context, ex))
@@ -242,13 +244,28 @@ public sealed partial class ExceptionMappingMiddleware(RequestDelegate next, ILo
                     logger,
                     level,
                     problem.Status,
-                    context.Request.Method,
+                    MethodLabelOf(context.Request.Method),
                     RouteTemplateOf(context),
                     TypeNameOf(writeFailure));
             });
             AbortSafely(context);
         }
     }
+
+    // HTTP method tokens are caller-controlled; logs use only these fixed labels.
+    private static string MethodLabelOf(string method) => method switch
+    {
+        _ when HttpMethods.IsGet(method) => HttpMethods.Get,
+        _ when HttpMethods.IsHead(method) => HttpMethods.Head,
+        _ when HttpMethods.IsPost(method) => HttpMethods.Post,
+        _ when HttpMethods.IsPut(method) => HttpMethods.Put,
+        _ when HttpMethods.IsDelete(method) => HttpMethods.Delete,
+        _ when HttpMethods.IsPatch(method) => HttpMethods.Patch,
+        _ when HttpMethods.IsOptions(method) => HttpMethods.Options,
+        _ when HttpMethods.IsTrace(method) => HttpMethods.Trace,
+        _ when HttpMethods.IsConnect(method) => HttpMethods.Connect,
+        _ => "OTHER",
+    };
 
     private static void TryLog(Action log)
     {
@@ -341,38 +358,23 @@ public sealed partial class ExceptionMappingMiddleware(RequestDelegate next, ILo
         }
 
         // The chain is walked only when the entry will be written.
-        LogLevel level = kind == FailureKind.Unavailable ? LogLevel.Warning : LogLevel.Error;
+        bool unavailable = kind == FailureKind.Unavailable;
+        LogLevel level = unavailable ? LogLevel.Warning : LogLevel.Error;
         if (!logger.IsEnabled(level))
         {
             return;
         }
 
-        (int? sqlNumber, byte? sqlClass) = SqlErrorOf(ex);
-        if (kind == FailureKind.Unavailable)
-        {
-            LogDatabaseUnavailable(
-                logger,
-                method,
-                route,
-                TypeNameOf(ex),
-                InnerTypesOf(ex),
-                sqlNumber,
-                sqlClass,
-                outcomeUnknown,
-                StackTraceOf(ex));
-        }
-        else
-        {
-            LogUnexpectedFailure(
-                logger,
-                method,
-                route,
-                TypeNameOf(ex),
-                InnerTypesOf(ex),
-                sqlNumber,
-                sqlClass,
-                StackTraceOf(ex));
-        }
+        SqlErrorFacts? sql = SqlErrorFacts.FromException(ex);
+        var state = new FailureLogState(
+            method, route, TypeNameOf(ex), InnerTypesOf(ex), sql?.Number, sql?.Class, StackTraceOf(ex),
+            unavailable ? outcomeUnknown : null);
+        logger.Log(
+            level,
+            unavailable ? new EventId(2, "LogDatabaseUnavailable") : new EventId(1, "LogUnexpectedFailure"),
+            state,
+            exception: null,
+            static (entry, _) => entry.ToString());
     }
 
     /// <summary>
@@ -435,23 +437,6 @@ public sealed partial class ExceptionMappingMiddleware(RequestDelegate next, ILo
     }
 
     /// <summary>
-    /// SQL Server's error number and class from the first <see cref="SqlException"/> in the chain, the outer
-    /// exception included. Only those two numbers are read; the provider's message never is.
-    /// </summary>
-    private static (int? Number, byte? Class) SqlErrorOf(Exception ex)
-    {
-        for (Exception? current = ex; current is not null; current = current.InnerException)
-        {
-            if (current is SqlException sql)
-            {
-                return (sql.Number, sql.Class);
-            }
-        }
-
-        return (null, null);
-    }
-
-    /// <summary>
     /// The type name and stack frames of each exception in the chain, outermost first, in the runtime's own
     /// layout but with every message left out.
     /// </summary>
@@ -477,37 +462,62 @@ public sealed partial class ExceptionMappingMiddleware(RequestDelegate next, ILo
         return builder.ToString();
     }
 
-    [LoggerMessage(
-        EventId = 1,
-        Level = LogLevel.Error,
-        Message = "Request {Method} {Route} failed with {ExceptionType}; inner exceptions: {InnerTypes}; "
-            + "SQL error number {SqlNumber}, class {SqlClass}. Stack trace: {StackTrace}")]
-    private static partial void LogUnexpectedFailure(
-        ILogger logger,
-        string method,
-        string? route,
-        string exceptionType,
-        string? innerTypes,
-        int? sqlNumber,
-        byte? sqlClass,
-        string stackTrace);
+    // Format absent values for readers without replacing the nulls or numbers in structured log providers.
+    private readonly record struct FailureLogState(
+        string Method,
+        string? Route,
+        string ExceptionType,
+        string? InnerTypes,
+        int? SqlNumber,
+        byte? SqlClass,
+        string StackTrace,
+        bool? OutcomeUnknown) : IReadOnlyList<KeyValuePair<string, object?>>
+    {
+        private const string UnexpectedFormat =
+            "Request {Method} {Route} failed with {ExceptionType}; inner exceptions: {InnerTypes}; "
+            + "SQL error number {SqlNumber}, class {SqlClass}. Stack trace: {StackTrace}";
 
-    [LoggerMessage(
-        EventId = 2,
-        Level = LogLevel.Warning,
-        Message = "Request {Method} {Route} could not be served by the database: {ExceptionType}; "
+        private const string UnavailableFormat =
+            "Request {Method} {Route} could not be served by the database: {ExceptionType}; "
             + "inner exceptions: {InnerTypes}; SQL error number {SqlNumber}, class {SqlClass}; "
-            + "commit outcome unknown: {OutcomeUnknown}. Stack trace: {StackTrace}")]
-    private static partial void LogDatabaseUnavailable(
-        ILogger logger,
-        string method,
-        string? route,
-        string exceptionType,
-        string? innerTypes,
-        int? sqlNumber,
-        byte? sqlClass,
-        bool outcomeUnknown,
-        string stackTrace);
+            + "commit outcome unknown: {OutcomeUnknown}. Stack trace: {StackTrace}";
+
+        public int Count => OutcomeUnknown.HasValue ? 9 : 8;
+
+        public KeyValuePair<string, object?> this[int index] => index switch
+        {
+            0 => new(nameof(Method), Method),
+            1 => new(nameof(Route), Route),
+            2 => new(nameof(ExceptionType), ExceptionType),
+            3 => new(nameof(InnerTypes), InnerTypes),
+            4 => new(nameof(SqlNumber), SqlNumber),
+            5 => new(nameof(SqlClass), SqlClass),
+            6 when OutcomeUnknown.HasValue => new(nameof(OutcomeUnknown), OutcomeUnknown),
+            _ when index == Count - 2 => new(nameof(StackTrace), StackTrace),
+            _ when index == Count - 1 => new("{OriginalFormat}", OutcomeUnknown.HasValue ? UnavailableFormat : UnexpectedFormat),
+            _ => throw new IndexOutOfRangeException(nameof(index)),
+        };
+
+        public override string ToString()
+        {
+            string description = OutcomeUnknown.HasValue ? "could not be served by the database:" : "failed with";
+            string outcome = OutcomeUnknown is bool unknown ? $"; commit outcome unknown: {unknown}" : string.Empty;
+            string number = SqlNumber?.ToString(CultureInfo.InvariantCulture) ?? "none";
+            string errorClass = SqlClass?.ToString(CultureInfo.InvariantCulture) ?? "none";
+            return $"Request {Method} {Route} {description} {ExceptionType}; inner exceptions: {InnerTypes ?? "none"}; "
+                + $"SQL error number {number}, class {errorClass}{outcome}. Stack trace: {StackTrace}";
+        }
+
+        public IEnumerator<KeyValuePair<string, object?>> GetEnumerator()
+        {
+            for (var index = 0; index < Count; index++)
+            {
+                yield return this[index];
+            }
+        }
+
+        IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+    }
 
     [LoggerMessage(
         EventId = 3,

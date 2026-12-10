@@ -1,13 +1,17 @@
 using System.Globalization;
 using System.Net;
+using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using EpiInfo.Api.Errors;
 using EpiInfo.Api.Hosting;
 using EpiInfo.Api.Tests.Infrastructure;
 using EpiInfo.Domain;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Xunit;
 
@@ -153,14 +157,53 @@ public sealed class SecurityTests
     {
         await using var host = await ApiHost.StartAsync(new ApiHostOptions { DataStore = new FakeDataStore() });
 
-        Assert.NotEmpty(host.Addresses);
-        Assert.All(host.Addresses, address =>
+        var uri = new Uri(Assert.Single(host.Addresses), UriKind.Absolute);
+        Assert.Equal(Uri.UriSchemeHttp, uri.Scheme);
+        Assert.Equal(LoopbackAddress, uri.Host);
+        Assert.NotEqual(0, uri.Port);
+        Assert.DoesNotContain(host.Logs.InCategory("Microsoft.AspNetCore.Server.Kestrel"),
+            entry => entry.Level == LogLevel.Warning &&
+                entry.Message.StartsWith("Overriding address(es)", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Reloading_configuration_does_not_add_a_listener()
+    {
+        await using var host = await ApiHost.StartAsync(new ApiHostOptions { DataStore = new FakeDataStore() });
+        var configuration = Assert.IsAssignableFrom<IConfigurationRoot>(host.Services.GetRequiredService<IConfiguration>());
+        var addresses = host.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>();
+        Assert.NotNull(addresses);
+
+        int extraPort;
+        using (var listener = new TcpListener(IPAddress.Loopback, 0))
         {
-            var uri = new Uri(address, UriKind.Absolute);
-            Assert.Equal(Uri.UriSchemeHttp, uri.Scheme);
-            Assert.Equal(LoopbackAddress, uri.Host);
-            Assert.NotEqual(0, uri.Port);
-        });
+            listener.Start();
+            extraPort = ((IPEndPoint)listener.LocalEndpoint).Port;
+        }
+
+        configuration["Kestrel:Endpoints:Extra:Url"] = string.Create(
+            CultureInfo.InvariantCulture, $"http://{LoopbackAddress}:{extraPort}");
+        configuration.Reload();
+
+        // Kestrel can process a reload after its change callback returns, so watch the port as well as the address feature.
+        for (var attempt = 0; attempt < 30; attempt++)
+        {
+            using var client = new TcpClient(AddressFamily.InterNetwork);
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+            try
+            {
+                await client.ConnectAsync(IPAddress.Loopback, extraPort, deadline.Token);
+            }
+            catch (SocketException exception) when (exception.SocketErrorCode == SocketError.ConnectionRefused)
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(100));
+                continue;
+            }
+
+            Assert.Fail("The endpoint added by the configuration reload accepted a connection.");
+        }
+
+        Assert.Equal(host.Addresses, addresses.Addresses.ToArray());
     }
 
     [Theory]
@@ -182,6 +225,111 @@ public sealed class SecurityTests
     public void A_reported_ipv4_loopback_listener_is_accepted()
     {
         Assert.Null(Record.Exception(() => LoopbackGuard.VerifyListening(new[] { "http://127.0.0.1:1234" })));
+    }
+
+    // ---------------------------------------------------------------- inbound HTTP authority
+
+    [Theory]
+    [InlineData(LoopbackAddress, true)]
+    [InlineData("localhost", true)]
+    [InlineData("LOCALHOST", true)]
+    [InlineData("localhost", false)]
+    [InlineData("localhost:5173", false)]
+    public async Task A_local_request_authority_reaches_the_forms_endpoint(string authority, bool appendListenPort)
+    {
+        var store = new FakeDataStore();
+        await using var host = await ApiHost.StartAsync(new ApiHostOptions
+        {
+            DataStore = store,
+            Settings = new Dictionary<string, string?> { ["AllowedHosts"] = "example.test" },
+        });
+
+        using var request = new HttpRequestMessage(HttpMethod.Get, FormsPath);
+        request.Headers.Host = appendListenPort
+            ? string.Create(CultureInfo.InvariantCulture, $"{authority}:{host.BaseAddress.Port}")
+            : authority;
+        using var response = await host.Client.SendAsync(request);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal(nameof(IDataStore.ListFormsAsync), Assert.Single(store.Calls).Method);
+    }
+
+    [Theory]
+    [InlineData("evil.test", Production)]
+    [InlineData("127.0.0.2", Production)]
+    [InlineData("[::1]", Production)]
+    [InlineData("localhost.", Production)]
+    [InlineData("127.0.0.1.nip.io", Production)]
+    [InlineData("xn--a.test", Production)]
+    [InlineData(null, Production)]
+    [InlineData(null, Development)]
+    public async Task A_nonlocal_request_authority_is_refused_before_routing_or_serving_content(
+        string? hostName, string environment)
+    {
+        var store = new FakeDataStore(FakeForms.Typed());
+        var dist = Directory.CreateTempSubdirectory("epiinfo-host-authority-");
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(dist.FullName, "index.html"), "<!doctype html><title>Local client</title>");
+            await using var host = await ApiHost.StartAsync(new ApiHostOptions
+            {
+                DataStore = store,
+                Environment = environment,
+                Settings = new Dictionary<string, string?>
+                {
+                    [ClientAssets.DistPathKey] = dist.FullName,
+                    ["AllowedHosts"] = "example.test",
+                    [$"Logging:LogLevel:{typeof(ExceptionMappingMiddleware).FullName}"] = nameof(LogLevel.Debug),
+                },
+            });
+
+            var authority = hostName is null
+                ? $"fv-{Guid.NewGuid():N}.test"
+                : string.Create(CultureInfo.InvariantCulture, $"{hostName}:{host.BaseAddress.Port}");
+            (HttpMethod Method, string Path)[] requests =
+            [
+                (HttpMethod.Get, FormsPath),
+                (HttpMethod.Post, $"{FormsPath}/{FakeForms.TypedViewId}/records"),
+                (HttpMethod.Get, "/health"),
+                (HttpMethod.Get, "/openapi/v1.json"),
+                (HttpMethod.Get, "/"),
+                (HttpMethod.Get, "/index.html"),
+                (HttpMethod.Get, "/client-route"),
+            ];
+
+            foreach (var (method, path) in requests)
+            {
+                using var request = new HttpRequestMessage(method, path);
+                request.Headers.Host = authority;
+                if (method == HttpMethod.Post)
+                {
+                    request.Content = ContractHttp.Json(ValuesBody(FakeForms.LongText, "Valid value"));
+                }
+
+                using var response = await host.Client.SendAsync(request);
+                var problem = await ProblemAssert.AssertProblemAsync(
+                    response, StatusCodes.Status400BadRequest, ProblemCodes.BadRequest);
+                ProblemAssert.AssertErrors(problem, ("Host", ["The Host header must name 127.0.0.1 or localhost."]));
+                Assert.DoesNotContain(authority, await response.Content.ReadAsStringAsync(), StringComparison.OrdinalIgnoreCase);
+            }
+
+            Assert.Empty(store.Calls);
+            await host.DisposeAsync();
+            AssertFailureLogged(host.Logs, LogLevel.Debug);
+            Assert.DoesNotContain(hostName ?? authority, host.Logs.AllText(), StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            dist.Delete(recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    public void A_missing_or_empty_authority_is_refused(string? authority)
+    {
+        Assert.False(LoopbackGuard.IsAllowedRequestAuthority(new HostString(authority)));
     }
 
     // ---------------------------------------------------------------- CORS: the client is served from the same origin
@@ -252,7 +400,7 @@ public sealed class SecurityTests
         await probe.AssertProblemAsync(
             host,
             HttpMethod.Get,
-            FormsPath,
+            $"{FormsPath}?q={Uri.EscapeDataString(probe.Sentinel)}",
             null,
             StatusCodes.Status503ServiceUnavailable,
             ProblemCodes.DatabaseUnavailable);
@@ -273,8 +421,27 @@ public sealed class SecurityTests
 
         // Stopping the host first puts its shutdown entries under the same check.
         await host.DisposeAsync();
-        AssertFailureLogged(host.Logs, LogLevel.Warning);
         probe.AssertNothingLeaked(host.Logs);
+        AssertFailureDetailsLogged(host.Logs, LogLevel.Warning, hasSqlError: true);
+    }
+
+    [Fact]
+    public async Task A_missing_connection_logs_none_without_changing_null_state()
+    {
+        var probe = new LeakProbe();
+        await using var host = await ApiHost.StartAsync(new ApiHostOptions { LogCapture = probe.Logs });
+
+        await probe.AssertProblemAsync(
+            host,
+            HttpMethod.Get,
+            $"{FormsPath}?q={Uri.EscapeDataString(probe.Sentinel)}",
+            null,
+            StatusCodes.Status503ServiceUnavailable,
+            ProblemCodes.DatabaseUnavailable);
+
+        await host.DisposeAsync();
+        probe.AssertNothingLeaked(host.Logs);
+        AssertFailureDetailsLogged(host.Logs, LogLevel.Warning, hasSqlError: false);
     }
 
     [Theory]
@@ -304,10 +471,12 @@ public sealed class SecurityTests
         await probe.AssertProblemAsync(
             host,
             HttpMethod.Get,
-            FormsPath,
+            $"{FormsPath}?q={Uri.EscapeDataString(probe.Sentinel)}",
             null,
             StatusCodes.Status500InternalServerError,
             ProblemCodes.InternalError);
+        Assert.Equal(nameof(IDataStore.ListFormsAsync), Assert.Single(store.Calls).Method);
+
         await probe.AssertProblemAsync(
             host,
             HttpMethod.Post,
@@ -321,8 +490,8 @@ public sealed class SecurityTests
         Assert.Equal(probe.Sentinel, write.Values?[FakeForms.LongText]);
 
         await host.DisposeAsync();
-        AssertFailureLogged(host.Logs, LogLevel.Error);
         probe.AssertNothingLeaked(host.Logs);
+        AssertFailureDetailsLogged(host.Logs, LogLevel.Error, hasSqlError: false);
     }
 
     [Theory]
@@ -365,19 +534,138 @@ public sealed class SecurityTests
             entry => string.Equals(entry.Category, category, StringComparison.Ordinal) && entry.Level == level);
     }
 
+    private static void AssertFailureDetailsLogged(LogCapture logs, LogLevel level, bool hasSqlError)
+    {
+        bool unavailable = level == LogLevel.Warning;
+        int id = unavailable ? 2 : 1;
+        string name = unavailable ? "LogDatabaseUnavailable" : "LogUnexpectedFailure";
+        string format = unavailable
+            ? "Request {Method} {Route} could not be served by the database: {ExceptionType}; "
+              + "inner exceptions: {InnerTypes}; SQL error number {SqlNumber}, class {SqlClass}; "
+              + "commit outcome unknown: {OutcomeUnknown}. Stack trace: {StackTrace}"
+            : "Request {Method} {Route} failed with {ExceptionType}; inner exceptions: {InnerTypes}; "
+              + "SQL error number {SqlNumber}, class {SqlClass}. Stack trace: {StackTrace}";
+        var entries = logs.InCategory(typeof(ExceptionMappingMiddleware).FullName!)
+            .Where(entry => entry.EventId.Id == id).ToArray();
+
+        Assert.NotEmpty(entries);
+        Assert.All(entries, entry =>
+        {
+            Assert.Equal(level, entry.Level);
+            Assert.Equal(name, entry.EventId.Name);
+            Assert.Null(entry.ExceptionText);
+            Assert.Equal(format, entry.State["{OriginalFormat}"]);
+            Assert.Equal(unavailable ? 9 : 8, entry.State.Count);
+            if (unavailable)
+            {
+                Assert.Equal(bool.FalseString, entry.State["OutcomeUnknown"]);
+            }
+
+            string? innerTypes = entry.State["InnerTypes"];
+            string? number = entry.State["SqlNumber"];
+            string? errorClass = entry.State["SqlClass"];
+            if (hasSqlError)
+            {
+                Assert.False(string.IsNullOrWhiteSpace(innerTypes));
+                Assert.True(int.TryParse(number, CultureInfo.InvariantCulture, out _));
+                Assert.True(byte.TryParse(errorClass, CultureInfo.InvariantCulture, out _));
+            }
+            else
+            {
+                Assert.Null(innerTypes);
+                Assert.Null(number);
+                Assert.Null(errorClass);
+            }
+
+            Assert.Contains(
+                $"inner exceptions: {innerTypes ?? "none"}; SQL error number {number ?? "none"}, class {errorClass ?? "none"}",
+                entry.Message,
+                StringComparison.Ordinal);
+        });
+    }
+
     private static string ValuesBody(string field, string value) =>
         JsonSerializer.Serialize(new Dictionary<string, Dictionary<string, string>>
         {
             ["values"] = new() { [field] = value },
         });
 
-    // ---------------------------------------------------------------- configuration: no committed connection string
+    // ---------------------------------------------------------------- redaction: method labels on failed problem writes
+
+    [Theory]
+    [InlineData(null, "OTHER", StatusCodes.Status400BadRequest)]
+    [InlineData(null, "OTHER", StatusCodes.Status500InternalServerError)]
+    [InlineData(null, "OTHER", StatusCodes.Status405MethodNotAllowed)]
+    [InlineData("get", "GET", StatusCodes.Status400BadRequest)]
+    [InlineData("head", "HEAD", StatusCodes.Status400BadRequest)]
+    [InlineData("post", "POST", StatusCodes.Status400BadRequest)]
+    [InlineData("put", "PUT", StatusCodes.Status400BadRequest)]
+    [InlineData("delete", "DELETE", StatusCodes.Status400BadRequest)]
+    [InlineData("patch", "PATCH", StatusCodes.Status400BadRequest)]
+    [InlineData("options", "OPTIONS", StatusCodes.Status400BadRequest)]
+    [InlineData("trace", "TRACE", StatusCodes.Status400BadRequest)]
+    [InlineData("connect", "CONNECT", StatusCodes.Status400BadRequest)]
+    [InlineData("query", "OTHER", StatusCodes.Status400BadRequest)]
+    public async Task Failed_problem_writes_log_only_fixed_method_labels(
+        string? method,
+        string expectedLabel,
+        int status)
+    {
+        string sentinel = $"FV{Guid.NewGuid():N}";
+        var logs = new LogCapture();
+        using var factory = LoggerFactory.Create(builder => builder.SetMinimumLevel(LogLevel.Debug).AddProvider(logs));
+        using var body = new FailedResponseStream();
+        var context = new DefaultHttpContext();
+        context.Request.Method = method ?? sentinel;
+        context.Response.Body = body;
+
+        var middleware = new ExceptionMappingMiddleware(request =>
+        {
+            switch (status)
+            {
+                case StatusCodes.Status405MethodNotAllowed:
+                    // Routing leaves a body-less 405 without throwing an exception.
+                    request.Response.StatusCode = status;
+                    return Task.CompletedTask;
+                case StatusCodes.Status400BadRequest:
+                    throw new ApiProblemException(status, ProblemCodes.BadRequest);
+                default:
+                    throw new InvalidOperationException("The endpoint failed.");
+            }
+        }, factory.CreateLogger<ExceptionMappingMiddleware>());
+
+        await middleware.InvokeAsync(context);
+
+        var entries = logs.Entries;
+        var writeFailure = Assert.Single(entries, entry => entry.EventId.Id == 6);
+        Assert.Equal(expectedLabel, writeFailure.State["Method"]);
+        Assert.Equal(typeof(IOException).FullName, writeFailure.State["ExceptionType"]);
+        if (status != StatusCodes.Status405MethodNotAllowed)
+        {
+            int mappedEventId = status == StatusCodes.Status400BadRequest ? 4 : 1;
+            var mappedFailure = Assert.Single(entries, entry => entry.EventId.Id == mappedEventId);
+            Assert.Equal(expectedLabel, mappedFailure.State["Method"]);
+        }
+
+        Assert.DoesNotContain(sentinel, logs.AllText(), StringComparison.OrdinalIgnoreCase);
+        Assert.All(entries, entry => Assert.DoesNotContain(
+            entry.State.Keys, key => key.Contains(sentinel, StringComparison.OrdinalIgnoreCase)));
+    }
+
+    private sealed class FailedResponseStream : MemoryStream
+    {
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default) =>
+            ValueTask.FromException(new IOException("The response stream failed."));
+    }
+
+    // ---------------------------------------------------------------- configuration: logging and no committed connection string
 
     [Fact]
-    public void No_api_settings_file_holds_a_connection_string_section()
+    public void Api_settings_enable_timestamped_json_logging_and_hold_no_connection_string_section()
     {
         var files = RepositoryPaths.ApiSettingsFiles;
-        Assert.Contains(files, file => string.Equals(Path.GetFileName(file), "appsettings.json", StringComparison.Ordinal));
+        var defaultSettingsFile = Assert.Single(
+            files, file => string.Equals(Path.GetFileName(file), "appsettings.json", StringComparison.Ordinal));
 
         // The options the JSON configuration provider reads the files with.
         var options = new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true };
@@ -393,6 +681,17 @@ public sealed class SecurityTests
                     string.Equals(property.Name, ConnectionStringsSection, StringComparison.OrdinalIgnoreCase)
                     || property.Name.StartsWith(ConnectionStringsSection + ":", StringComparison.OrdinalIgnoreCase),
                     $"{Path.GetFileName(file)} holds the configuration section {property.Name}.");
+            }
+
+            if (string.Equals(file, defaultSettingsFile, StringComparison.Ordinal))
+            {
+                var console = document.RootElement.GetProperty("Logging").GetProperty("Console");
+                Assert.Equal("json", console.GetProperty("FormatterName").GetString());
+
+                var formatter = console.GetProperty("FormatterOptions");
+                Assert.False(formatter.GetProperty("IncludeScopes").GetBoolean());
+                Assert.Equal("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", formatter.GetProperty("TimestampFormat").GetString());
+                Assert.True(formatter.GetProperty("UseUtcTimestamp").GetBoolean());
             }
         }
     }

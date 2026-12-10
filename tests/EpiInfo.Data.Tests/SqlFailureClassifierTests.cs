@@ -137,6 +137,30 @@ public sealed class SqlFailureClassifierTests
         Assert.False(unavailable.OutcomeUnknown);
     }
 
+    [Theory(Timeout = 60000)]
+    [InlineData(0)]
+    [InlineData(2)]
+    public async Task Sql_error_facts_capture_the_provider_numbers_at_any_chain_depth(int wrapperCount)
+    {
+        await using var connection = new SqlConnection(ClosedPortConnectionString());
+        var refused = await CaptureAsync<SqlException>(() => connection.OpenAsync(CancellationToken.None));
+        Exception failure = refused;
+        for (var index = 0; index < wrapperCount; index++)
+        {
+            failure = new InvalidOperationException(null, failure);
+        }
+
+        Assert.Equal(new SqlErrorFacts(refused.Number, refused.Class), SqlErrorFacts.FromException(failure));
+    }
+
+    [Fact]
+    public void Sql_error_facts_are_absent_without_a_provider_exception()
+    {
+        var failure = new DataStoreUnavailableException(new TimeoutException());
+
+        Assert.Null(SqlErrorFacts.FromException(failure));
+    }
+
     // Construction must succeed, because the API starts without a connection string; every call then fails
     // before any connection is attempted, so no inner exception exists.
     [Theory]

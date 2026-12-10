@@ -16,9 +16,9 @@ namespace EpiInfo.Api.Services;
 /// </summary>
 /// <remarks>
 /// <para>
-/// The service holds no check-code logic. The interpreter is the single source of every effect, and this class
-/// only checks the request against the form, completes the record and converts the assignments, so the result
-/// does not depend on which event the client raised or when it raised it.
+/// The service holds no check-code logic. The interpreter is the single source of every effect. This class checks
+/// the request against the form, completes the record with an assignment target check backed by field metadata,
+/// and converts the assignments returned by the interpreter.
 /// </para>
 /// <para>
 /// It only reads: the store supplies the definition and the program, and nothing is written. It holds no mutable
@@ -66,10 +66,12 @@ public sealed class FieldEventService
     /// </para>
     /// <para>
     /// The interpreter receives every data field of the form, so an omitted field is null and never an error, and
-    /// an empty checkbox is <c>false</c>. Its enabled, disabled, cleared and dialog lists are returned unchanged.
-    /// Each assigned value is converted to its field's JSON scalar under the stored name; one that does not fit is
-    /// dropped and reported as an <see cref="DiagnosticSeverity.Error"/> diagnostic after the interpreter's own.
-    /// Every returned diagnostic is logged.
+    /// an empty checkbox is <c>false</c>. The evaluator uses the record's target check to reject an incompatible
+    /// assignment before applying it, reporting an <see cref="DiagnosticSeverity.Error"/> on the statement's line
+    /// in execution order among its runtime diagnostics. The enabled, disabled, cleared and dialog lists are
+    /// returned unchanged, and each assignment is converted to its field's JSON scalar under the stored name.
+    /// If the interpreter returns an incompatible assignment anyway, it is dropped and the conversion error is
+    /// appended without a source line. Every returned diagnostic is logged.
     /// </para>
     /// </remarks>
     /// <param name="viewId">The <c>metaViews.ViewId</c> of the form.</param>
@@ -180,7 +182,7 @@ public sealed class FieldEventService
     /// Builds the interpreter's values: every data field of the form under its stored name, in page, then tab,
     /// order, holding the supplied value or null when the field was omitted.
     /// </summary>
-    private static OrderedDictionary<string, object?> CompleteRecord(FormIndex index, Dictionary<string, object?> decoded)
+    private static AssignmentCheckedRecord CompleteRecord(FormIndex index, Dictionary<string, object?> decoded)
     {
         var values = new OrderedDictionary<string, object?>(index.DataFields.Count, StringComparer.OrdinalIgnoreCase);
         foreach (var field in index.DataFields)
@@ -197,7 +199,7 @@ public sealed class FieldEventService
             values[field.Name] = value;
         }
 
-        return values;
+        return new AssignmentCheckedRecord(index, values);
     }
 
     /// <summary>
@@ -216,23 +218,41 @@ public sealed class FieldEventService
         foreach (var (name, value) in assignments)
         {
             var resolution = index.Resolve(name);
-            if (resolution is { Class: FieldClass.Data, Field: { } field }
-                && FieldValueCodec.TryToScalar(field.FieldType, value, out var scalar))
+            if (TryConvertAssignment(resolution, value, out var scalar))
             {
                 // A null scalar is kept: it is the assignment of (.), which empties the field.
                 converted[resolution.StoredName] = scalar;
             }
             else
             {
+                // An interpreter that does not check targets can still return an invalid assignment. Its
+                // result identifies the field but does not carry the source line of the statement.
                 errors.Add(new Diagnostic(
                     DiagnosticSeverity.Error,
                     formName,
                     null,
                     AssignCommand,
-                    $"The value assigned to {resolution.StoredName} could not be converted to its field type."));
+                    IAssignmentTargetCheck.RejectionMessage(resolution.StoredName)));
             }
         }
 
         return new ReadOnlyDictionary<string, object?>(converted);
+    }
+
+    private static bool TryConvertAssignment(FieldResolution target, object? value, out object? scalar)
+    {
+        if (target is { Class: FieldClass.Data, Field: { } field })
+        {
+            return FieldValueCodec.TryToScalar(field.FieldType, value, out scalar);
+        }
+
+        scalar = null;
+        return false;
+    }
+
+    private sealed class AssignmentCheckedRecord(FormIndex index, OrderedDictionary<string, object?> values)
+        : ReadOnlyDictionary<string, object?>(values), IAssignmentTargetCheck
+    {
+        public bool Accepts(string field, object? value) => TryConvertAssignment(index.Resolve(field), value, out _);
     }
 }

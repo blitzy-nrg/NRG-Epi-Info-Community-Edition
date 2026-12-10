@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using EpiInfo.CheckCode.Evaluation;
 using EpiInfo.CheckCode.Parsing;
 using EpiInfo.Domain.Contracts;
@@ -21,10 +22,10 @@ public sealed record CheckCodeBlock(string Field, string Event, int Line);
 /// </summary>
 /// <remarks>
 /// <para>
-/// The class is stateless. It declares no field of any kind, instance or static, and keeps no cache: each call parses
-/// nonblank program text independently. <see cref="Run"/> evaluates matching sections in a context built from that
-/// call's arguments only. One instance is therefore safe to share as a singleton across concurrent requests, and a
-/// call's result never depends on an earlier call.
+/// A shared cache maps each nonblank program string instance to its immutable parse result without keeping the
+/// string alive. The interpreter holds no evaluation state: <see cref="Run"/> builds a fresh context from that
+/// call's arguments. One instance is safe to share across concurrent requests, and a call's result never depends
+/// on an earlier call.
 /// </para>
 /// <para>
 /// The members are virtual so that a test host can substitute a subclass, for example one that throws, without
@@ -33,6 +34,8 @@ public sealed record CheckCodeBlock(string Field, string Event, int Line);
 /// </remarks>
 public class CheckCodeInterpreter : ICheckCodeInterpreter
 {
+    private static readonly ConditionalWeakTable<string, ParsedProgram> ParsedPrograms = new();
+
     /// <inheritdoc />
     /// <remarks>
     /// Returns the parse findings of the whole program in line order: a warning for each construct that is skipped and
@@ -49,7 +52,7 @@ public class CheckCodeInterpreter : ICheckCodeInterpreter
             return Array.Empty<Diagnostic>();
         }
 
-        ParsedProgram parsed = Parser.Parse(program);
+        ParsedProgram parsed = GetParsedProgram(program);
         return parsed.Diagnostics.Select(diagnostic => diagnostic.ToDiagnostic(formName)).ToArray();
     }
 
@@ -91,7 +94,7 @@ public class CheckCodeInterpreter : ICheckCodeInterpreter
             return FieldEventResponse.Empty;
         }
 
-        return Evaluator.Run(Parser.Parse(program), formName, SectionKeyword(fieldEvent), fieldName, values);
+        return Evaluator.Run(GetParsedProgram(program), formName, SectionKeyword(fieldEvent), fieldName, values);
     }
 
     /// <summary>
@@ -111,12 +114,14 @@ public class CheckCodeInterpreter : ICheckCodeInterpreter
             return Array.Empty<CheckCodeBlock>();
         }
 
-        return Parser.Parse(program).Blocks
+        return GetParsedProgram(program).Blocks
             .Select(block => new CheckCodeBlock(block.Field, block.Event, block.Line))
             .ToArray();
     }
 
-    // String literals rather than constants: a constant is a static literal field, and the class declares none.
+    private static ParsedProgram GetParsedProgram(string program) =>
+        ParsedPrograms.GetValue(program, static text => Parser.Parse(text));
+
     private static string SectionKeyword(FieldEventName fieldEvent) => fieldEvent switch
     {
         FieldEventName.FieldBefore => "Before",

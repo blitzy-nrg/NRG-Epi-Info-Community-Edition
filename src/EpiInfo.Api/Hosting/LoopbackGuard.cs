@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Net;
+using EpiInfo.Api.Errors;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -26,8 +27,8 @@ public sealed class LoopbackGuardException : InvalidOperationException
 }
 
 /// <summary>
-/// Enforces the loopback-only binding of the API: it listens on exactly one
-/// <c>http://127.0.0.1:&lt;port&gt;</c> endpoint and nowhere else.
+/// Enforces the API's loopback boundary: it listens on exactly one
+/// <c>http://127.0.0.1:&lt;port&gt;</c> endpoint and accepts only the two local HTTP host names.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -60,6 +61,30 @@ public static class LoopbackGuard
         "DOTNET_HTTP_PORTS",
         "DOTNET_HTTPS_PORTS",
     ];
+
+    /// <summary>
+    /// Whether the request authority names exactly <c>127.0.0.1</c> or <c>localhost</c>, ignoring the port and host casing.
+    /// </summary>
+    public static bool IsAllowedRequestAuthority(HostString authority)
+    {
+        var host = authority.Host;
+        return string.Equals(host, LoopbackHost, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>Rejects other HTTP authorities before routing or serving content, even on a loopback connection.</summary>
+    internal static Task ValidateRequestAuthority(HttpContext context, RequestDelegate next)
+    {
+        // A browser may resolve a different hostname to loopback and treat the request as same-origin.
+        // Compare the host as received; do not decode or normalize it into a different name.
+        var authority = new HostString(context.Request.Headers.Host.ToString());
+        if (!IsAllowedRequestAuthority(authority))
+        {
+            throw ApiProblemException.BadRequest("Host", "The Host header must name 127.0.0.1 or localhost.");
+        }
+
+        return next(context);
+    }
 
     /// <summary>
     /// Refuses every listen configuration except exactly one <c>http://127.0.0.1:&lt;port&gt;</c>

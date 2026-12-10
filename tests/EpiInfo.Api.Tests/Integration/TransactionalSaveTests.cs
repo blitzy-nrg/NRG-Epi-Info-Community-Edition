@@ -278,6 +278,40 @@ public sealed class TransactionalSaveTests(IntegrationFixture fixture) : IDispos
         Assert.Equal(ReadCommittedLevel, after.Level);
     }
 
+    [Fact]
+    public async Task QueryRowsStopsAtTheBoundAndClosesTheReader()
+    {
+        const int maxRows = 2;
+        const string countSql = "SELECT COUNT(*) FROM [dbo].[CaseReport]";
+        const string rowsSql = "SELECT [UniqueKey] FROM [dbo].[CaseReport] ORDER BY [UniqueKey]";
+
+        await CreateSession().WithConnectionAsync(async runner =>
+        {
+            var available = await runner.ExecuteScalarAsync<int>(countSql);
+            Assert.True(available > maxRows);
+
+            var rows = await runner.QueryRowsAsync(rowsSql, maxRows: maxRows);
+            Assert.Equal(maxRows, rows.Count);
+            Assert.Equal(1, await runner.ExecuteScalarAsync<int>("SELECT 1"));
+
+            await Assert.ThrowsAsync<ArgumentOutOfRangeException>(
+                "maxRows", () => runner.QueryRowsAsync(rowsSql, maxRows: 0));
+        }, CancellationToken.None);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(2)]
+    public async Task QueryRowsPropagatesLaterErrorsWhenTheFirstResultEndsNaturally(int? maxRows)
+    {
+        const string sql = "SELECT 1 AS [Value]; SELECT 1 / 0";
+
+        var error = await Assert.ThrowsAsync<SqlException>(() => CreateSession().WithConnectionAsync(
+            runner => runner.QueryRowsAsync(sql, maxRows: maxRows), CancellationToken.None));
+
+        Assert.Equal(8134, error.Number);
+    }
+
     /// <summary>Clears only this test's pool, including when an assertion fails.</summary>
     public void Dispose()
     {

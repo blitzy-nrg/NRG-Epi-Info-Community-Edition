@@ -327,6 +327,39 @@ public sealed class StatelessnessTests
     }
 
     [Fact]
+    public void ReusingSyntaxMatchesFreshParsingWithDifferentFormsAndValues()
+    {
+        var interpreter = new CheckCodeInterpreter();
+        string program = new(ScheduleProgram.AsSpan());
+        var cacheField = typeof(CheckCodeInterpreter).GetField("ParsedPrograms", BindingFlags.NonPublic | BindingFlags.Static);
+        var cache = Assert.IsType<ConditionalWeakTable<string, ParsedProgram>>(cacheField?.GetValue(null));
+
+        Assert.False(cache.TryGetValue(program, out _));
+        var firstDiagnostics = interpreter.Analyze(ScheduleForm, program);
+        Assert.True(cache.TryGetValue(program, out var firstTree));
+
+        // Reuse that syntax across calls, but compare all outputs with an independent parse.
+        string equalText = new(program.AsSpan());
+        Assert.NotSame(program, equalText);
+        Assert.False(cache.TryGetValue(equalText, out _));
+        var freshTree = Parser.Parse(equalText);
+        AssertSameDiagnostics(freshTree.Diagnostics.Select(item => item.ToDiagnostic(ScheduleForm)).ToArray(), firstDiagnostics);
+
+        var expectedBlocks = freshTree.Blocks.Select(block => new CheckCodeBlock(block.Field, block.Event, block.Line)).ToArray();
+        foreach (var fieldEvent in new[] { CompleteTerm, OpenTerm with { Form = Synthetic } })
+        {
+            var expectedDiagnostics = freshTree.Diagnostics.Select(item => item.ToDiagnostic(fieldEvent.Form)).ToArray();
+            var expectedEffects = Evaluator.Run(freshTree, fieldEvent.Form, "After", fieldEvent.Field, fieldEvent.Values);
+
+            AssertSameDiagnostics(expectedDiagnostics, interpreter.Analyze(fieldEvent.Form, program));
+            Assert.Equal(expectedBlocks, interpreter.ListBlocks(program));
+            AssertSameResponse(expectedEffects, (fieldEvent with { Program = program }).RunOn(interpreter));
+            Assert.True(cache.TryGetValue(program, out var currentTree));
+            Assert.Same(firstTree, currentTree);
+        }
+    }
+
+    [Fact]
     public async Task ConcurrentRunsOnOneInstanceEqualFreshResults()
     {
         // Distinct values and dates distinguish the calls; the extra sections also exercise dialogs and diagnostics.
@@ -430,8 +463,7 @@ public sealed class StatelessnessTests
 
         if (type == typeof(CheckCodeInterpreter))
         {
-            // The facade declares no instance fields. A facade cache needs an explicit allowance and must map
-            // program text to immutable syntax trees, never to evaluation state.
+            // The syntax cache is explicitly allowed below; the facade still declares no instance fields.
             for (Type? current = type; current is not null && current != typeof(object); current = current.BaseType)
             {
                 foreach (FieldInfo field in current.GetFields(declared | BindingFlags.Instance))
@@ -487,6 +519,14 @@ public sealed class StatelessnessTests
 
     private static bool IsAllowedSharedValue(FieldInfo field, object? value)
     {
+        // Only this field may map program text to immutable syntax without retaining the text or evaluation state.
+        if (field.DeclaringType == typeof(CheckCodeInterpreter) && field.Name == "ParsedPrograms")
+        {
+            return field.IsPrivate
+                && field.FieldType == typeof(ConditionalWeakTable<string, ParsedProgram>)
+                && value is ConditionalWeakTable<string, ParsedProgram>;
+        }
+
         if (value is null or string or decimal or DateTime or TimeSpan
             || value.GetType() is { IsPrimitive: true } or { IsEnum: true })
         {

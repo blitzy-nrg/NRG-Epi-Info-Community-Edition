@@ -11,6 +11,8 @@ using EpiInfo.Data;
 using EpiInfo.Data.Permissions;
 using EpiInfo.Domain;
 using EpiInfo.Domain.Permissions;
+using EpiInfo.Domain.Search;
+using Microsoft.AspNetCore.HostFiltering;
 using Microsoft.OpenApi;
 
 namespace EpiInfo.Api;
@@ -26,6 +28,13 @@ public static class ApiApplication
 
     /// <summary>The maximum request body size in bytes.</summary>
     public const long MaxRequestBodyBytes = 1_048_576;
+
+    /// <summary>The maximum request line size in bytes.</summary>
+    /// <remarks>
+    /// Percent-encoded UTF-8 uses up to nine bytes per UTF-16 code unit. Allow room for the method, path,
+    /// other query parameters and HTTP version so that either side of the decoded LIKE limit reaches validation.
+    /// </remarks>
+    public const int MaxRequestLineBytes = LikePatterns.MaxPatternLength * 9 + 8_192;
 
     private const string CommandTimeoutKey = "Database:CommandTimeoutSeconds";
 
@@ -49,7 +58,7 @@ public static class ApiApplication
     /// <param name="configure">Optional configuration and service overrides.</param>
     /// <returns>The composed application, not yet listening.</returns>
     /// <exception cref="LoopbackGuardException">The listen configuration does not permit a loopback-only host.</exception>
-    /// <exception cref="InvalidOperationException">The configured database command timeout is not a positive integer.</exception>
+    /// <exception cref="ApiConfigurationException">The nonblank database command timeout is not a positive integer.</exception>
     public static WebApplication Build(string[] args, Action<WebApplicationBuilder>? configure = null)
     {
         var builder = WebApplication.CreateBuilder(args);
@@ -78,15 +87,27 @@ public static class ApiApplication
 
         configure?.Invoke(builder);
 
+        // Defer all authority decisions to LoopbackGuard so they use the API problem contract.
+        // The framework's startup filter otherwise runs before exception mapping.
+        builder.Services.PostConfigure<HostFilteringOptions>(options =>
+        {
+            options.AllowedHosts = ["*"];
+            options.AllowEmptyHosts = true;
+        });
+
         // After the callback, so no logging change it makes can lower the framework floor;
         // LoopbackGuard.VerifyListening refuses a host started without it.
         FrameworkLogFloor.Apply(builder.Logging);
         var port = LoopbackGuard.Validate(builder.Configuration);
 
-        // An endpoint defined in code overrides every URL source, so only the validated endpoint binds.
+        // Validation consumed the URL. Use an empty URL list; an empty string falls back to the original host URLs.
+        builder.WebHost.UseSetting(WebHostDefaults.ServerUrlsKey, ";");
         builder.WebHost.ConfigureKestrel(options =>
         {
+            // The default loader can add listeners on reload alongside Listen. Use only the validated endpoint.
+            options.ConfigurationLoader = null;
             options.Limits.MaxRequestBodySize = MaxRequestBodyBytes;
+            options.Limits.MaxRequestLineSize = MaxRequestLineBytes;
             options.Listen(IPAddress.Loopback, port);
         });
 
@@ -101,6 +122,7 @@ public static class ApiApplication
         }
 
         app.UseMiddleware<ExceptionMappingMiddleware>();
+        app.Use(LoopbackGuard.ValidateRequestAuthority);
         app.UseRouting();
         ClientAssets.TryUse(app);
         app.MapOpenApi();
@@ -117,11 +139,11 @@ public static class ApiApplication
         var configuration = services.GetRequiredService<IConfiguration>();
         var configuredTimeout = configuration[CommandTimeoutKey];
         var timeout = DataStoreOptions.DefaultCommandTimeoutSeconds;
-        if (configuredTimeout is not null
+        if (!string.IsNullOrWhiteSpace(configuredTimeout)
             && (!int.TryParse(configuredTimeout, NumberStyles.Integer, CultureInfo.InvariantCulture, out timeout)
                 || timeout < DataStoreOptions.MinimumCommandTimeoutSeconds))
         {
-            throw new InvalidOperationException("Database:CommandTimeoutSeconds must be a positive integer.");
+            throw new ApiConfigurationException($"{CommandTimeoutKey} must be a positive integer.");
         }
 
         var loggers = services.GetRequiredService<ILoggerFactory>();
@@ -137,5 +159,15 @@ public static class ApiApplication
             RollbackFailureSink = exceptionType => logger.LogWarning(
                 "Transaction rollback or cleanup failed with {ExceptionType}.", exceptionType),
         };
+    }
+}
+
+/// <summary>A startup configuration setting is invalid.</summary>
+/// <remarks>The diagnostic names the setting without including its configured value.</remarks>
+public sealed class ApiConfigurationException : InvalidOperationException
+{
+    internal ApiConfigurationException(string message)
+        : base(message)
+    {
     }
 }

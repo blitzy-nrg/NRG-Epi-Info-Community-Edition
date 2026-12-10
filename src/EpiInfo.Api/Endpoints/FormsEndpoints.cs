@@ -3,7 +3,6 @@ using EpiInfo.Api.Errors;
 using EpiInfo.Api.Http;
 using EpiInfo.Api.Services;
 using EpiInfo.Domain.Contracts;
-using EpiInfo.Domain.Permissions;
 using Microsoft.AspNetCore.Mvc;
 
 namespace EpiInfo.Api.Endpoints;
@@ -68,16 +67,14 @@ public static class FormsEndpoints
     private static async Task<IResult> ListFormsAsync([FromServices] FormService forms, CancellationToken ct) =>
         Results.Ok(await forms.ListAsync(ct));
 
-    // The form service answers with the exact FormDefinition, which may gain no member, so the permission-aware
-    // response is composed by FormDefinitionWithPermissions.ReadAsync over that service and the permission
-    // reader. It reads the definition first, so an unknown form is a 404 before any permission is read.
+    // The form service supplies the definition with diagnostics and permissions; the handler only binds the id
+    // and maps the response.
     private static async Task<IResult> GetFormAsync(
         [FromRoute] string viewId,
         [FromServices] FormService forms,
-        [FromServices] IFormPermissions permissions,
         CancellationToken ct)
     {
         int id = QueryParameters.ViewId(viewId);
-        return Results.Ok(await FormDefinitionWithPermissions.ReadAsync(forms, permissions, id, ct));
+        return Results.Ok(await forms.GetDefinitionWithPermissionsAsync(id, ct));
     }
 }

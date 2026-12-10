@@ -1,4 +1,6 @@
+using System.Runtime.InteropServices;
 using System.Text.Json;
+using System.Text.Unicode;
 using EpiInfo.Api.Errors;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.Net.Http.Headers;
@@ -23,8 +25,8 @@ namespace EpiInfo.Api.Http;
 /// (before reading), or when the decoded body bytes exceed that limit.
 /// </description></item>
 /// <item><description>
-/// 400 <c>bad_request</c> with the key <c>body</c> when the body is not valid JSON, cannot be read, or has framing
-/// that exceeds the transport allowance, such as excessive chunk extensions.
+/// 400 <c>bad_request</c> with the key <c>body</c> when the body is not valid UTF-8 JSON, cannot be read, or has
+/// framing that exceeds the transport allowance, such as excessive chunk extensions.
 /// </description></item>
 /// </list>
 /// <para>
@@ -61,10 +63,10 @@ public static class JsonBodyReader
     /// Kestrel's limit as the entity limit, Kestrel's own 413 stays 413.
     /// </para>
     /// <para>
-    /// The body is streamed into the parser as UTF-8 (RFC 8259, section 8.1), with no request buffering and no
-    /// intermediate string, so a body in another encoding fails as malformed JSON. Duplicate member names are
-    /// kept for <c>RequestShape</c> to report. The caller owns the returned document and disposes it once
-    /// the request shape has copied what it needs:
+    /// The body is streamed into the parser with no request buffering and no intermediate string. The parsed
+    /// value's raw bytes are checked for well-formed UTF-8 (RFC 8259, section 8.1), including names and values
+    /// that <c>RequestShape</c> does not read. Duplicate member names are kept for <c>RequestShape</c> to report.
+    /// The caller owns the returned document and disposes it once the request shape has copied what it needs:
     /// <c>using var doc = await JsonBodyReader.ReadAsync(context.Request, ct);</c>
     /// </para>
     /// </remarks>
@@ -117,12 +119,20 @@ public static class JsonBodyReader
         try
         {
             Stream body = entityLimit is long maxBytes ? new EntitySizeLimitedStream(request.Body, maxBytes) : request.Body;
-            return await JsonDocument.ParseAsync(body, ApiJson.DocumentOptions, ct);
+            JsonDocument document = await JsonDocument.ParseAsync(body, ApiJson.DocumentOptions, ct);
+
+            // The parser can defer encoding errors in strings. The raw root includes members the shape gate ignores.
+            if (!Utf8.IsValid(JsonMarshal.GetRawUtf8Value(document.RootElement)))
+            {
+                document.Dispose();
+                throw ApiProblemException.BadRequest(BodyKey, MalformedBodyMessage);
+            }
+
+            return document;
         }
         catch (JsonException)
         {
-            // Covers an empty body, truncated text, invalid tokens and nesting beyond the depth limit. Invalid UTF-8
-            // inside a string value passes the parser; RequestShape rejects it when it reads the string.
+            // Covers an empty body, truncated text, invalid tokens and nesting beyond the depth limit.
             throw ApiProblemException.BadRequest(BodyKey, MalformedBodyMessage);
         }
         catch (BadHttpRequestException exception)

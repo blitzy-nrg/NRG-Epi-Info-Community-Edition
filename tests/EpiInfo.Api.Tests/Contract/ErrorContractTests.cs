@@ -9,6 +9,7 @@ using EpiInfo.Api.Http;
 using EpiInfo.Api.Tests.Infrastructure;
 using EpiInfo.Domain;
 using EpiInfo.Domain.Contracts;
+using EpiInfo.Domain.Exceptions;
 using EpiInfo.Domain.Metadata;
 using EpiInfo.Domain.Search;
 using EpiInfo.Domain.Validation;
@@ -291,10 +292,9 @@ internal static class ProblemAssert
 /// and the empty form. No test needs a database.
 /// </summary>
 /// <remarks>
-/// Every test starts its own <see cref="FakeDataStore"/> and <see cref="ApiHost"/>, so the call log starts empty
-/// and no injected failure reaches another test. After every rejected write the store must show no write call
-/// and unchanged records; DELETE is the one route that reaches <c>SoftDeleteRecordAsync</c> without a pre-read,
-/// so its rejections may show that one call, never a changed record.
+/// Each <see cref="ApiHost"/> backed by a <see cref="FakeDataStore"/> gets a fresh store, so no call or injected
+/// failure carries over. A DELETE for an unknown form makes no store write call. A DELETE for an unknown record in
+/// a known form calls <c>SoftDeleteRecordAsync</c> once without a record pre-read and leaves the records unchanged.
 /// </remarks>
 public sealed class ErrorContractTests
 {
@@ -341,16 +341,14 @@ public sealed class ErrorContractTests
         using var response = await SendAsync(host, kind, viewId, recordId, body);
 
         await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status404NotFound, ProblemCodes.FormNotFound);
-        if (kind == "delete" && int.TryParse(viewId, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var id))
-        {
-            // DELETE has no pre-read, so an integer id reaches the store, which reports the unknown form itself.
-            AssertSingleSoftDelete(store, id, recordId);
-            Assert.Equal(before, SnapshotAll(store));
-        }
-        else
-        {
-            AssertNoWrite(store, before);
-        }
+        AssertNoWrite(store, before);
+    }
+
+    [Fact]
+    public void A_bound_view_id_with_a_trailing_nul_is_form_not_found()
+    {
+        // Kestrel rejects %00 in a path before the route binder sees it.
+        Assert.Throws<FormNotFoundException>(() => QueryParameters.ViewId("1\0"));
     }
 
     // ---------------------------------------------------------------- includeDeleted and paging query values
@@ -423,14 +421,17 @@ public sealed class ErrorContractTests
     [InlineData("0")]
     [InlineData("-1")]
     [InlineData("2147483648")]
+    [InlineData("1\0")]
     public async Task A_page_that_is_not_an_integer_of_at_least_one_is_bad_request(string page)
     {
-        await using var host = await StartAsync(new FakeDataStore());
+        var store = new FakeDataStore();
+        await using var host = await StartAsync(store);
 
         using var response = await GetAsync(host, $"{RecordsPath(WithRecords)}?page={Uri.EscapeDataString(page)}");
 
         var problem = await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status400BadRequest, ProblemCodes.BadRequest);
         ProblemAssert.AssertErrors(problem, ("page", [QueryParameters.PageMessage]));
+        Assert.Empty(store.Calls);
     }
 
     [Theory]
@@ -438,14 +439,17 @@ public sealed class ErrorContractTests
     [InlineData("0")]
     [InlineData("201")]
     [InlineData("-5")]
+    [InlineData("5\0")]
     public async Task A_page_size_outside_one_to_two_hundred_is_bad_request(string pageSize)
     {
-        await using var host = await StartAsync(new FakeDataStore());
+        var store = new FakeDataStore();
+        await using var host = await StartAsync(store);
 
         using var response = await GetAsync(host, $"{RecordsPath(WithRecords)}?pageSize={Uri.EscapeDataString(pageSize)}");
 
         var problem = await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status400BadRequest, ProblemCodes.BadRequest);
         ProblemAssert.AssertErrors(problem, ("pageSize", [QueryParameters.PageSizeMessage]));
+        Assert.Empty(store.Calls);
     }
 
     [Fact]
@@ -488,8 +492,18 @@ public sealed class ErrorContractTests
         ProblemAssert.AssertErrors(problem, ("position", [QueryParameters.PositionMessage]));
     }
 
-    // Only a non-integer position is a 400. An integer below 1 or above the count, including one beyond the 32-bit
-    // range, is "a position below 1 or above count" and so 404 position_out_of_range, as QueryParameters clamps it.
+    [Theory]
+    [InlineData("2147483647", int.MaxValue)]
+    [InlineData("2147483648", null)]
+    [InlineData("-2147483649", null)]
+    public void Position_preserves_the_maximum_ordinal_and_maps_overflow_below_one(string raw, int? expectedOrdinal)
+    {
+        int position = QueryParameters.Position(raw);
+
+        Assert.Equal(expectedOrdinal, position >= 1 ? position : null);
+    }
+
+    // An integer outside the selected set, including one beyond the 32-bit range, is out of range, not malformed.
     [Theory]
     [InlineData("0")]
     [InlineData("-1")]
@@ -503,37 +517,68 @@ public sealed class ErrorContractTests
         await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status404NotFound, ProblemCodes.PositionOutOfRange);
     }
 
+    [Fact]
+    public async Task An_overflowing_position_on_an_unknown_form_is_form_not_found()
+    {
+        var store = new FakeDataStore();
+        await using var host = await StartAsync(store);
+
+        using var response = await GetAsync(host, $"{RecordsPath(99999)}/at/2147483648");
+
+        await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status404NotFound, ProblemCodes.FormNotFound);
+        Assert.Equal(nameof(IDataStore.GetRecordAtAsync), Assert.Single(store.Calls).Method);
+    }
+
     // ---------------------------------------------------------------- q length limit
 
     // The LIKE pattern is '%' + q, with '\', '%', '_' and '[' each escaped by '\', + '%'; at most 4,000 UTF-16 units.
-    [Fact]
-    public async Task A_q_whose_pattern_is_exactly_the_limit_is_accepted()
+    [Theory]
+    [InlineData('a')]
+    [InlineData('é')]
+    [InlineData('中')]
+    public async Task A_q_whose_pattern_is_exactly_the_limit_is_accepted(char character)
     {
-        var store = new FakeDataStore();
+        var q = new string(character, 3998);
+        var form = FakeForms.WithRecords() with
+        {
+            // A shortened q would also match the second record.
+            Records =
+            [
+                new FakeRecordSeed(1, new Dictionary<string, object?> { [FakeForms.Name] = q }),
+                new FakeRecordSeed(1, new Dictionary<string, object?> { [FakeForms.Name] = q[..^1] }),
+            ],
+        };
+        var store = new FakeDataStore(form);
         await using var host = await StartAsync(store);
-        var q = new string('a', 3998);
 
-        using var response = await GetAsync(host, $"{RecordsPath(WithRecords)}?q={Uri.EscapeDataString(q)}");
+        using var response = await GetAsync(host,
+            $"{RecordsPath(WithRecords)}?q={Uri.EscapeDataString(q)}&page=1&pageSize=200&includeDeleted=false");
 
         var json = await ReadJsonAsync(response, HttpStatusCode.OK);
-        Assert.Equal(0, json.GetProperty("total").GetInt32());
-        Assert.Contains(store.Calls, call => call.Method == nameof(IDataStore.ListRecordsAsync) && call.ViewId == WithRecords);
+        Assert.Equal(1, json.GetProperty("total").GetInt32());
+        var item = Assert.Single(json.GetProperty("items").EnumerateArray());
+        Assert.Equal(q, item.GetProperty("values").GetProperty(FakeForms.Name).GetString());
+        var call = Assert.Single(store.Calls);
+        Assert.Equal(nameof(IDataStore.ListRecordsAsync), call.Method);
+        Assert.Equal(WithRecords, call.ViewId);
     }
 
     [Theory]
-    [InlineData(3999, "")]
-    [InlineData(3997, "_")]
-    public async Task A_q_whose_escaped_pattern_exceeds_the_limit_is_bad_request(int letters, string suffix)
+    [InlineData('a', 3999, "")]
+    [InlineData('a', 3997, "_")]
+    [InlineData('é', 3999, "")]
+    [InlineData('中', 3999, "")]
+    public async Task A_q_whose_escaped_pattern_exceeds_the_limit_is_bad_request(char character, int length, string suffix)
     {
         var store = new FakeDataStore();
         await using var host = await StartAsync(store);
-        var q = new string('a', letters) + suffix;
+        var q = new string(character, length) + suffix;
 
         using var response = await GetAsync(host, $"{RecordsPath(WithRecords)}?q={Uri.EscapeDataString(q)}");
 
         var problem = await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status400BadRequest, ProblemCodes.BadRequest);
         ProblemAssert.AssertErrors(problem, ("q", [QueryParameters.QTooLongMessage]));
-        Assert.DoesNotContain(store.Calls, call => call.Method == nameof(IDataStore.ListRecordsAsync));
+        Assert.Empty(store.Calls);
     }
 
     // ---------------------------------------------------------------- body shape
@@ -562,6 +607,57 @@ public sealed class ErrorContractTests
         var problem = await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status400BadRequest, ProblemCodes.BadRequest);
         ProblemAssert.AssertErrors(problem, ("body", [message]));
         AssertNoWrite(store, before);
+    }
+
+    public static TheoryData<string, string, string> MalformedUtf8Cases()
+    {
+        var name = TextFieldOf(FakeForms.WithRecords());
+        var save = $$$"""{"values":{"{{{name}}}":"x"},"ignored":"a""";
+        return new TheoryData<string, string, string>
+        {
+            { "create", save, """b"}""" },
+            { "update", save, """b"}""" },
+            { "search", $$$"""{"criteria":[{"field":"{{{name}}}","value":"x"}],"ignored":"a""", """b"}""" },
+            { "field-event", $$$"""{"event":"FieldBefore","fieldName":"{{{name}}}","values":{},"ignored":"a""", """b"}""" },
+            { "create", $$$"""{"values":{"{{{name}}}":"x"},"ignored":{"a""", """b":null}}""" },
+            { "update", $$$"""{"values":{"{{{name}}}":"x"},"ignored":{"nested":"a""", """b"}}""" },
+            { "search", $$$"""{"criteria":[{"field":"{{{name}}}","value":"x","ignored":"a""", """b"}]}""" },
+        };
+    }
+
+    [Theory]
+    [MemberData(nameof(MalformedUtf8Cases))]
+    public async Task Malformed_UTF8_in_an_ignored_member_is_bad_request_before_dispatch(
+        string endpoint, string prefix, string suffix)
+    {
+        var store = new FakeDataStore();
+        var before = SnapshotAll(store);
+        await using var host = await StartAsync(store);
+        var viewId = WithRecords.ToString(CultureInfo.InvariantCulture);
+        var (method, path) = Route(endpoint, viewId, ActiveRecord(store, WithRecords).GlobalRecordId);
+        byte[] body = [.. Encoding.UTF8.GetBytes(prefix), 0xFF, .. Encoding.UTF8.GetBytes(suffix)];
+        var content = new ByteArrayContent(body);
+        content.Headers.ContentType = new MediaTypeHeaderValue(ContractHttp.JsonMediaType);
+
+        using var response = await ContractHttp.SendAsync(host.Client, method, path, content);
+
+        var problem = await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status400BadRequest, ProblemCodes.BadRequest);
+        ProblemAssert.AssertErrors(problem, ("body", [JsonBodyReader.MalformedBodyMessage]));
+        AssertNoWrite(store, before);
+        Assert.Empty(store.Calls);
+    }
+
+    [Fact]
+    public async Task A_well_formed_non_ASCII_extra_member_is_ignored()
+    {
+        await using var host = await StartAsync(new FakeDataStore());
+        var name = TextFieldOf(FakeForms.WithRecords());
+
+        using var response = await PostJsonAsync(
+            host, RecordsPath(WithRecords), $$$"""{"values":{"{{{name}}}":"x"},"café":{"nested":"é"}}""");
+
+        var json = await ReadJsonAsync(response, HttpStatusCode.Created);
+        Assert.Equal("x", json.GetProperty("values").GetProperty(name).GetString());
     }
 
     public static TheoryData<string, string, string> ValuesCases()
@@ -652,39 +748,187 @@ public sealed class ErrorContractTests
         Assert.DoesNotContain(store.Calls, call => call.Method == nameof(IDataStore.SearchAsync));
     }
 
-    public static TheoryData<string, string, string> FieldEventShapeCases()
+    // ---------------------------------------------------------------- rejected read shapes do not write
+
+    public static TheoryData<string, string?, string, string> RejectedReadShapeCases()
+    {
+        var field = TextFieldOf(FakeForms.Typed());
+        var data = new TheoryData<string, string?, string, string>
+        {
+            { $"{RecordsPath(WithRecords)}?q={Uri.EscapeDataString(new string('%', 2000))}", null, "q", QueryParameters.QTooLongMessage },
+            { SearchPath(Typed), $$$"""{"criteria":[{"field":"{{{field}}}","value":[]}]}""", "criteria", RequestShape.CriteriaMessage },
+            {
+                SearchPath(Typed),
+                $$$"""{"criteria":[{"field":"{{{field}}}","value":"x"}],"includeDeleted":null}""",
+                "includeDeleted",
+                RequestShape.IncludeDeletedMessage
+            },
+        };
+        foreach (var route in IncludeDeletedRoutes)
+        {
+            data.Add($"{RecordsPath(WithRecords)}{route}?includeDeleted=off", null, "includeDeleted", QueryParameters.IncludeDeletedMessage);
+        }
+
+        return data;
+    }
+
+    [Theory]
+    [MemberData(nameof(RejectedReadShapeCases))]
+    public async Task A_malformed_list_count_navigation_or_search_request_is_bad_request_and_writes_nothing(
+        string path, string? body, string key, string message)
+    {
+        var store = new FakeDataStore();
+        var before = SnapshotAll(store);
+        await using var host = await StartAsync(store);
+
+        using var response = body is null ? await GetAsync(host, path) : await PostJsonAsync(host, path, body);
+
+        var problem = await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status400BadRequest, ProblemCodes.BadRequest);
+        ProblemAssert.AssertErrors(problem, (key, [message]));
+        AssertNoWrite(store, before);
+    }
+
+    // ---------------------------------------------------------------- field-event member shape
+
+    public static TheoryData<string, string[]> FieldEventShapeCases()
     {
         var field = TextFieldOf(FakeForms.Typed());
         var fieldName = $"\"fieldName\":\"{field}\"";
         const string Values = "\"values\":{}";
         const string Event = "\"event\":\"FieldBefore\"";
-        return new TheoryData<string, string, string>
+        return new TheoryData<string, string[]>
         {
-            { $"{{{fieldName},{Values}}}", "event", RequestShape.EventMessage },
-            { $"{{\"event\":1,{fieldName},{Values}}}", "event", RequestShape.EventMessage },
-            { $"{{\"event\":\"fieldbefore\",{fieldName},{Values}}}", "event", RequestShape.EventMessage },
-            { $"{{\"event\":\"FieldChange\",{fieldName},{Values}}}", "event", RequestShape.EventMessage },
-            { $"{{\"event\":\"ViewBefore\",{fieldName},{Values}}}", "event", RequestShape.EventMessage },
-            { $"{{{Event},{Values}}}", "fieldName", RequestShape.FieldNameMessage },
-            { $"{{{Event},\"fieldName\":5,{Values}}}", "fieldName", RequestShape.FieldNameMessage },
-            { $"{{{Event},\"fieldName\":null,{Values}}}", "fieldName", RequestShape.FieldNameMessage },
-            { $"{{{Event},{fieldName}}}", "values", RequestShape.ValuesNotObjectMessage },
-            { $"{{{Event},{fieldName},\"values\":[]}}", "values", RequestShape.ValuesNotObjectMessage },
+            { $"{{{fieldName},{Values}}}", ["event"] },
+            { $"{{\"event\":1,{fieldName},{Values}}}", ["event"] },
+            { $"{{\"event\":\"fieldbefore\",{fieldName},{Values}}}", ["event"] },
+            { $"{{\"event\":\"FieldChange\",{fieldName},{Values}}}", ["event"] },
+            { $"{{\"event\":\"ViewBefore\",{fieldName},{Values}}}", ["event"] },
+            { $"{{{Event},{Values}}}", ["fieldName"] },
+            { $"{{{Event},\"fieldName\":5,{Values}}}", ["fieldName"] },
+            { $"{{{Event},\"fieldName\":null,{Values}}}", ["fieldName"] },
+            { $"{{{Event},{fieldName}}}", ["values"] },
+            { $"{{{Event},{fieldName},\"values\":[]}}", ["values"] },
+            { """{"values":{}}""", ["event", "fieldName"] },
+            { """{"values":[],"fieldName":5,"event":null}""", ["event", "fieldName", "values"] },
         };
     }
 
     [Theory]
     [MemberData(nameof(FieldEventShapeCases))]
-    public async Task A_field_event_member_of_the_wrong_shape_is_bad_request_with_its_key(string body, string key, string message)
+    public async Task A_field_event_reports_every_malformed_member_as_bad_request_in_contract_order(string body, string[] keys)
     {
         var store = new FakeDataStore();
-        await using var host = await StartAsync(store);
+        var before = SnapshotAll(store);
+        var interpreter = new RecordingInterpreter();
+        await using var host = await StartAsync(store, interpreter);
 
         using var response = await PostJsonAsync(host, FieldEventPath(Typed), body);
 
         var problem = await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status400BadRequest, ProblemCodes.BadRequest);
-        ProblemAssert.AssertErrors(problem, (key, [message]));
+        var errors = keys.Select(key => (key, new[]
+        {
+            key switch
+            {
+                "event" => RequestShape.EventMessage,
+                "fieldName" => RequestShape.FieldNameMessage,
+                "values" => RequestShape.ValuesNotObjectMessage,
+                _ => throw new ArgumentOutOfRangeException(nameof(keys), key, "Unknown field-event member."),
+            },
+        }));
+        ProblemAssert.AssertErrors(problem, errors.ToArray());
+        AssertFieldEventNotRun(store, interpreter);
+        AssertNoWrite(store, before);
+    }
+
+    // ---------------------------------------------------------------- field-event values
+
+    [Fact]
+    public async Task Mistyped_field_event_values_report_one_bad_request_message_per_field_in_stored_casing()
+    {
+        var store = new FakeDataStore();
+        var before = SnapshotAll(store);
+        var interpreter = new RecordingInterpreter();
+        await using var host = await StartAsync(store, interpreter);
+        var form = FakeForms.Typed();
+        (FieldDef Field, object? Value)[] invalidValues =
+        [
+            (FieldOf(form, FieldType.Number), "not a number"),
+            (FieldOf(form, FieldType.Text), new { nested = true }),
+            (FieldOf(form, FieldType.Multiline), Array.Empty<int>()),
+        ];
+        var values = invalidValues.ToDictionary(entry => entry.Field.Name.ToLowerInvariant(), entry => entry.Value);
+
+        using var response = await PostFieldEventValuesAsync(host, TextFieldOf(form), values);
+
+        var problem = await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status400BadRequest, ProblemCodes.BadRequest);
+        var messages = invalidValues.Select(entry => FieldEventContractTests.TypeMessage(entry.Field)).ToArray();
+        ProblemAssert.AssertErrors(problem, ("values", messages));
+        AssertFieldEventNotRun(store, interpreter);
+        AssertNoWrite(store, before);
+    }
+
+    [Fact]
+    public async Task An_unknown_field_event_value_name_is_unknown_field_echoed_as_supplied()
+    {
+        var store = new FakeDataStore();
+        var before = SnapshotAll(store);
+        var interpreter = new RecordingInterpreter();
+        await using var host = await StartAsync(store, interpreter);
+
+        using var response = await PostFieldEventValuesAsync(
+            host, TextFieldOf(FakeForms.Typed()), new Dictionary<string, object?> { [UnknownName] = "x" });
+
+        var problem = await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status400BadRequest, ProblemCodes.UnknownField);
+        ProblemAssert.AssertErrors(problem, (UnknownName, ["Unknown field."]));
+        AssertFieldEventNotRun(store, interpreter);
+        AssertNoWrite(store, before);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Field_event_values_drop_non_data_and_complete_omitted_data_fields(bool includeIgnoredValues)
+    {
+        var store = new FakeDataStore();
+        var before = SnapshotAll(store);
+        var interpreter = new RecordingInterpreter();
+        await using var host = await StartAsync(store, interpreter);
+        var form = FakeForms.Typed();
+        var text = TextFieldOf(form);
+        const string SuppliedText = "abc";
+        var values = new Dictionary<string, object?> { [text.ToLowerInvariant()] = SuppliedText };
+        if (includeIgnoredValues)
+        {
+            // These tokens would be type errors if the service tried to decode them as data fields.
+            values[FieldOf(form, FieldType.Label).Name] = 5;
+            values[FieldOf(form, FieldType.Group).Name] = new[] { 1, 2 };
+            values[FieldOf(form, FieldType.Unsupported).Name] = new { nested = true };
+            values["RecStatus"] = "x";
+            values[FieldOf(form, FieldType.Checkbox).Name] = null;
+        }
+
+        using var response = await PostFieldEventValuesAsync(host, text, values);
+
+        var json = await ReadJsonAsync(response, HttpStatusCode.OK);
+        AssertMembers(json, "enabled", "disabled", "cleared", "assigned", "dialogs", "diagnostics");
+        var expected = FieldEventContractTests.TypedDataFields().Select(field => new KeyValuePair<string, object?>(
+            field.Name,
+            field.Name == text ? SuppliedText : field.FieldType == FieldType.Checkbox ? false : null));
+        Assert.Equal(expected, Assert.Single(interpreter.Calls).Values);
+        AssertNoWrite(store, before);
+    }
+
+    private static Task<ApiHost> StartAsync(FakeDataStore store, RecordingInterpreter interpreter) =>
+        ApiHost.StartAsync(new ApiHostOptions { DataStore = store, Interpreter = interpreter });
+
+    private static Task<HttpResponseMessage> PostFieldEventValuesAsync(
+        ApiHost host, string fieldName, IReadOnlyDictionary<string, object?> values) =>
+        PostJsonAsync(host, FieldEventPath(Typed), JsonSerializer.Serialize(new { @event = "FieldBefore", fieldName, values }));
+
+    private static void AssertFieldEventNotRun(FakeDataStore store, RecordingInterpreter interpreter)
+    {
         Assert.DoesNotContain(store.Calls, call => call.Method == nameof(IDataStore.GetCheckCodeAsync));
+        Assert.Empty(interpreter.Calls);
     }
 
     // ---------------------------------------------------------------- field and record codes
@@ -926,6 +1170,32 @@ public sealed class ErrorContractTests
         Assert.Equal(0, after.RecStatus);
         Assert.Equal(before, SnapshotAll(store));
     }
+
+    // ---------------------------------------------------------------- denied record writes
+
+    [Theory]
+    [InlineData("create")]
+    [InlineData("update")]
+    [InlineData("delete")]
+    public async Task A_write_without_its_required_permission_is_permission_denied_and_writes_nothing(string kind)
+    {
+        var store = new FakeDataStore();
+        var before = SnapshotAll(store);
+        var permissions = new FakeFormPermissions(AllViewIds)
+        {
+            CanInsert = kind != "create",
+            CanUpdate = kind == "create",
+        };
+        await using var host = await StartAsync(store, permissions);
+
+        using var response = await SendValidAsync(host, store, kind);
+
+        await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status403Forbidden, ProblemCodes.PermissionDenied);
+        AssertNoWrite(store, before);
+    }
+
+    private static Task<ApiHost> StartAsync(FakeDataStore store, FakeFormPermissions permissions) =>
+        ApiHost.StartAsync(new ApiHostOptions { DataStore = store, Permissions = permissions });
 
     // ---------------------------------------------------------------- 415 and 413 on the four body endpoints
 
@@ -1501,6 +1771,28 @@ public sealed class ErrorContractTests
         Assert.All(store.WriteCalls, call => Assert.Equal(member, call.Method));
         Assert.True(store.WriteCalls.Count <= 1, "More than one write was attempted.");
         Assert.Equal(before, SnapshotAll(store));
+    }
+
+    // ---------------------------------------------------------------- health: the plain JSON exception
+
+    [Theory]
+    [InlineData(false, HttpStatusCode.OK, """{"status":"healthy"}""")]
+    [InlineData(true, HttpStatusCode.ServiceUnavailable, """{"status":"unhealthy"}""")]
+    public async Task Health_returns_only_plain_json_status_even_when_ping_fails(
+        bool pingFails, HttpStatusCode expectedStatus, string expectedBody)
+    {
+        var store = new FakeDataStore { PingFails = pingFails };
+        var before = SnapshotAll(store);
+        await using var host = await StartAsync(store);
+
+        using var response = await GetAsync(host, "/health");
+
+        Assert.Equal(expectedStatus, response.StatusCode);
+        Assert.Equal(ContractHttp.JsonMediaType, response.Content.Headers.ContentType?.MediaType);
+        Assert.Equal(expectedBody, await response.Content.ReadAsStringAsync());
+        Assert.DoesNotContain("Retry-After", ProblemAssert.CollectHeaders(response).Keys, StringComparer.OrdinalIgnoreCase);
+        Assert.Equal(nameof(IDataStore.PingAsync), Assert.Single(store.Calls).Method);
+        AssertNoWrite(store, before);
     }
 
     // ---------------------------------------------------------------- the empty form

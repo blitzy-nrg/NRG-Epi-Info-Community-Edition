@@ -37,16 +37,19 @@ internal sealed record PageWrite(SchemaPage Page, IReadOnlyList<FieldWrite> Fiel
 /// </para>
 /// <para>
 /// Statement 1 of every write takes the per-form application lock (<see cref="AppLockStatement"/>), so writes of
-/// one form run one at a time and writes of different forms share no table. An update or delete then reads its
-/// base row exclusively (<see cref="BuildLockedStatusSelect"/>) and holds it to the end; a create's second
-/// statement is the base insert. Base-table locks are therefore always taken before any page table is touched,
+/// one form run one at a time and writes of different forms share no table. An update or delete then locks the
+/// matching base rows exclusively until the transaction ends (<see cref="BuildLockedStatusSelect"/>). An id
+/// matching more than one base row is refused before anything is written. A create's second statement is the
+/// base insert. Base-table locks are therefore always taken before any page table is touched,
 /// the order every reader of the store also follows, so no wait cycle forms with them.
 /// </para>
 /// <para>
-/// Each stamp column is written only when that column exists, independently of the others, with one
-/// <see cref="SaveStamp"/> per call taken after the application lock is granted, so a later commit never carries
-/// an earlier stamp. <see cref="DataStoreOptions.WriteObserver"/> is called immediately before every insert and
-/// update statement. <see cref="DataStoreOptions.AuditSink"/> receives the event decided under the record's lock,
+/// Each stamp column is written only when that column exists, independently of the others. A write takes one
+/// <see cref="SaveStamp"/> after the application lock is granted. Writes of a form sample the server's local
+/// <see cref="DateTime.Now"/> in commit order, truncated to whole seconds. Clock adjustments or daylight saving
+/// time changes can move that clock backward, so stamps are not guaranteed to increase.
+/// <see cref="DataStoreOptions.WriteObserver"/> is called immediately before every insert and update statement.
+/// <see cref="DataStoreOptions.AuditSink"/> receives the event decided under the record's lock,
 /// once the transaction has ended: <see cref="WriteAudit.Create"/>, <see cref="WriteAudit.Update"/> and
 /// <see cref="WriteAudit.Delete"/> after a commit, <see cref="WriteAudit.DeleteUnchanged"/> after the rollback of a
 /// delete that found the record already deleted. Nothing else is logged here, and no event carries a value.
@@ -92,16 +95,15 @@ internal static class RecordWriter
 
     private const string ValueParameterPrefix = "v";
 
-    // Fixed result names of the locked status read, so its row is read under the same keys whatever the catalog
-    // spelling of the columns.
-    private const string RecStatusResult = "RecStatus";
-
-    private const string GlobalRecordIdResult = "GlobalRecordId";
+    private const string BaseAlias = "b";
 
     // The RecStatus column is smallint, so the status is bound as Int16.
     private const short ActiveStatus = 1;
 
     private const short DeletedStatus = 0;
+
+    // Two rows are enough to tell a single match from an ambiguous id.
+    private const int LockedRowsToRead = 2;
 
     // A logon name bound without a positive column capacity is unbounded (nvarchar(max)).
     private const int UnboundedSize = -1;
@@ -118,13 +120,15 @@ internal static class RecordWriter
 
     private const string OutsideTransaction = "A write statement must run inside the write transaction.";
 
-    private const string LockedRowWithoutId = "A locked base row has no GlobalRecordId.";
+    private const string AmbiguousRecordId = "More than one base row has the record id.";
 
     private const string LockedRowMissingColumn = "The locked status read returned a row without its columns.";
 
     private const string CreatedRecordUnreadable = "The created record could not be read back in its transaction.";
 
     private const string UpdatedRecordUnreadable = "The updated record could not be read back in its transaction.";
+
+    private const string DeletedRecordIdMissing = "The delete did not return the stored record id.";
 
     /// <summary>
     /// Builds the base-row insert of a create: the record id, <c>RecStatus</c>, a NULL <c>FKEY</c> and every
@@ -167,7 +171,7 @@ internal static class RecordWriter
     /// </summary>
     /// <remarks>
     /// A create inserts one row into every resolved page, so with no field it inserts the key only and every
-    /// other column is NULL. An update uses the same statement to recreate a page row that is missing.
+    /// other column is NULL.
     /// </remarks>
     /// <param name="page">The resolved page table.</param>
     /// <param name="fields">The fields of that page whose values are supplied; may be empty.</param>
@@ -189,6 +193,36 @@ internal static class RecordWriter
 
         return "INSERT INTO " + SqlIdentifier.Table(page.Table) + " (" + string.Join(", ", columns) + ")"
             + " VALUES (" + string.Join(", ", values) + ")";
+    }
+
+    /// <summary>
+    /// Builds the insert of a missing page row during an update, taking its key from the locked base row and
+    /// binding the supplied field values in the order of <paramref name="fields"/>.
+    /// </summary>
+    /// <param name="schema">The form's schema.</param>
+    /// <param name="page">The resolved page table.</param>
+    /// <param name="fields">The fields of that page whose values are supplied.</param>
+    /// <returns>The statement text, with parameters <c>@id</c> and <c>@v&lt;i&gt;</c>.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="schema"/>, <paramref name="page"/> or <paramref name="fields"/> is null.</exception>
+    /// <exception cref="ArgumentException">A field is null or lies on another page.</exception>
+    internal static string BuildPageRepairInsert(FormSchema schema, SchemaPage page, IReadOnlyList<SchemaField> fields)
+    {
+        ArgumentNullException.ThrowIfNull(schema);
+        ArgumentNullException.ThrowIfNull(page);
+        RequireFieldsOf(page, fields);
+
+        var baseId = BaseAlias + "." + SqlIdentifier.Quote(schema.GlobalRecordId.CatalogName);
+        var columns = new List<string>(fields.Count + 1) { SqlIdentifier.Quote(page.GlobalRecordIdColumn) };
+        var values = new List<string>(fields.Count + 1) { baseId };
+        for (var i = 0; i < fields.Count; i++)
+        {
+            columns.Add(SqlIdentifier.Quote(fields[i].Column.CatalogName));
+            values.Add("@" + ValueParameter(i));
+        }
+
+        return "INSERT INTO " + SqlIdentifier.Table(page.Table) + " (" + string.Join(", ", columns) + ")"
+            + " SELECT " + string.Join(", ", values) + " FROM " + schema.BaseRef + " AS " + BaseAlias
+            + " WHERE " + baseId + " = @" + IdParameter;
     }
 
     /// <summary>
@@ -243,34 +277,35 @@ internal static class RecordWriter
     }
 
     /// <summary>
-    /// Builds statement 2 of an update or delete: the status and stored id of the base row whose
-    /// <c>GlobalRecordId</c> equals <c>@id</c>, read with exclusive row locks held until the transaction ends.
+    /// Builds statement 2 of an update or delete: the status of each base row whose <c>GlobalRecordId</c> equals
+    /// <c>@id</c>, read with exclusive row locks held until the transaction ends.
     /// </summary>
-    /// <remarks>
-    /// The rows are ordered by <c>UniqueKey</c>, so the first row is the one the record reader returns for the same
-    /// id. The id comparison follows the column collation.
-    /// </remarks>
+    /// <remarks>The id comparison follows the column collation.</remarks>
     /// <param name="schema">The form's schema.</param>
-    /// <returns>The statement text, with parameter <c>@id</c> and result columns <c>[RecStatus]</c> and <c>[GlobalRecordId]</c>.</returns>
+    /// <returns>The statement text, with parameter <c>@id</c> and the single result column in <c>RecStatus</c> catalog spelling.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="schema"/> is null.</exception>
     internal static string BuildLockedStatusSelect(FormSchema schema)
     {
         ArgumentNullException.ThrowIfNull(schema);
 
-        var recordId = SqlIdentifier.Quote(schema.GlobalRecordId.CatalogName);
-        return "SELECT " + SqlIdentifier.Quote(schema.RecStatus.CatalogName) + " AS " + SqlIdentifier.Quote(RecStatusResult)
-            + ", " + recordId + " AS " + SqlIdentifier.Quote(GlobalRecordIdResult)
+        return "SELECT " + SqlIdentifier.Quote(schema.RecStatus.CatalogName)
             + " FROM " + schema.BaseRef + " WITH (XLOCK, ROWLOCK, HOLDLOCK)"
-            + " WHERE " + recordId + " = @" + IdParameter
-            + " ORDER BY " + SqlIdentifier.Quote(schema.UniqueKey.CatalogName);
+            + " WHERE " + SqlIdentifier.Quote(schema.GlobalRecordId.CatalogName) + " = @" + IdParameter;
     }
 
     /// <summary>
     /// Builds the soft delete: <c>RecStatus</c> set to <c>@rs</c> (0) and the present last-save stamp columns, on
     /// the base row only. Page rows are not rewritten.
     /// </summary>
+    /// <remarks>
+    /// A bare <c>OUTPUT</c> clause is refused by SQL Server on a table with an enabled trigger;
+    /// Epi Info creates its data tables without triggers.
+    /// </remarks>
     /// <param name="schema">The form's schema.</param>
-    /// <returns>The statement text, with parameters <c>@id</c>, <c>@rs</c> and, when stamp columns exist, <c>@sn</c> and <c>@st</c>.</returns>
+    /// <returns>
+    /// The statement text, with parameters <c>@id</c>, <c>@rs</c> and, when stamp columns exist, <c>@sn</c> and
+    /// <c>@st</c>. The statement returns the stored <c>GlobalRecordId</c> of the updated row.
+    /// </returns>
     /// <exception cref="ArgumentNullException"><paramref name="schema"/> is null.</exception>
     internal static string BuildSoftDelete(FormSchema schema)
     {
@@ -278,9 +313,11 @@ internal static class RecordWriter
 
         var assignments = new List<string> { SqlIdentifier.Quote(schema.RecStatus.CatalogName) + " = @" + StatusParameter };
         assignments.AddRange(LastSaveStamps(schema).Select(Assignment));
+        var recordIdColumn = SqlIdentifier.Quote(schema.GlobalRecordId.CatalogName);
 
         return "UPDATE " + schema.BaseRef + " SET " + string.Join(", ", assignments)
-            + " WHERE " + SqlIdentifier.Quote(schema.GlobalRecordId.CatalogName) + " = @" + IdParameter;
+            + " OUTPUT INSERTED." + recordIdColumn
+            + " WHERE " + recordIdColumn + " = @" + IdParameter;
     }
 
     /// <summary>Binds <c>@res</c> of <see cref="AppLockStatement"/>: <see cref="AppLockResourcePrefix"/> and the base table's catalog spelling.</summary>
@@ -321,7 +358,7 @@ internal static class RecordWriter
 
     /// <summary>Binds <see cref="BuildBaseStampUpdate"/>: <c>@id</c> and the stamp parameters of the present last-save columns.</summary>
     /// <param name="schema">The form's schema.</param>
-    /// <param name="globalRecordId">The stored record id.</param>
+    /// <param name="globalRecordId">The caller-supplied record id matched by the locked read.</param>
     /// <param name="stamp">The call's stamp.</param>
     /// <returns>The parameters.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="schema"/> or <paramref name="globalRecordId"/> is null.</exception>
@@ -340,7 +377,7 @@ internal static class RecordWriter
     /// parameters of the present last-save columns.
     /// </summary>
     /// <param name="schema">The form's schema.</param>
-    /// <param name="globalRecordId">The stored record id.</param>
+    /// <param name="globalRecordId">The caller-supplied record id matched by the locked read.</param>
     /// <param name="stamp">The call's stamp.</param>
     /// <returns>The parameters.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="schema"/> or <paramref name="globalRecordId"/> is null.</exception>
@@ -355,8 +392,8 @@ internal static class RecordWriter
     }
 
     /// <summary>
-    /// Binds <see cref="BuildPageInsert"/> and <see cref="BuildPageUpdate"/>: <c>@id</c> and one <c>@v&lt;i&gt;</c> per
-    /// write, typed by the field's column family and sized to its column.
+    /// Binds <see cref="BuildPageInsert"/>, <see cref="BuildPageUpdate"/> and <see cref="BuildPageRepairInsert"/>:
+    /// <c>@id</c> and one <c>@v&lt;i&gt;</c> per write, typed by the field's column family and sized to its column.
     /// </summary>
     /// <remarks>A null value binds SQL NULL with the family's type, so a supplied null stores NULL.</remarks>
     /// <param name="globalRecordId">The record id.</param>
@@ -522,16 +559,17 @@ internal static class RecordWriter
     /// <remarks>
     /// <para>
     /// Only supplied keys are written, and a supplied null stores NULL; pages without a supplied field are not
-    /// touched. <c>FKEY</c>, <c>RecStatus</c> and the first-save stamps never change. An update with no value still
-    /// stamps the last save.
+    /// touched. <c>FKEY</c>, <c>RecStatus</c> and the first-save stamps never change. An update with no supplied
+    /// values still writes each last-save column that exists; if neither exists, no base update runs.
     /// </para>
     /// <para>
     /// A page update that affects no row means the page row is missing, which legacy repaired by inserting the row
     /// and updating again; here the row is inserted with the supplied values, which leaves the same row.
     /// </para>
     /// <para>
-    /// The statements after the locked read, the read-back and the audit event use the stored id, so the caller's
-    /// casing of the id does not matter.
+    /// The keyed statements bind the id as supplied, which the locked read matched to exactly one base row.
+    /// A repaired page row takes the stored id from that row. The returned record and its audit event carry the
+    /// stored id.
     /// </para>
     /// </remarks>
     /// <param name="runner">The call's runner, outside any transaction.</param>
@@ -544,7 +582,8 @@ internal static class RecordWriter
     /// <exception cref="RecordDeletedException">The record is soft-deleted (after rollback, nothing written).</exception>
     /// <exception cref="DataStoreUnavailableException">The application lock was refused (after rollback).</exception>
     /// <exception cref="InvalidOperationException">
-    /// A key or value does not fit the schema, or the record could not be read back (after rollback).
+    /// More than one base row matches the id, a key or value does not fit the schema, or the record could not be
+    /// read back (after rollback).
     /// </exception>
     internal static async Task<RecordDto?> UpdateAsync(
         SqlCommandRunner runner,
@@ -567,42 +606,42 @@ internal static class RecordWriter
             {
                 await AcquireAppLockAsync(transaction, schema);
 
-                var stored = await ReadLockedRowAsync(transaction, schema, globalRecordId);
-                if (stored is not { } row)
+                var status = await ReadLockedRowAsync(transaction, schema, globalRecordId);
+                if (status is null)
                 {
                     return TransactionResult.Rollback<RecordDto?>(null);
                 }
 
-                if (row.RecStatus == DeletedStatus)
+                if (status == DeletedStatus)
                 {
                     throw new RecordDeletedException();
                 }
 
-                var id = row.GlobalRecordId;
                 var stamp = SaveStamp.Now();
 
                 var stampUpdate = BuildBaseStampUpdate(schema);
                 if (stampUpdate is not null)
                 {
-                    Observe(options, schema.BaseTable, id, transaction);
-                    await transaction.ExecuteAsync(stampUpdate, BindBaseStampUpdate(schema, id, stamp));
+                    Observe(options, schema.BaseTable, globalRecordId, transaction);
+                    await transaction.ExecuteAsync(stampUpdate, BindBaseStampUpdate(schema, globalRecordId, stamp));
                 }
 
                 foreach (var page in pages)
                 {
                     var fields = FieldsOf(page);
-                    Observe(options, page.Page.Table, id, transaction);
+                    Observe(options, page.Page.Table, globalRecordId, transaction);
                     var affected = await transaction.ExecuteAsync(
-                        BuildPageUpdate(page.Page, fields), BindPageValues(id, page.Fields));
+                        BuildPageUpdate(page.Page, fields), BindPageValues(globalRecordId, page.Fields));
 
                     if (affected == 0)
                     {
-                        Observe(options, page.Page.Table, id, transaction);
-                        await transaction.ExecuteAsync(BuildPageInsert(page.Page, fields), BindPageValues(id, page.Fields));
+                        Observe(options, page.Page.Table, globalRecordId, transaction);
+                        await transaction.ExecuteAsync(
+                            BuildPageRepairInsert(schema, page.Page, fields), BindPageValues(globalRecordId, page.Fields));
                     }
                 }
 
-                var updated = await RecordReader.GetByIdAsync(transaction, loaded, id)
+                var updated = await RecordReader.GetByIdAsync(transaction, loaded, globalRecordId)
                     ?? throw new InvalidOperationException(UpdatedRecordUnreadable);
 
                 return TransactionResult.Commit<RecordDto?>(updated);
@@ -621,9 +660,11 @@ internal static class RecordWriter
     /// for an active record, <c>RecStatus</c> 0 with the last-save stamps, then the commit.
     /// </summary>
     /// <remarks>
-    /// A record that is already deleted is left exactly as stored, stamps included: the transaction is rolled back
-    /// with nothing written and the <see cref="WriteAudit.DeleteUnchanged"/> event follows. Page rows are never
-    /// rewritten.
+    /// The delete statement binds the caller's id once the locked read matches it to exactly one base row. The
+    /// write observer receives the supplied id; the <see cref="WriteAudit.Delete"/> event follows the commit and
+    /// carries the stored id returned by the delete statement. A record that is already deleted is left exactly
+    /// as stored, stamps included: nothing is written, so <see cref="WriteAudit.DeleteUnchanged"/> carries the
+    /// supplied id after rollback. Page rows are never rewritten.
     /// </remarks>
     /// <param name="runner">The call's runner, outside any transaction.</param>
     /// <param name="loaded">The form's metadata, read earlier in the same call.</param>
@@ -632,6 +673,9 @@ internal static class RecordWriter
     /// <returns>True when the record exists, whether it was active or already deleted; false when no base row has the id.</returns>
     /// <exception cref="ArgumentNullException">An argument is null.</exception>
     /// <exception cref="DataStoreUnavailableException">The application lock was refused (after rollback).</exception>
+    /// <exception cref="InvalidOperationException">
+    /// More than one base row matches the id, or the delete statement does not return the stored id (after rollback).
+    /// </exception>
     internal static async Task<bool> SoftDeleteAsync(
         SqlCommandRunner runner,
         LoadedForm loaded,
@@ -650,23 +694,24 @@ internal static class RecordWriter
             {
                 await AcquireAppLockAsync(transaction, schema);
 
-                var stored = await ReadLockedRowAsync(transaction, schema, globalRecordId);
-                if (stored is not { } row)
+                var status = await ReadLockedRowAsync(transaction, schema, globalRecordId);
+                if (status is null)
                 {
                     return TransactionResult.Rollback(new DeleteResult(DeleteOutcome.NotFound, globalRecordId));
                 }
 
-                if (row.RecStatus == DeletedStatus)
+                if (status == DeletedStatus)
                 {
-                    return TransactionResult.Rollback(new DeleteResult(DeleteOutcome.Unchanged, row.GlobalRecordId));
+                    return TransactionResult.Rollback(new DeleteResult(DeleteOutcome.Unchanged, globalRecordId));
                 }
 
                 var stamp = SaveStamp.Now();
-                Observe(options, schema.BaseTable, row.GlobalRecordId, transaction);
-                await transaction.ExecuteAsync(
-                    BuildSoftDelete(schema), BindSoftDelete(schema, row.GlobalRecordId, stamp));
+                Observe(options, schema.BaseTable, globalRecordId, transaction);
+                var storedId = await transaction.ExecuteScalarAsync<string>(
+                    BuildSoftDelete(schema), BindSoftDelete(schema, globalRecordId, stamp))
+                    ?? throw new InvalidOperationException(DeletedRecordIdMissing);
 
-                return TransactionResult.Commit(new DeleteResult(DeleteOutcome.Deleted, row.GlobalRecordId));
+                return TransactionResult.Commit(new DeleteResult(DeleteOutcome.Deleted, storedId));
             });
 
         switch (result.Outcome)
@@ -693,26 +738,46 @@ internal static class RecordWriter
         }
     }
 
-    // Statement 2 of an update or delete. The rows are buffered, so no data reader is open when the observer
-    // queries through the transaction.
-    private static async Task<LockedRow?> ReadLockedRowAsync(
+    // Statement 2 of an update or delete. Buffer at most two matching rows and close the reader before
+    // interpreting the result, so no reader is open when the observer queries through the transaction.
+    private static async Task<int?> ReadLockedRowAsync(
         SqlCommandRunner transaction, FormSchema schema, string globalRecordId)
     {
-        var rows = await transaction.QueryRowsAsync(BuildLockedStatusSelect(schema), BindRecordId(globalRecordId));
+        var rows = await transaction.QueryRowsAsync(
+            BuildLockedStatusSelect(schema), BindRecordId(globalRecordId), maxRows: LockedRowsToRead);
+        return ReadLockedStatus(schema, rows);
+    }
+
+    /// <summary>Reads the status of the only matching base row, or refuses an id that matches more than one.</summary>
+    /// <param name="schema">The form's schema.</param>
+    /// <param name="rows">
+    /// Up to two buffered rows from <see cref="BuildLockedStatusSelect"/>, keyed by catalog column name.
+    /// A second row is sufficient to refuse the id.
+    /// </param>
+    /// <returns>The stored status, or null when no row matches.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="schema"/> or <paramref name="rows"/> is null.</exception>
+    /// <exception cref="InvalidOperationException">More than one row matches, or the stored status is missing or invalid.</exception>
+    internal static int? ReadLockedStatus(FormSchema schema, IReadOnlyList<IReadOnlyDictionary<string, object?>> rows)
+    {
+        ArgumentNullException.ThrowIfNull(schema);
+        ArgumentNullException.ThrowIfNull(rows);
+
         if (rows.Count == 0)
         {
             return null;
         }
 
-        var row = rows[0];
-        if (!row.TryGetValue(RecStatusResult, out var status) || !row.TryGetValue(GlobalRecordIdResult, out var id))
+        if (rows.Count > 1)
+        {
+            throw new InvalidOperationException(AmbiguousRecordId);
+        }
+
+        if (!rows[0].TryGetValue(schema.RecStatus.CatalogName, out var status))
         {
             throw new InvalidOperationException(LockedRowMissingColumn);
         }
 
-        return new LockedRow(
-            FormSchema.ReadRecStatus(status),
-            id as string ?? throw new InvalidOperationException(LockedRowWithoutId));
+        return FormSchema.ReadRecStatus(status);
     }
 
     // Called immediately before every insert and update statement; an exception from the observer propagates
@@ -833,8 +898,6 @@ internal static class RecordWriter
 
     private readonly record struct StampColumn(SchemaColumn Column, string Parameter);
 
-    private readonly record struct LockedRow(int RecStatus, string GlobalRecordId);
-
     private enum DeleteOutcome
     {
         NotFound,
@@ -844,4 +907,3 @@ internal static class RecordWriter
 
     private readonly record struct DeleteResult(DeleteOutcome Outcome, string GlobalRecordId);
 }
-

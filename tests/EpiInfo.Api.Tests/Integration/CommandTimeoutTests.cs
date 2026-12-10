@@ -78,6 +78,39 @@ public sealed class CommandTimeoutTests
         Assert.Equal(ConfiguredSeconds, host.Services.GetRequiredService<DataStoreOptions>().CommandTimeoutSeconds);
     }
 
+    /// <summary>A missing or blank timeout setting uses the default.</summary>
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData(" \t ")]
+    public async Task MissingOrBlankSettingDefaultsTo30Seconds(string? value)
+    {
+        await using var app = ApiHost.Build(new ApiHostOptions
+        {
+            Settings = new Dictionary<string, string?> { [TimeoutSettingKey] = value },
+        });
+
+        Assert.Equal(CommittedDefaultSeconds, app.Services.GetRequiredService<DataStoreOptions>().CommandTimeoutSeconds);
+    }
+
+    /// <summary>A nonblank invalid timeout is refused before binding, without reporting its value.</summary>
+    [Theory]
+    [InlineData("abc")]
+    [InlineData("0")]
+    [InlineData("-1")]
+    [InlineData("7.5")]
+    [InlineData("2147483648")]
+    [InlineData("9223372036854775808")]
+    public void InvalidSettingThrowsConfigurationException(string value)
+    {
+        var exception = Assert.Throws<ApiConfigurationException>(() => ApiHost.Build(new ApiHostOptions
+        {
+            Settings = new Dictionary<string, string?> { [TimeoutSettingKey] = value },
+        }));
+
+        Assert.Equal("Database:CommandTimeoutSeconds must be a positive integer.", exception.Message);
+    }
+
     /// <summary>
     /// A command that outlives a one-second timeout is cut off and reported as <see cref="DataStoreUnavailableException"/>
     /// with a known outcome, whose message carries no connection text.

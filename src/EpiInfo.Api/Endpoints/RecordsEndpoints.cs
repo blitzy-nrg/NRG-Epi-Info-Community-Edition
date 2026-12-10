@@ -24,12 +24,19 @@ namespace EpiInfo.Api.Endpoints;
 /// row is rewritten and no related-view record is deleted with it. No route restores a deleted record.
 /// </para>
 /// <para>
-/// Each handler checks its request in a fixed order, and the first failure decides the response: the
-/// <c>viewId</c> (404 <c>form_not_found</c> for a value that is not an integer), then the other route and query
-/// values (400 <c>bad_request</c>), then, on the two body routes, the body's media type, size and JSON (415, 413,
-/// 400 with the key <c>body</c>) and its <c>values</c> member (400 <c>bad_request</c>). Only then is
-/// <see cref="RecordService"/> called, once. Query values are read from the request through
-/// <see cref="QueryParameters"/>, never bound as handler parameters, so its strict parsing decides every 400.
+/// On the POST create and PUT update routes, <c>Accepts</c> makes routing reject a supplied non-JSON
+/// <c>Content-Type</c> before the handler runs. The exception-mapping middleware adds the
+/// <c>unsupported_media_type</c> problem body to routing's 415. A missing header passes routing.
+/// The GET and DELETE routes take no body.
+/// </para>
+/// <para>
+/// Within the selected handler, the first failure decides the response. The handler checks <c>viewId</c>
+/// (404 <c>form_not_found</c> for a value that is not a 32-bit integer), then any other route and query values
+/// (400 <c>bad_request</c>). On the two body routes, <see cref="JsonBodyReader"/> then checks the media type
+/// (415, including a missing header), size (413) and JSON (400 with the key <c>body</c>). The handler then checks
+/// <c>values</c> (400 <c>bad_request</c>). Only then is <see cref="RecordService"/> called, once. Query values are
+/// read from the request through <see cref="QueryParameters"/>, never bound as handler parameters, so its
+/// strict parsing decides every query-parameter 400.
 /// </para>
 /// <para>
 /// The handlers never write an error response themselves: every failure, whether chosen by a check here, by the

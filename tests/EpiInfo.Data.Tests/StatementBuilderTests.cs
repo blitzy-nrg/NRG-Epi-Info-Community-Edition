@@ -76,6 +76,8 @@ public sealed class StatementBuilderTests
         "PageInsert.Synth11",
         "PageUpdate.Synth12",
         "PageUpdate.Synth11",
+        "PageRepairInsert.Synth12",
+        "PageRepairInsert.Synth11",
         "BaseStampUpdate",
         "SoftDelete",
         "Count.Active",
@@ -344,13 +346,52 @@ public sealed class StatementBuilderTests
         var schema = Synth().Schema;
         var sql = Normalize(RecordWriter.BuildLockedStatusSelect(schema));
 
-        Assert.StartsWith("SELECT [RecStatus] AS [RecStatus], [GlobalRecordId] AS [GlobalRecordId]", sql, StringComparison.Ordinal);
-        Assert.Contains("FROM [dbo].[Synth] WITH (XLOCK, ROWLOCK, HOLDLOCK)", sql, StringComparison.Ordinal);
-        Assert.Contains("WHERE [GlobalRecordId] = @id", sql, StringComparison.Ordinal);
-        Assert.EndsWith("ORDER BY [UniqueKey]", sql, StringComparison.Ordinal);
+        Assert.Equal("SELECT [RecStatus] FROM [dbo].[Synth] WITH (XLOCK, ROWLOCK, HOLDLOCK) WHERE [GlobalRecordId] = @id", sql);
 
         var id = Assert.Single(RecordWriter.BindRecordId(RecordId).Entries);
         Assert.Equal(new DbParameterEntry("id", RecordId, DbType.String, -1), id);
+    }
+
+    [Fact]
+    public void The_locked_status_read_returns_null_when_no_base_row_matches()
+    {
+        Assert.Null(RecordWriter.ReadLockedStatus(Synth().Schema, []));
+    }
+
+    [Theory]
+    [InlineData((short)1)]
+    [InlineData((short)0)]
+    public void The_locked_status_read_uses_the_catalog_spelling_for_a_single_base_row(short status)
+    {
+        var schema = Build(catalog => catalog.Select(row => row.TableName == FormName && row.ColumnName == "RecStatus"
+            ? row with { ColumnName = "RECSTATUS" }
+            : row)).Schema;
+        var row = new Dictionary<string, object?>(StringComparer.Ordinal) { ["RECSTATUS"] = status };
+
+        Assert.Equal((int)status, RecordWriter.ReadLockedStatus(schema, [row]));
+    }
+
+    [Fact]
+    public void The_locked_status_read_rejects_two_matching_base_rows_with_a_value_free_message()
+    {
+        var schema = Synth().Schema;
+        var first = new Dictionary<string, object?> { ["RecStatus"] = (short)1 };
+        var second = new Dictionary<string, object?> { ["RecStatus"] = (short)0 };
+
+        var error = Assert.Throws<InvalidOperationException>(() => RecordWriter.ReadLockedStatus(schema, [first, second]));
+
+        Assert.Equal("More than one base row has the record id.", error.Message);
+    }
+
+    [Fact]
+    public void The_locked_status_read_rejects_a_row_missing_the_status_column()
+    {
+        var schema = Synth().Schema;
+        var row = new Dictionary<string, object?>();
+
+        var error = Assert.Throws<InvalidOperationException>(() => RecordWriter.ReadLockedStatus(schema, [row]));
+
+        Assert.Equal("The locked status read returned a row without its columns.", error.Message);
     }
 
     [Fact]
@@ -490,6 +531,18 @@ public sealed class StatementBuilderTests
     }
 
     [Fact]
+    public void A_page_repair_insert_takes_the_key_from_the_base_row_and_binds_only_the_supplied_values()
+    {
+        var schema = Synth().Schema;
+        var page = Assert.Single(RecordWriter.GroupValues(schema, ReservedWordValues(), everyPage: false));
+        var sql = Normalize(RecordWriter.BuildPageRepairInsert(schema, page.Page, FieldsOf(page)));
+
+        var expected = "INSERT INTO [dbo].[Synth12] ([GlobalRecordId], [Select], [Order], [Weird]]Name])"
+            + " SELECT b.[GlobalRecordId], @v0, @v1, @v2 FROM [dbo].[Synth] AS b WHERE b.[GlobalRecordId] = @id";
+        Assert.Equal(expected, sql);
+    }
+
+    [Fact]
     public void The_base_stamp_update_writes_only_the_present_last_save_stamps()
     {
         var schema = Synth().Schema;
@@ -531,7 +584,7 @@ public sealed class StatementBuilderTests
 
         Assert.Equal(
             "UPDATE [dbo].[Synth] SET [RecStatus] = @rs, [LastSaveLogonName] = @sn, [LastSaveTime] = @st "
-            + "WHERE [GlobalRecordId] = @id",
+            + "OUTPUT INSERTED.[GlobalRecordId] WHERE [GlobalRecordId] = @id",
             sql);
         Assert.DoesNotContain("[dbo].[Synth1", sql, StringComparison.Ordinal);
         Assert.DoesNotContain("[FirstSave", sql, StringComparison.Ordinal);
@@ -548,7 +601,7 @@ public sealed class StatementBuilderTests
 
         var unstamped = Build(WithoutBaseColumns("LastSaveLogonName", "LastSaveTime")).Schema;
         Assert.Equal(
-            "UPDATE [dbo].[Synth] SET [RecStatus] = @rs WHERE [GlobalRecordId] = @id",
+            "UPDATE [dbo].[Synth] SET [RecStatus] = @rs OUTPUT INSERTED.[GlobalRecordId] WHERE [GlobalRecordId] = @id",
             Normalize(RecordWriter.BuildSoftDelete(unstamped)));
     }
 
@@ -960,6 +1013,8 @@ public sealed class StatementBuilderTests
             "PageInsert.Synth11" => PageStatement(schema, "Synth11", insert: true),
             "PageUpdate.Synth12" => PageStatement(schema, "Synth12", insert: false),
             "PageUpdate.Synth11" => PageStatement(schema, "Synth11", insert: false),
+            "PageRepairInsert.Synth12" => PageRepairStatement(schema, "Synth12"),
+            "PageRepairInsert.Synth11" => PageRepairStatement(schema, "Synth11"),
             "BaseStampUpdate" => RecordWriter.BuildBaseStampUpdate(schema)
                 ?? throw new InvalidOperationException("The synthetic base table has both last-save columns."),
             "SoftDelete" => RecordWriter.BuildSoftDelete(schema),
@@ -996,12 +1051,20 @@ public sealed class StatementBuilderTests
 
     private static string PageStatement(FormSchema schema, string table, bool insert)
     {
-        var page = RecordWriter.GroupValues(schema, AllPageValues(), everyPage: true)
-            .Single(write => write.Page.Table == table);
+        var page = PageWriteFor(schema, table);
         return insert
             ? RecordWriter.BuildPageInsert(page.Page, FieldsOf(page))
             : RecordWriter.BuildPageUpdate(page.Page, FieldsOf(page));
     }
+
+    private static string PageRepairStatement(FormSchema schema, string table)
+    {
+        var page = PageWriteFor(schema, table);
+        return RecordWriter.BuildPageRepairInsert(schema, page.Page, FieldsOf(page));
+    }
+
+    private static PageWrite PageWriteFor(FormSchema schema, string table) =>
+        RecordWriter.GroupValues(schema, AllPageValues(), everyPage: true).Single(write => write.Page.Table == table);
 
     private static SearchStatement Search(FormSchema schema, bool includeDeleted, params SearchCriterion[] criteria) =>
         SearchQueryBuilder.Build(schema, criteria, includeDeleted);

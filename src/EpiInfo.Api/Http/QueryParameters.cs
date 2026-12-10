@@ -10,8 +10,9 @@ namespace EpiInfo.Api.Http;
 
 /// <summary>The checked route and query values of <c>GET /api/forms/{viewId}/records/at/{position}</c>.</summary>
 /// <param name="Position">
-/// The 1-based position as supplied, never range-checked here. The store returns null for a position below 1 or
-/// above the count, which the endpoint answers with 404 <c>position_out_of_range</c>.
+/// The supplied 1-based position, or a nonpositive sentinel for an integer outside the 32-bit range. After
+/// resolving the form, the store returns null for a position below 1 or above the count, which the endpoint
+/// answers with 404 <c>position_out_of_range</c>.
 /// </param>
 /// <param name="IncludeDeleted">Whether the position counts soft-deleted records; false when not supplied.</param>
 public sealed record AtQuery(int Position, bool IncludeDeleted);
@@ -119,7 +120,8 @@ public static class QueryParameters
     /// </exception>
     public static int ViewId(string raw)
     {
-        if (int.TryParse(raw, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out int viewId))
+        if (IsSignedDigits(raw)
+            && int.TryParse(raw, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out int viewId))
         {
             return viewId;
         }
@@ -129,9 +131,9 @@ public static class QueryParameters
 
     /// <summary>Parses the 1-based <c>position</c> route value.</summary>
     /// <remarks>
-    /// The value must be an optionally signed run of ASCII digits. Its range is never checked here: <c>0</c> and
-    /// <c>-3</c> are returned as is, and an integer beyond the 32-bit range is clamped to <see cref="int.MaxValue"/>
-    /// or <see cref="int.MinValue"/> by its sign, so each still ends as 404 <c>position_out_of_range</c>.
+    /// The value must be an optionally signed run of ASCII digits. An integer within the 32-bit range is returned
+    /// unchanged. An integer outside that range becomes <see cref="int.MinValue"/>, so the store treats it as
+    /// outside the selected set after resolving the form.
     /// </remarks>
     /// <param name="raw">The route value as bound.</param>
     /// <returns>The position, possibly outside the record set.</returns>
@@ -237,9 +239,9 @@ public static class QueryParameters
 
         if (!int.TryParse(raw, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out position))
         {
-            // The shape is already an integer, so only overflow fails here. A clamped value is still outside every
-            // record set and ends as 404 position_out_of_range, never as a 400.
-            position = raw[0] == '-' ? int.MinValue : int.MaxValue;
+            // Only overflow fails after the shape check. A value below 1 cannot alias a valid ordinal, and the
+            // store resolves the form before treating the position as out of range.
+            position = int.MinValue;
         }
 
         return null;
@@ -289,6 +291,7 @@ public static class QueryParameters
         }
 
         if (occurrence == Occurrence.Single
+            && IsSignedDigits(value)
             && int.TryParse(value, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out int parsed)
             && parsed >= minimum
             && parsed <= maximum)

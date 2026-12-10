@@ -769,6 +769,56 @@ public sealed class EvaluatorTests
         Assert.Equal("7", record["Y"]);
     }
 
+    /// <summary>A rejected assignment leaves the previous effect and working value intact only when checked.</summary>
+    [Theory]
+    [InlineData("ASSIGN x = Source", "Source", false, "\n")]
+    [InlineData("ASSIGN x = Source", "Source", false, " ")]
+    [InlineData("CLEAR x", "(.)", true, "\n")]
+    [InlineData("CLEAR x", "(.)", true, " ")]
+    public void RejectedAssignmentPreservesEarlierEffectsAndWorkingValue(
+        string earlierStatement, string expectedValue, bool cleared, string separator)
+    {
+        const string RejectedOperand = "type-check-operand";
+        const double SourceValue = 5.5;
+        string program = Wrap(string.Join(separator,
+            earlierStatement,
+            $"ASSIGN x = \"{RejectedOperand}\"",
+            $"IF X = {expectedValue} THEN ENABLE A ELSE ENABLE B END-IF"));
+        var record = ToRecord([(EventField, null), ("X", 27d), ("Source", SourceValue), ("A", null), ("B", null)]);
+        ICheckCodeInterpreter interpreter = new CheckCodeInterpreter();
+
+        FieldEventResponse checkedResponse = interpreter.Run(
+            FormName, program, "FieldAfter", EventField, new NumericTargetRecord(record));
+
+        Assert.Equal(new[] { "A" }, checkedResponse.Enabled);
+        if (cleared)
+        {
+            Assert.Equal(new[] { "X" }, checkedResponse.Cleared);
+            Assert.Empty(checkedResponse.Assigned);
+        }
+        else
+        {
+            Assert.Empty(checkedResponse.Cleared);
+            var assignment = Assert.Single(checkedResponse.Assigned);
+            Assert.Equal("X", assignment.Key);
+            Assert.Equal(SourceValue, Assert.IsType<double>(assignment.Value));
+        }
+
+        Diagnostic error = Assert.Single(checkedResponse.Diagnostics);
+        AssertDiagnostic(error, DiagnosticSeverity.Error, BodyLine(separator == "\n" ? 2 : 1), "ASSIGN");
+        Assert.Contains("assigned to X", error.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(RejectedOperand, error.Message, StringComparison.Ordinal);
+
+        FieldEventResponse uncheckedResponse = interpreter.Run(FormName, program, "FieldAfter", EventField, record);
+
+        Assert.Empty(uncheckedResponse.Diagnostics);
+        Assert.Empty(uncheckedResponse.Cleared);
+        Assert.Equal(new[] { "B" }, uncheckedResponse.Enabled);
+        var uncheckedAssignment = Assert.Single(uncheckedResponse.Assigned);
+        Assert.Equal("X", uncheckedAssignment.Key);
+        Assert.Equal(RejectedOperand, Assert.IsType<string>(uncheckedAssignment.Value));
+    }
+
     /// <summary>
     /// <c>ASSIGN</c> records the value as evaluated: <c>(.)</c> is null, <c>(-)</c> is <c>false</c>, a string
     /// literal is its text, and a field keeps its column family's CLR type.
@@ -1209,6 +1259,12 @@ public sealed class EvaluatorTests
     private static string Lines(params string[] lines) => string.Join("\n", lines);
 
     private static int BodyLine(int line) => line + BodyLineOffset;
+
+    private sealed class NumericTargetRecord(Dictionary<string, object?> record)
+        : Dictionary<string, object?>(record, record.Comparer), IAssignmentTargetCheck
+    {
+        public bool Accepts(string field, object? value) => field == "X" && value is null or double;
+    }
 
     private static void AssertDiagnostic(Diagnostic diagnostic, DiagnosticSeverity severity, int line, string command)
     {

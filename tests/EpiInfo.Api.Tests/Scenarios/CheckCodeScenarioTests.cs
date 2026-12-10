@@ -1,7 +1,9 @@
 using System.Net;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using EpiInfo.Api.Tests.Contract;
 using EpiInfo.Api.Tests.Infrastructure;
+using EpiInfo.Domain.Contracts;
 using Xunit;
 using Xunit.Sdk;
 
@@ -143,8 +145,8 @@ public sealed class CheckCodeScenarioTests : IAsyncLifetime
             sent.Add(field.Name, given.TryGetValue(field.Name, out var value) ? value : JsonNull);
         }
 
-        // WinForms toggles a checkbox before it raises Click, so the record carries the post-click state. The
-        // toggled value is the field's sent value and comes from the fixture as much as a given value does.
+        // WinForms toggles a checkbox before it raises Click. The post-click value changes what is sent, not
+        // whether the scenario supplied the field in given.
         var toggled = string.Equals(eventName, FieldClickEvent, StringComparison.Ordinal)
             && string.Equals(eventField.FieldType, CheckboxType, StringComparison.Ordinal);
         if (toggled)
@@ -195,13 +197,7 @@ public sealed class CheckCodeScenarioTests : IAsyncLifetime
             }
 
             var field = ResolveField(dataFields, key, exchange.Explain, "The expect key", "data field of the definition");
-            var isEventField = string.Equals(field.Name, eventField.Name, StringComparison.Ordinal);
-            var outcome = new FieldOutcome(
-                key,
-                field.Name,
-                sent[field.Name],
-                FromFixture: given.ContainsKey(field.Name) || (toggled && isEventField),
-                IsEventField: isEventField);
+            var outcome = FieldOutcome.FromRequest(key, field.Name, eventField.Name, given, sent);
             AssertFieldExpectation(expected, outcome, effects, exchange);
         }
     }
@@ -363,33 +359,43 @@ public sealed class CheckCodeScenarioTests : IAsyncLifetime
                 : $"{field.StoredName} should be in disabled and not in enabled"));
     }
 
-    // A scalar is the field's final value: the sent value overlaid by cleared, then by assigned. Where the fixture
-    // decides the effect, the effect is asserted too: a value the fixture did not send, or one that differs from
-    // what it sent, must be assigned; the event's own field left at its sent value must be untouched. Any other
-    // field left at its sent value is judged by its final value only, because the program may assign the same value.
     private static void AssertScalar(JsonElement expected, FieldOutcome field, Effects effects, Exchange exchange)
     {
-        var isAssigned = effects.Assigned.TryGetValue(field.StoredName, out var assigned);
-        var isCleared = effects.Cleared.Contains(field.StoredName, StringComparer.Ordinal);
+        var mismatch = ScalarMismatch(expected, field, effects.Assigned, effects.Cleared);
+        if (mismatch is not null)
+        {
+            throw new XunitException(exchange.Explain(mismatch));
+        }
+    }
+
+    // Compare the final value: the sent value overlaid by cleared, then assigned. Require an assignment if the
+    // field is absent from given or the expected value differs from what was sent. Otherwise, the event's own
+    // field must be untouched; any other field is judged only by its final value.
+    internal static string? ScalarMismatch(
+        JsonElement expected,
+        FieldOutcome field,
+        IReadOnlyDictionary<string, JsonElement> assignments,
+        IReadOnlyList<string> cleared)
+    {
+        var isAssigned = assignments.TryGetValue(field.StoredName, out var assigned);
+        var isCleared = cleared.Contains(field.StoredName, StringComparer.Ordinal);
         var final = isAssigned ? assigned : isCleared ? JsonNull : field.Sent;
 
-        Assert.True(
-            ScenarioApi.ScalarEquals(final, expected),
-            exchange.Explain(
-                $"{field.StoredName} ends as {ScenarioApi.Describe(final)} (sent {ScenarioApi.Describe(field.Sent)}); expected {ScenarioApi.Describe(expected)}"));
+        if (!ScenarioApi.ScalarEquals(final, expected))
+        {
+            return $"{field.StoredName} ends as {ScenarioApi.Describe(final)} (sent {ScenarioApi.Describe(field.Sent)}); expected {ScenarioApi.Describe(expected)}";
+        }
 
         if (!field.FromFixture || !ScenarioApi.ScalarEquals(field.Sent, expected))
         {
-            Assert.True(
-                isAssigned && ScenarioApi.ScalarEquals(assigned, expected),
-                exchange.Explain($"{field.StoredName} should be assigned {ScenarioApi.Describe(expected)}"));
+            return isAssigned && ScenarioApi.ScalarEquals(assigned, expected)
+                ? null
+                : $"{field.StoredName} should be assigned {ScenarioApi.Describe(expected)}";
         }
-        else if (field.IsEventField)
-        {
-            Assert.True(
-                !isAssigned && !isCleared,
-                exchange.Explain($"{field.StoredName}, the event's own field, should be in neither assigned nor cleared"));
-        }
+
+        return field.IsEventField && (isAssigned || isCleared)
+            ? $"{field.StoredName}, the event's own field, should be in neither assigned nor cleared"
+            : null;
     }
 
     // The single field among fields whose name equals name ignoring case, as the API matches names; a failure names
@@ -476,9 +482,19 @@ public sealed class CheckCodeScenarioTests : IAsyncLifetime
     /// <param name="Key">The expect key as the scenario writes it.</param>
     /// <param name="StoredName">The field's stored <c>metaFields.Name</c>.</param>
     /// <param name="Sent">The value sent for the field; JSON null when the record held none.</param>
-    /// <param name="FromFixture">True when the sent value came from the scenario: given, or the clicked checkbox's toggle.</param>
+    /// <param name="FromFixture">True only when the field is present in the scenario's <c>given</c>.</param>
     /// <param name="IsEventField">True when the field is the one the event is raised on.</param>
-    private sealed record FieldOutcome(string Key, string StoredName, JsonElement Sent, bool FromFixture, bool IsEventField);
+    internal sealed record FieldOutcome(string Key, string StoredName, JsonElement Sent, bool FromFixture, bool IsEventField)
+    {
+        public static FieldOutcome FromRequest(
+            string key,
+            string storedName,
+            string eventFieldName,
+            IReadOnlyDictionary<string, JsonElement> given,
+            IReadOnlyDictionary<string, JsonElement> sent) =>
+            new(key, storedName, sent[storedName], given.ContainsKey(storedName),
+                string.Equals(storedName, eventFieldName, StringComparison.Ordinal));
+    }
 
     /// <summary>The scenario label and the exchanged JSON that every assertion message of a field event quotes.</summary>
     private sealed record Exchange(string Label, string Request, string Response)
@@ -555,3 +571,83 @@ public sealed class CheckCodeScenarioTests : IAsyncLifetime
     private sealed record DialogEntry(string Message, string? Title);
 }
 
+/// <summary>Database-free cases for field-event fixture assertions.</summary>
+public sealed class CheckCodeScenarioScalarTests
+{
+    [Theory]
+    [InlineData(false, true, false, null)]
+    [InlineData(false, null, false, "SyntheticToggle should be assigned true")]
+    [InlineData(true, null, false, null)]
+    [InlineData(true, true, false, "SyntheticToggle, the event's own field, should be in neither assigned nor cleared")]
+    [InlineData(true, null, true, "SyntheticToggle ends as null (sent true); expected true")]
+    public void OwnCheckboxUsesLiteralGivenMembership(bool isGiven, bool? assigned, bool isCleared, string? expectedMismatch)
+    {
+        const string fieldName = "SyntheticToggle";
+        var given = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+        if (isGiven)
+        {
+            given.Add(fieldName, JsonSerializer.SerializeToElement(false));
+        }
+
+        // A click sends true whether the prior checkbox value was false or omitted.
+        var sent = new Dictionary<string, JsonElement>(StringComparer.Ordinal)
+        {
+            [fieldName] = JsonSerializer.SerializeToElement(true),
+        };
+        var field = CheckCodeScenarioTests.FieldOutcome.FromRequest(fieldName, fieldName, fieldName, given, sent);
+
+        var assignments = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+        if (assigned is bool value)
+        {
+            assignments.Add(fieldName, JsonSerializer.SerializeToElement(value));
+        }
+
+        IReadOnlyList<string> cleared = isCleared ? [fieldName] : [];
+        var expected = JsonSerializer.SerializeToElement(true);
+        Assert.Equal(expectedMismatch, CheckCodeScenarioTests.ScalarMismatch(expected, field, assignments, cleared));
+    }
+}
+
+/// <summary>Database-free HTTP regression for assignment rejection by the real evaluator.</summary>
+public sealed class CheckCodeScenarioAssignmentTests
+{
+    [Fact]
+    public async Task IncompatibleAssignmentPreservesEarlierAssignmentAndReportsSourceLine()
+    {
+        const string RejectedOperand = "not-a-number-operand";
+        const int SourceValue = 1;
+        var trigger = FieldEventContractTests.TypedField(FieldType.Text).Name;
+        var target = FieldEventContractTests.TypedField(FieldType.Number).Name;
+        var source = FieldEventContractTests.TypedField(FieldType.Option).Name;
+        var dependent = FieldEventContractTests.TypedField(FieldType.Multiline).Name;
+        var targetInProgram = target.ToUpperInvariant();
+        var program = string.Join('\n',
+            $"FIELD {trigger}",
+            "  AFTER",
+            $"    ASSIGN {targetInProgram} = {source}",
+            $"    ASSIGN {targetInProgram} = \"{RejectedOperand}\"",
+            $"    IF {targetInProgram} = {source} THEN ENABLE {dependent} ELSE DISABLE {dependent} END-IF",
+            "  END-AFTER",
+            "END-FIELD");
+        var form = FakeForms.Typed().WithProgram(program);
+        await using var host = await ApiHost.StartAsync(new ApiHostOptions { DataStore = new FakeDataStore(form) });
+        var body = new JsonObject
+        {
+            ["event"] = "FieldAfter",
+            ["fieldName"] = trigger,
+            ["values"] = new JsonObject { [source] = SourceValue },
+        };
+
+        using var content = ScenarioApi.JsonBody(body);
+        using var response = await host.Client.PostAsync($"/api/forms/{form.Definition.ViewId}/checkcode/field-event", content);
+
+        var root = await ScenarioApi.ReadJsonAsync(response, HttpStatusCode.OK, ScenarioApi.JsonMediaType, CancellationToken.None);
+        var assignment = Assert.Single(root.GetProperty("assigned").EnumerateObject());
+        Assert.Equal(target, assignment.Name);
+        Assert.Equal(SourceValue, assignment.Value.GetInt32());
+        Assert.Equal(dependent, Assert.Single(root.GetProperty("enabled").EnumerateArray()).GetString());
+        Assert.Empty(root.GetProperty("disabled").EnumerateArray());
+        Assert.Empty(root.GetProperty("cleared").EnumerateArray());
+        FieldEventContractTests.AssertAssignmentRejection(root, host.Logs, form.Definition.Name, target, 4, RejectedOperand);
+    }
+}

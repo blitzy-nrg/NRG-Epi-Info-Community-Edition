@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Net;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -9,6 +8,7 @@ using EpiInfo.Api.Tests.Infrastructure;
 using EpiInfo.CheckCode;
 using EpiInfo.Domain.Contracts;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Logging;
 using Xunit;
 
 namespace EpiInfo.Api.Tests.Contract;
@@ -16,7 +16,7 @@ namespace EpiInfo.Api.Tests.Contract;
 /// <summary>
 /// The field-event contract over the in-memory store: the request shape of
 /// <c>POST /api/forms/{viewId}/checkcode/field-event</c>, its value typing and field resolution, the complete
-/// record handed to the interpreter, the empty response of a form with no program, and the
+/// record handed to the interpreter, assignment conversion, the empty response of a form with no program, and the
 /// <c>GET /api/forms/{viewId}</c> fallback when the interpreter's analysis throws. No test needs a database.
 /// </summary>
 /// <remarks>
@@ -25,9 +25,8 @@ namespace EpiInfo.Api.Tests.Contract;
 /// from the definition of <see cref="FakeForms.Typed"/> by their field type, so no field name is repeated here.
 /// </para>
 /// <para>
-/// No test asserts a check-code effect: the request handling is complete whether the interpreter evaluates
-/// check code or not, so every test passes with either. Where a test needs to see what reached the interpreter,
-/// a <see cref="RecordingInterpreter"/> records the call and delegates to the real one.
+/// No test depends on check-code evaluation. A <see cref="RecordingInterpreter"/> captures what the service
+/// passes to the interpreter, and the assignment conversion test supplies its own effects.
 /// </para>
 /// </remarks>
 public sealed class FieldEventContractTests
@@ -363,6 +362,84 @@ public sealed class FieldEventContractTests
         Assert.Empty(assigned.EnumerateObject());
     }
 
+    // ---------------------------------------------------------------- assignment conversion
+
+    [Theory]
+    [InlineData(FieldType.Number, 1d, true)]
+    [InlineData(FieldType.Number, "text", false)]
+    [InlineData(FieldType.Number, null, true)]
+    [InlineData(FieldType.Text, "text", true)]
+    public async Task The_interpreter_receives_an_assignment_check_backed_by_field_metadata(
+        FieldType targetType, object? proposedValue, bool expected)
+    {
+        var interpreter = new RecordingInterpreter();
+        await using var host = await StartAsync(interpreter);
+        var target = TypedField(targetType).Name;
+
+        using var response = await PostFieldEventAsync(host, Body(Quote(FieldAfter), Quote(target), "{}"));
+
+        await ReadJsonAsync(response);
+        var call = Assert.Single(interpreter.Calls);
+        var check = Assert.IsAssignableFrom<IAssignmentTargetCheck>(call.AssignmentTargetCheck);
+        Assert.Equal(expected, check.Accepts(target, proposedValue));
+    }
+
+    [Fact]
+    public async Task An_incompatible_assignment_from_the_interpreter_is_dropped_and_logged_without_exposing_the_operand()
+    {
+        const string RejectedOperand = "not-a-number-operand";
+        var form = FakeForms.Typed();
+        var target = TypedField(FieldType.Number).Name;
+        var date = TypedField(FieldType.Date).Name;
+        var interpreter = new StubAssignmentsInterpreter(new Dictionary<string, object?>
+        {
+            [target] = RejectedOperand,
+            [date] = new DateTime(2024, 2, 29),
+        });
+        await using var host = await StartAsync(interpreter, new FakeDataStore(form));
+
+        using var response = await PostFieldEventAsync(host, Body(Quote(FieldAfter), Quote(target), "{}"));
+
+        var root = await ReadJsonAsync(response);
+        var assignment = Assert.Single(root.GetProperty("assigned").EnumerateObject());
+        Assert.Equal(date, assignment.Name);
+        Assert.Equal("2024-02-29", assignment.Value.GetString());
+        AssertAssignmentRejection(root, host.Logs, form.Definition.Name, target, null, RejectedOperand);
+    }
+
+    internal static void AssertAssignmentRejection(
+        JsonElement root, LogCapture logs, string formName, string target, int? expectedLine, string rejectedOperand)
+    {
+        var diagnostic = Assert.Single(root.GetProperty("diagnostics").EnumerateArray());
+        var line = diagnostic.GetProperty("line");
+        var message = $"The value assigned to {target} could not be converted to its field type.";
+        Assert.Equal("error", diagnostic.GetProperty("severity").GetString());
+        Assert.Equal(formName, diagnostic.GetProperty("form").GetString());
+        Assert.Equal(expectedLine, line.ValueKind == JsonValueKind.Null ? null : line.GetInt32());
+        Assert.Equal("ASSIGN", diagnostic.GetProperty("command").GetString());
+        Assert.Equal(message, diagnostic.GetProperty("message").GetString());
+
+        var log = Assert.Single(logs.CheckCodeEntries);
+        Assert.Equal(LogLevel.Error, log.Level);
+        Assert.Equal("error", log.State["Severity"]);
+        Assert.Equal(formName, log.State["Form"]);
+        Assert.Equal(expectedLine is null ? null : line.GetRawText(), log.State["Line"]);
+        Assert.Equal("ASSIGN", log.State["Command"]);
+        Assert.Equal(message, log.State["DiagnosticMessage"]);
+        Assert.DoesNotContain(rejectedOperand, root.GetRawText(), StringComparison.Ordinal);
+        Assert.DoesNotContain(rejectedOperand, logs.AllText(), StringComparison.Ordinal);
+    }
+
+    private sealed class StubAssignmentsInterpreter(IReadOnlyDictionary<string, object?> assignments) : CheckCodeInterpreter
+    {
+        public override FieldEventResponse Run(
+            string formName,
+            string? program,
+            string eventName,
+            string fieldName,
+            IReadOnlyDictionary<string, object?> values) => FieldEventResponse.Empty with { Assigned = assignments };
+    }
+
     // ---------------------------------------------------------------- form definition when analysis throws
 
     public static TheoryData<bool, bool> FailingAnalysisCases() => new()
@@ -467,11 +544,11 @@ public sealed class FieldEventContractTests
     }
 
     // The first field of the type in page position, then tab index, order of the typed form's definition.
-    private static FieldDef TypedField(FieldType type) =>
+    internal static FieldDef TypedField(FieldType type) =>
         OrderedFields(FakeForms.Typed().Definition).FirstOrDefault(field => field.FieldType == type)
         ?? throw new InvalidOperationException($"The typed form has no {type} field.");
 
-    private static List<FieldDef> TypedDataFields() =>
+    internal static List<FieldDef> TypedDataFields() =>
         OrderedFields(FakeForms.Typed().Definition).Where(field => DataTypes.Contains(field.FieldType)).ToList();
 
     private static IEnumerable<FieldDef> OrderedFields(FormDefinition definition) =>
@@ -524,7 +601,7 @@ public sealed class FieldEventContractTests
             : throw new InvalidOperationException($"The field {field.Name} has no option.");
 
     // The type messages, written out as the contract fixes them and prefixed with the stored name.
-    private static string TypeMessage(FieldDef field)
+    internal static string TypeMessage(FieldDef field)
     {
         var prompt = field.Prompt ?? field.Name;
         return field.FieldType switch
@@ -570,37 +647,5 @@ public sealed class FieldEventContractTests
         Assert.Equal(
             definition.GridColumns,
             root.GetProperty("gridColumns").EnumerateArray().Select(column => column.GetString()));
-    }
-
-    /// <summary>One call of <see cref="CheckCodeInterpreter.Run"/>, with a copy of its values in the order given.</summary>
-    private sealed record RunCall(
-        string FormName,
-        string? Program,
-        string EventName,
-        string FieldName,
-        IReadOnlyList<KeyValuePair<string, object?>> Values);
-
-    /// <summary>
-    /// Records every <see cref="CheckCodeInterpreter.Run"/> call and delegates it, so a test sees what the service
-    /// handed the interpreter, or that it was never reached, whichever interpreter the build ships.
-    /// </summary>
-    /// <remarks>Calls arrive on request threads, so they are kept in a concurrent queue.</remarks>
-    private sealed class RecordingInterpreter : CheckCodeInterpreter
-    {
-        private readonly ConcurrentQueue<RunCall> calls = new();
-
-        public IReadOnlyList<RunCall> Calls => [.. calls];
-
-        public override FieldEventResponse Run(
-            string formName,
-            string? program,
-            string eventName,
-            string fieldName,
-            IReadOnlyDictionary<string, object?> values)
-        {
-            ArgumentNullException.ThrowIfNull(values);
-            calls.Enqueue(new RunCall(formName, program, eventName, fieldName, [.. values]));
-            return base.Run(formName, program, eventName, fieldName, values);
-        }
     }
 }

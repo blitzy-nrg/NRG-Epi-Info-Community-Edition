@@ -256,90 +256,94 @@ public sealed class EpiWeekTests
     }
 
     [Theory]
-    [InlineData("ja-JP", nameof(JapaneseCalendar), "5月4日")]
-    [InlineData("zh-TW", nameof(TaiwanCalendar), "5/4")]
-    [InlineData("he-IL", nameof(HebrewCalendar), "ד' תשרי")]
-    public void DateTextThatOmitsTheSelectedCalendarsYearGivesNull(string cultureName, string calendarName, string text)
+    [InlineData("en-GB", null, "05/04", 4, 5)]
+    [InlineData("en-US", null, "05/04", 5, 4)]
+    [InlineData("en-US", null, "May 4", 5, 4)]
+    [InlineData("de-DE", null, "4. Mai", 5, 4)]
+    [InlineData("ja-JP", null, "5月4日", 5, 4)]
+    [InlineData("ja-JP", nameof(JapaneseCalendar), "5月4日", 5, 4)]
+    [InlineData("zh-TW", nameof(TaiwanCalendar), "5/4", 5, 4)]
+    [InlineData("he-IL", nameof(HebrewCalendar), "ד' תשרי", 1, 4)]
+    public void YearlessDateTextUsesTheCurrentCalendarYear(
+        string cultureName, string? calendarName, string text, int month, int day)
     {
-        InCulture(WithCalendar(cultureName, calendarName), () =>
-        {
-            Assert.True(DateTime.TryParse(text, CultureInfo.CurrentCulture, DateTimeStyles.None, out _));
-            Assert.Null(EpiWeek.Compute(text, null));
-        });
-    }
-
-    [Theory]
-    [InlineData("en-GB", "05/04")]
-    [InlineData("en-US", "05/04")]
-    [InlineData("en-US", "May 4")]
-    [InlineData("de-DE", "4. Mai")]
-    [InlineData("ja-JP", "5月4日")]
-    [InlineData("fi-FI", "05.04.11")]
-    [InlineData("", "10:30")]
-    [InlineData("", "10:30 PM")]
-    public void TextThatDoesNotStateItsYearGivesNull(string cultureName, string text)
-    {
-        InCulture(cultureName, () =>
-        {
-            Assert.True(DateTime.TryParse(text, CultureInfo.CurrentCulture, DateTimeStyles.None, out _));
-            Assert.Null(EpiWeek.Compute(text, null));
-        });
-    }
-
-    [Theory]
-    [InlineData("", "10:30:00.")]
-    [InlineData("fi-FI", "10.30.00.")]
-    [InlineData("fi-FI", "10:30.00,")]
-    public void FractionalSecondsAreNotAYear(string cultureName, string timePrefix)
-    {
-        InCulture(cultureName, () =>
-        {
-            // Cover a fixed span of possible default Gregorian years without reading the clock.
-            for (int year = 1900; year <= 2199; year++)
-            {
-                string text = timePrefix + year.ToString(CultureInfo.InvariantCulture);
-                Assert.True(DateTime.TryParse(text, CultureInfo.CurrentCulture,
-                    DateTimeStyles.NoCurrentDateDefault, out var parsed), text);
-                Assert.Equal(DateTime.MinValue, parsed.Date);
-                Assert.Null(EpiWeek.Compute(text, null));
-            }
-        });
-    }
-
-    [Theory]
-    [InlineData("zh-TW", nameof(TaiwanCalendar))]
-    [InlineData("ja-JP", nameof(JapaneseCalendar))]
-    public void CompactOffsetIsNotAYear(string cultureName, string calendarName)
-    {
-        CultureInfo culture = WithCalendar(cultureName, calendarName);
+        CultureInfo culture = calendarName is null
+            ? CultureInfo.GetCultureInfo(cultureName)
+            : WithCalendar(cultureName, calendarName);
         InCulture(culture, () =>
         {
-            // Try every positive era year that can also be written as a legal offset, up to -1400.
-            for (int year = 1; year <= 1400; year++)
-            {
-                int minutes = year % 100;
-                if (minutes >= 60)
-                {
-                    continue;
-                }
+            Calendar calendar = culture.DateTimeFormat.Calendar;
+            int WeekInYearOf(DateTime today) => EpiWeek.Week(
+                calendar.ToDateTime(calendar.GetYear(today), month, day, 0, 0, 0, 0, calendar.GetEra(today)), 0);
 
-                string text = "09:30:01 -" + year.ToString("D4", CultureInfo.InvariantCulture);
-                Assert.True(DateTimeOffset.TryParse(text, culture, DateTimeStyles.None, out var parsed), text);
-                Assert.Equal(-new TimeSpan(year / 100, minutes, 0), parsed.Offset);
-                Assert.Null(EpiWeek.Compute(text, null));
-            }
+            DateTime before = DateTime.Today;
+            FieldEventResponse response = RunSampleDateAfter(text);
+            DateTime after = DateTime.Today;
+
+            Assert.Empty(response.Diagnostics);
+            Assert.Contains(Assert.IsType<int>(response.Assigned[WeekField]),
+                new[] { WeekInYearOf(before), WeekInYearOf(after) });
         });
     }
 
     [Theory]
-    // Converting the January 8 and 9 inputs to any single zone changes the week of at least one of them.
-    [InlineData("2011-01-08T23:30:00-05:00", 1)]
-    [InlineData("2011-01-09T00:30:00+05:00", 2)]
+    [InlineData("en-US", null, "10:30", "10:30:00", null)]
+    [InlineData("en-US", null, "10:30 PM", "22:30:00", null)]
+    [InlineData("fi-FI", null, "05.04.11", "05:04:11", null)]
+    [InlineData("", null, "10:30:00.2025", "10:30:00.2025", null)]
+    [InlineData("fi-FI", null, "10.30.00.2025", "10:30:00.2025", null)]
+    [InlineData("fi-FI", null, "10:30.00,2025", "10:30:00.2025", null)]
+    [InlineData("zh-TW", nameof(TaiwanCalendar), "09:30:01 -0530", "09:30:01", -330)]
+    [InlineData("ja-JP", nameof(JapaneseCalendar), "09:30:01 -0530", "09:30:01", -330)]
+    public void TimeOnlyTextUsesTodaysDate(
+        string cultureName, string? calendarName, string text, string expectedTime, int? offsetMinutes)
+    {
+        CultureInfo culture = calendarName is null
+            ? CultureInfo.GetCultureInfo(cultureName)
+            : WithCalendar(cultureName, calendarName);
+        InCulture(culture, () =>
+        {
+            TimeOnly time = TimeOnly.Parse(expectedTime, CultureInfo.InvariantCulture);
+            int WeekOn(DateTime today)
+            {
+                // Legacy chooses the host's current date before applying an offset, if present.
+                DateTime date = DateOnly.FromDateTime(today).ToDateTime(time);
+                return EpiWeek.Week(offsetMinutes is int minutes
+                    ? new DateTimeOffset(date, TimeSpan.FromMinutes(minutes)).LocalDateTime
+                    : date, 0);
+            }
+
+            DateTime before = DateTime.Today;
+            FieldEventResponse response = RunSampleDateAfter(text);
+            DateTime after = DateTime.Today;
+
+            Assert.Empty(response.Diagnostics);
+            Assert.Contains(Assert.IsType<int>(response.Assigned[WeekField]),
+                new[] { WeekOn(before), WeekOn(after) });
+        });
+    }
+
+    [Theory]
+    // The first two instants cross the January 8-9 week boundary in opposite directions in UTC.
+    [InlineData("2011-01-08T23:30:00-05:00", 2)]
+    [InlineData("2011-01-09T00:30:00+05:00", 1)]
     [InlineData("2011-01-02T00:30:00+05:00", 1)]
     [InlineData("2011-01-02T00:00:00Z", 1)]
-    public void OffsetTextKeepsItsWrittenClockTime(string text, int expectedWeek)
+    public void OffsetTextUsesHostLocalTime(string text, int utcWeek)
     {
-        InCulture("", () => Assert.Equal<int?>(expectedWeek, EpiWeek.Compute(text, null)));
+        InCulture("", () =>
+        {
+            DateTimeOffset instant = DateTimeOffset.Parse(text, CultureInfo.CurrentCulture, DateTimeStyles.None);
+            FieldEventResponse response = RunSampleDateAfter(text);
+
+            Assert.Empty(response.Diagnostics);
+            int actual = Assert.IsType<int>(response.Assigned[WeekField]);
+            Assert.Equal(EpiWeek.Week(instant.LocalDateTime, 0), actual);
+            if (TimeZoneInfo.Local.GetUtcOffset(instant) == TimeSpan.Zero)
+            {
+                Assert.Equal(utcWeek, actual);
+            }
+        });
     }
 
     [Theory]
@@ -349,7 +353,11 @@ public sealed class EpiWeekTests
     [InlineData("")]
     public void UnparseableDateGivesNull(string dateText)
     {
-        InCulture("", () => Assert.Null(EpiWeek.Compute(dateText, null)));
+        InCulture("", () =>
+        {
+            Assert.False(DateTime.TryParse(dateText, CultureInfo.CurrentCulture, DateTimeStyles.None, out _));
+            Assert.Null(EpiWeek.Compute(dateText, null));
+        });
     }
 
     [Theory]

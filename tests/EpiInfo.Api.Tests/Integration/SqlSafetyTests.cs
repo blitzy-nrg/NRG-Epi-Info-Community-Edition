@@ -70,16 +70,17 @@ public sealed class SqlSafetyTests(IntegrationFixture fixture)
             .ToArray();
 
         var physical = await ResolvePhysicalFieldAsync(viewId, storedName, ct);
-        var baseCountBefore = await CountBaseRowsAsync(physical, ct);
 
         // Write and read back.
         var body = SaveBody(storedName, value);
         Assert.Contains("O'Hara;--tail", body, StringComparison.Ordinal);
+        var baseKeysBefore = await ReadBaseKeysAsync(physical, ct);
         using var created = await SendJsonAsync(client, HttpMethod.Post, $"api/forms/{viewId}/records", body, ct);
         var record = await ReadJsonAsync(created, HttpStatusCode.Created, "POST records", ct);
 
         var globalRecordId = record.GetProperty("globalRecordId").GetString();
         Assert.False(string.IsNullOrEmpty(globalRecordId), "POST records returned no globalRecordId");
+        var uniqueKey = record.GetProperty("uniqueKey").GetInt32();
         Assert.Equal(1, record.GetProperty("recStatus").GetInt32());
         Assert.Equal(value, record.GetProperty("values").GetProperty(storedName).GetString(), StringComparer.Ordinal);
         Assert.Equal(
@@ -130,11 +131,10 @@ public sealed class SqlSafetyTests(IntegrationFixture fixture)
         Assert.Equal(1, narrowed.GetProperty("total").GetInt32());
         Assert.False(narrowed.GetProperty("truncated").GetBoolean());
 
-        // The base table still answers, and still holds every row it held plus the own record.
-        var baseCountAfter = await CountBaseRowsAsync(physical, ct);
-        Assert.True(
-            baseCountAfter >= baseCountBefore + 1,
-            $"{physical.BaseTable} holds {baseCountAfter} row(s) after the searches, {baseCountBefore} before the POST");
+        // All prior base-table key pairs are unchanged, and the pair returned by the POST is the only addition.
+        var baseKeysAfter = await ReadBaseKeysAsync(physical, ct);
+        Assert.Empty(baseKeysBefore.Except(baseKeysAfter));
+        Assert.Equal((uniqueKey, globalRecordId), Assert.Single(baseKeysAfter.Except(baseKeysBefore)));
     }
 
     // The form is found through the API by its stored name, as the client finds it.
@@ -289,11 +289,14 @@ public sealed class SqlSafetyTests(IntegrationFixture fixture)
     private static int ObjectIdOf(IEnumerable<(int ObjectId, string Name)> tables, string catalogName) =>
         Assert.Single(tables, table => string.Equals(table.Name, catalogName, StringComparison.Ordinal)).ObjectId;
 
-    private async Task<int> CountBaseRowsAsync(PhysicalField physical, CancellationToken ct)
+    private async Task<HashSet<(int UniqueKey, string GlobalRecordId)>> ReadBaseKeysAsync(
+        PhysicalField physical, CancellationToken ct)
     {
         await using var connection = await _fixture.Database.OpenAsync(ct);
-        return await connection.ExecuteScalarAsync<int>(new CommandDefinition(
-            $"SELECT COUNT(*) FROM {physical.BaseRef}", cancellationToken: ct));
+        var keys = await connection.QueryAsync<(int UniqueKey, string GlobalRecordId)>(new CommandDefinition(
+            $"SELECT {Quote(physical.UniqueKey)}, {Quote(physical.BaseGlobalRecordId)} FROM {physical.BaseRef}",
+            cancellationToken: ct));
+        return keys.ToHashSet();
     }
 
     // The base row's status and the page row's column, both keyed by the record's GlobalRecordId.
@@ -365,4 +368,3 @@ public sealed class SqlSafetyTests(IntegrationFixture fixture)
         public string PageRef => $"[dbo].{Quote(PageTable)}";
     }
 }
-

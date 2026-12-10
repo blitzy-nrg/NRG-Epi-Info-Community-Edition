@@ -18,11 +18,17 @@ namespace EpiInfo.Api.Endpoints;
 /// returns the effects for the client to apply. It only reads, so no call writes a record.
 /// </para>
 /// <para>
-/// The handler checks the request in a fixed order, and the first failure decides the response: the
-/// <c>viewId</c> (404 <c>form_not_found</c> for a value that is not an integer), then the body's media type, size
-/// and JSON (415, 413, 400 with the key <c>body</c>), then its members (400 <c>bad_request</c> with the keys
-/// <c>event</c>, <c>fieldName</c> and <c>values</c>). Form resolution, value typing, unknown and unsupported fields
-/// and the interpreter call belong to <see cref="FieldEventService"/>.
+/// <c>Accepts</c> makes routing reject a supplied non-JSON <c>Content-Type</c> before the handler runs.
+/// The exception-mapping middleware adds the <c>unsupported_media_type</c> problem body to routing's 415.
+/// A missing header passes routing.
+/// </para>
+/// <para>
+/// Within the selected handler, the first failure decides the response. The handler checks <c>viewId</c> first
+/// (404 <c>form_not_found</c> for a value that is not a 32-bit integer). <see cref="JsonBodyReader"/> then checks
+/// the media type (415, including a missing header), size (413) and JSON (400 with the key <c>body</c>).
+/// The handler then checks the body's members (400 <c>bad_request</c> with the keys <c>event</c>,
+/// <c>fieldName</c> and <c>values</c>). Form resolution, value typing, unknown and unsupported fields and the
+/// interpreter call belong to <see cref="FieldEventService"/>.
 /// </para>
 /// <para>
 /// The handler never writes an error response itself: every failure is thrown for the exception-mapping

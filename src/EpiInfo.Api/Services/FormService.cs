@@ -1,7 +1,9 @@
+using EpiInfo.Api.Contracts;
 using EpiInfo.CheckCode;
 using EpiInfo.Domain;
 using EpiInfo.Domain.Contracts;
 using EpiInfo.Domain.Metadata;
+using EpiInfo.Domain.Permissions;
 
 namespace EpiInfo.Api.Services;
 
@@ -11,9 +13,9 @@ namespace EpiInfo.Api.Services;
 /// </summary>
 /// <remarks>
 /// <para>
-/// The service only reads: it reaches the database through <see cref="IDataStore"/> alone, writes nothing
-/// and runs no check-code block. It holds no mutable state, so one instance serves every request.
-/// The P2 permission-aware response is composed outside this service by <c>FormDefinitionWithPermissions.ReadAsync</c>.
+/// The service only reads: it reaches the database through <see cref="IDataStore"/> and
+/// <see cref="IFormPermissions"/>, writes nothing and runs no check-code block. It holds no mutable state, so
+/// one instance serves every request.
 /// </para>
 /// <para>
 /// Store failures propagate unchanged, so an unknown form is a 404 <c>form_not_found</c> and an unreachable
@@ -35,21 +37,25 @@ public sealed class FormService
     // and the composition root resolves both registrations to this one instance.
     private readonly CheckCodeInterpreter interpreter;
 
+    private readonly IFormPermissions permissions;
     private readonly ILogger logger;
 
-    /// <summary>Creates the service over the application's store and interpreter.</summary>
+    /// <summary>Creates the service over the application's store, interpreter and permission reader.</summary>
     /// <param name="store">The persistence seam that supplies forms, definitions and check-code programs.</param>
     /// <param name="interpreter">The check-code interpreter whose analysis and block list fill the diagnostics.</param>
+    /// <param name="permissions">The reader of the login's permissions on a form's data tables.</param>
     /// <param name="loggers">Creates the logger of the check-code category for the diagnostics.</param>
     /// <exception cref="ArgumentNullException">Any argument is null.</exception>
-    public FormService(IDataStore store, CheckCodeInterpreter interpreter, ILoggerFactory loggers)
+    public FormService(IDataStore store, CheckCodeInterpreter interpreter, IFormPermissions permissions, ILoggerFactory loggers)
     {
         ArgumentNullException.ThrowIfNull(store);
         ArgumentNullException.ThrowIfNull(interpreter);
+        ArgumentNullException.ThrowIfNull(permissions);
         ArgumentNullException.ThrowIfNull(loggers);
 
         this.store = store;
         this.interpreter = interpreter;
+        this.permissions = permissions;
 
         // The category is the composition root's constant, never a repeated literal, so the field-event service
         // and the tests' log capture find every check-code diagnostic under the same name.
@@ -83,6 +89,29 @@ public sealed class FormService
         var diagnostics = AnalyzeProgram(definition, program);
         CheckCodeDiagnosticLog.Write(logger, diagnostics);
         return definition with { UnsupportedCheckCode = diagnostics };
+    }
+
+    /// <summary>Reads the definition and adds the database login's insert and update permissions.</summary>
+    /// <remarks>An unknown form is reported before the permission reader is called.</remarks>
+    /// <param name="viewId">The <c>metaViews.ViewId</c> of the form.</param>
+    /// <param name="ct">Cancels the reads.</param>
+    /// <returns>The definition with its diagnostics and permissions.</returns>
+    /// <exception cref="EpiInfo.Domain.Exceptions.FormNotFoundException"><paramref name="viewId"/> is not in <c>metaViews</c>.</exception>
+    /// <exception cref="EpiInfo.Domain.Exceptions.DataStoreUnavailableException">The database cannot serve a read.</exception>
+    /// <exception cref="OperationCanceledException">A read was cancelled.</exception>
+    public async Task<FormDefinitionWithPermissions> GetDefinitionWithPermissionsAsync(int viewId, CancellationToken ct)
+    {
+        var definition = await GetDefinitionAsync(viewId, ct);
+        var granted = await permissions.GetAsync(viewId, ct);
+
+        return new FormDefinitionWithPermissions(
+            definition.ViewId,
+            definition.Name,
+            definition.Pages,
+            definition.GridColumns,
+            definition.UnsupportedCheckCode,
+            granted.CanInsert,
+            granted.CanUpdate);
     }
 
     private Diagnostic[] AnalyzeProgram(FormDefinition definition, string? program)

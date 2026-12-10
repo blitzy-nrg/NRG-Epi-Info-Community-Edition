@@ -52,7 +52,8 @@ public interface ICheckCodeInterpreter
     /// Every data field of the form, keyed by its stored <c>metaFields.Name</c>, holding the CLR value of its column
     /// family (<see cref="string"/>, <see cref="double"/>, <see cref="bool"/>, <see cref="short"/> or
     /// <see cref="DateTime"/>) or null when empty. The API has already turned a null checkbox into <c>false</c>.
-    /// Program identifiers resolve against these keys ignoring case.
+    /// Program identifiers resolve against these keys ignoring case. If the dictionary also implements
+    /// <see cref="IAssignmentTargetCheck"/>, the interpreter consults it before accepting an <c>ASSIGN</c>.
     /// </param>
     /// <returns>
     /// The effects of the executed sections, with every field name in the stored casing of its
@@ -62,4 +63,24 @@ public interface ICheckCodeInterpreter
     /// <c>GEOCODE</c> skipped there, and every runtime error.
     /// </returns>
     FieldEventResponse Run(string formName, string? program, string eventName, string fieldName, IReadOnlyDictionary<string, object?> values);
+}
+
+/// <summary>
+/// An optional check on the values dictionary passed to <see cref="ICheckCodeInterpreter.Run"/>, consulted before
+/// the interpreter accepts an <c>ASSIGN</c>. A rejected value produces an error diagnostic on the statement's line
+/// without changing the working value or recording an effect.
+/// </summary>
+public interface IAssignmentTargetCheck
+{
+    /// <summary>Determines whether a proposed value fits its target field.</summary>
+    /// <param name="field">The target field's name in stored casing.</param>
+    /// <param name="value">The evaluated CLR value, or null for a missing value.</param>
+    /// <returns>True if the field accepts the value; otherwise false.</returns>
+    bool Accepts(string field, object? value);
+
+    /// <summary>Formats the diagnostic message for a value rejected by its target field.</summary>
+    /// <param name="field">The target field's name in stored casing.</param>
+    /// <returns>A message that names the target field, never the assigned value.</returns>
+    static string RejectionMessage(string field) =>
+        $"The value assigned to {field} could not be converted to its field type.";
 }

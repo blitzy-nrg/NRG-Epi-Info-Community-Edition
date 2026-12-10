@@ -27,8 +27,9 @@ internal readonly record struct DbParameterEntry(string Name, object? Value, DbT
 /// <remarks>
 /// <para>
 /// Values reaching this class have already passed the request-shape and field-rule checks. This class checks
-/// binding-specific constraints: CLR type, parameter size, and text that a target code page cannot represent
-/// or that would exceed a bounded ANSI column's byte limit. It never converts or shortens a value.
+/// CLR type and parameter size. It refuses ANSI text a target code page cannot represent or whose only byte
+/// overflow is trailing spaces that SQL Server would drop without an error. Other ANSI byte overflow reaches
+/// SQL Server for its truncation error. This class never converts or shortens a value.
 /// </para>
 /// <para>
 /// Parameter names are positional and chosen by the statement builders (<c>v0</c>, <c>c0</c>, <c>id</c>,
@@ -108,8 +109,9 @@ internal sealed class DbParameters
     /// within its range.</description></item>
     /// </list>
     /// A positive size limits the UTF-16 length of the Unicode parameter. When <paramref name="codePage"/>
-    /// is supplied, text must also be representable in that code page and, for a bounded ANSI column, fit
-    /// within its byte limit. Text is still bound as Unicode.
+    /// is supplied, text must be representable in that code page. For a bounded ANSI column, an overflow
+    /// made up only of trailing spaces is refused because SQL Server would drop them without an error.
+    /// Other byte overflow is bound unchanged as Unicode so SQL Server reports truncation.
     /// A null value binds SQL NULL with the same type and size, so a supplied null stores NULL.
     /// </remarks>
     /// <param name="name">The positional parameter name, without <c>@</c>.</param>
@@ -121,9 +123,10 @@ internal sealed class DbParameters
     /// <exception cref="ArgumentException"><paramref name="name"/> is not a valid parameter name.</exception>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="family"/> is not a defined family.</exception>
     /// <exception cref="InvalidOperationException">
-    /// The name is already used, the value's CLR type does not match the family, or a text value exceeds
-    /// the parameter's UTF-16 length limit or the column's byte limit, or cannot be represented by the
-    /// supplied code page, including when the encoding is unavailable.
+    /// The name is already used, or the value's CLR type does not match the family. A text value also
+    /// fails if it exceeds the parameter's UTF-16 length limit, cannot be represented by the supplied
+    /// code page (including when the encoding is unavailable), or exceeds a bounded ANSI column's byte
+    /// limit only by trailing spaces that SQL Server would drop without an error.
     /// </exception>
     internal DbParameters AddWrite(string name, ColumnFamily family, int? capacity, int? codePage, object? value)
     {
@@ -314,11 +317,11 @@ internal sealed class DbParameters
             throw new InvalidOperationException($"A text value cannot be represented in code page {codePage}.");
         }
 
-        // SQL Server may silently trim trailing spaces instead of reporting truncation.
-        if (size is > 0 && byteCount > size.Value)
+        // SQL Server drops excess trailing U+0020 spaces without an error if the rest fits.
+        if (size is > 0 && byteCount > size.Value && encoding.GetByteCount(value.AsSpan().TrimEnd(' ')) <= size.Value)
         {
             throw new InvalidOperationException(
-                $"A text value exceeds the column limit of {size.Value} bytes in code page {codePage}.");
+                $"SQL Server would drop trailing spaces without an error beyond {size.Value} bytes in code page {codePage}.");
         }
     }
 

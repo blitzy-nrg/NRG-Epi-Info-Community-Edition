@@ -257,9 +257,7 @@ public sealed class PermissionContractTests
         var definition = await ReadJsonAsync(response, HttpStatusCode.OK);
         Assert.Equal(JsonValueKind.Object, definition.ValueKind);
         string[] expectedMembers = ["viewId", "name", "pages", "gridColumns", "unsupportedCheckCode", "canInsert", "canUpdate"];
-        Assert.Equal(
-            expectedMembers.Order(StringComparer.Ordinal).ToArray(),
-            definition.EnumerateObject().Select(member => member.Name).Order(StringComparer.Ordinal).ToArray());
+        Assert.Equal(expectedMembers, definition.EnumerateObject().Select(member => member.Name).ToArray());
 
         Assert.Equal(ViewId, definition.GetProperty("viewId").GetInt32());
         Assert.Equal(FakeForms.RecordsFormName, definition.GetProperty("name").GetString());
@@ -268,6 +266,20 @@ public sealed class PermissionContractTests
 
         Assert.Equal(ViewId, Assert.Single(fixture.Permissions.Calls));
         Assert.Empty(fixture.Store.WriteCalls);
+    }
+
+    [Fact]
+    public async Task An_unknown_form_definition_does_not_read_permissions()
+    {
+        await using var fixture = await PermissionHost.StartAsync(canInsert: false, canUpdate: false);
+
+        using var response = await fixture.SendAsync(HttpMethod.Get, $"/api/forms/{UnknownViewId}");
+
+        await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status404NotFound, ProblemCodes.FormNotFound);
+        var call = Assert.Single(fixture.Store.Calls);
+        Assert.Equal(nameof(IDataStore.GetFormAsync), call.Method);
+        Assert.Equal(UnknownViewId, call.ViewId);
+        Assert.Empty(fixture.Permissions.Calls);
     }
 
     // ---------------------------------------------------------------- shared helpers

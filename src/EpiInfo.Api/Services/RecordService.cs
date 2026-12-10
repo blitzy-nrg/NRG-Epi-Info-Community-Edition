@@ -121,7 +121,10 @@ public sealed class RecordService
     /// <param name="viewId">The <c>metaViews.ViewId</c> of the form.</param>
     /// <param name="shape">The request's <c>values</c> entries, already checked for shape and duplicate names.</param>
     /// <param name="ct">Cancels the call.</param>
-    /// <returns>The created record, read back inside the store's transaction after the commit.</returns>
+    /// <returns>
+    /// The created record, read back inside the store's transaction before the commit and returned only once
+    /// the commit has succeeded.
+    /// </returns>
     /// <exception cref="ArgumentNullException"><paramref name="shape"/> is null.</exception>
     /// <exception cref="ApiProblemException">
     /// 403 <c>permission_denied</c> without INSERT permission; 400 <c>unknown_field</c>, <c>empty_record</c> (with
@@ -160,7 +163,10 @@ public sealed class RecordService
     /// <param name="globalRecordId">The record's <c>GlobalRecordId</c>, as supplied.</param>
     /// <param name="shape">The request's <c>values</c> entries, already checked for shape and duplicate names.</param>
     /// <param name="ct">Cancels the call.</param>
-    /// <returns>The updated record, read back inside the store's transaction after the commit.</returns>
+    /// <returns>
+    /// The updated record, read back inside the store's transaction before the commit and returned only once
+    /// the commit has succeeded.
+    /// </returns>
     /// <exception cref="ArgumentNullException"><paramref name="globalRecordId"/> or <paramref name="shape"/> is null.</exception>
     /// <exception cref="ApiProblemException">
     /// 403 <c>permission_denied</c> without UPDATE permission, whatever the record's state; 404

@@ -102,7 +102,8 @@ public static class Evaluator
     /// <param name="values">
     /// The record's values keyed by stored field name, holding the CLR value of each column family or null. Program
     /// identifiers resolve against these keys ignoring case; when two keys differ only by case, the first one
-    /// enumerated wins. The dictionary is never changed.
+    /// enumerated wins. The dictionary is never changed. If it implements <see cref="IAssignmentTargetCheck"/>,
+    /// it is consulted before accepting an assignment.
     /// </param>
     /// <returns>
     /// <see cref="FieldEventResponse.Empty"/> when no section matches. Otherwise the effects of the sections, every
@@ -297,12 +298,14 @@ public static class Evaluator
     {
         private readonly string formName;
         private readonly Dictionary<string, Slot> fields;
+        private readonly IAssignmentTargetCheck? assignmentTargetCheck;
         private readonly EffectSet effects = new();
         private readonly List<Diagnostic> diagnostics = [];
 
         public RunContext(string formName, IReadOnlyDictionary<string, object?> values)
         {
             this.formName = formName;
+            assignmentTargetCheck = values as IAssignmentTargetCheck;
             fields = new Dictionary<string, Slot>(values.Count, StringComparer.OrdinalIgnoreCase);
             foreach (KeyValuePair<string, object?> entry in values)
             {
@@ -433,6 +436,11 @@ public static class Evaluator
         {
             Slot target = Resolve(statement.Target);
             object? value = Evaluate(statement.Value);
+            if (assignmentTargetCheck is not null && !assignmentTargetCheck.Accepts(target.Name, value))
+            {
+                throw new CheckCodeRuntimeException(IAssignmentTargetCheck.RejectionMessage(target.Name));
+            }
+
             effects.Assign(target.Name, value);
             target.Value = value;
         }

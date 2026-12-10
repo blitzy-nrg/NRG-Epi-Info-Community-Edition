@@ -126,12 +126,18 @@ public sealed class DbParametersTests
     [InlineData(ColumnFamily.Text, 65001, 4, "\U0001F600 ", false)]
     [InlineData(ColumnFamily.Text, 65001, 4, "\U0001F600", true)]
     [InlineData(ColumnFamily.Text, 65001, 4, "éé", true)]
-    [InlineData(ColumnFamily.Text, 65001, 4, "ééé", false)]
+    [InlineData(ColumnFamily.Text, 65001, 4, "ééé", true)]
+    [InlineData(ColumnFamily.Text, 65001, 4, "éé  ", false)]
+    [InlineData(ColumnFamily.Text, 65001, 4, "éé\u00A0", true)]
     [InlineData(ColumnFamily.Text, 1252, 4, "é€ab", true)]
-    [InlineData(ColumnFamily.LongText, 932, 4, "日本語", false)]
+    [InlineData(ColumnFamily.LongText, 932, 4, "日本語", true)]
+    [InlineData(ColumnFamily.Text, 932, 4, "日本語 ", true)]
+    [InlineData(ColumnFamily.Text, 932, 5, "あいう", true)]
+    [InlineData(ColumnFamily.Text, 932, 5, "あい  ", false)]
+    [InlineData(ColumnFamily.Text, 932, 5, "あい ", true)]
     [InlineData(ColumnFamily.Text, null, 4, "\U0001F600 ", true)]
     [InlineData(ColumnFamily.Text, 65001, -1, "é\U0001F600", true, 2000)]
-    public void AddWrite_enforces_the_target_code_page_byte_limit_when_bounded(
+    public void AddWrite_refuses_only_a_trailing_space_overflow_sql_server_would_drop(
         ColumnFamily family, int? codePage, int capacity, string text, bool accepted, int repetitions = 1)
     {
         var value = string.Concat(Enumerable.Repeat(text, repetitions));
@@ -141,11 +147,13 @@ public sealed class DbParametersTests
         {
             parameters.AddWrite("v0", family, capacity, codePage, value);
             Assert.Equal(new DbParameterEntry("v0", value, DbType.String, capacity), Assert.Single(parameters.Entries));
+            Assert.Equal(value, parameters.ToDynamicParameters().Get<string>("v0"));
         }
         else
         {
             var error = Assert.Throws<InvalidOperationException>(
                 () => parameters.AddWrite("v0", family, capacity, codePage, value));
+            Assert.Contains("drop trailing spaces without an error", error.Message);
             Assert.Contains($"{capacity.ToString(CultureInfo.InvariantCulture)} bytes", error.Message);
             Assert.Contains($"code page {codePage.GetValueOrDefault().ToString(CultureInfo.InvariantCulture)}", error.Message);
             Assert.DoesNotContain(value, error.Message);

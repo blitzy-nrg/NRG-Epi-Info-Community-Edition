@@ -259,28 +259,38 @@ internal sealed class SqlCommandRunner
     internal CancellationToken Token { get; }
 
     /// <summary>
-    /// Runs a query over tables whose columns are known only at run time and returns every row as a
-    /// dictionary from column name to value, in column order.
+    /// Runs a query over tables whose columns are known only at run time and returns rows as
+    /// dictionaries from column name to value, in column order.
     /// </summary>
     /// <remarks>
     /// SQL <c>decimal</c> and <c>numeric</c> values that overflow CLR <see cref="decimal"/> are returned
     /// as finite <see cref="double"/> values. Values SqlClient can represent as <see cref="decimal"/>
-    /// keep that type. Later result sets are consumed so any errors in them still propagate.
+    /// keep that type. When the first result set ends naturally, later result sets are consumed so errors
+    /// in them still propagate. On reaching the limit, the reader is disposed without advancing to a later result set.
     /// </remarks>
     /// <param name="sql">The statement text: quoted identifiers, keywords and parameter references only.</param>
     /// <param name="p">The bound parameters, or null for none.</param>
+    /// <param name="maxRows">The positive maximum number of rows to read, or null to read all rows.</param>
     /// <returns>
-    /// The first result set's rows in order. Keys are the result's column names, compared ordinally;
-    /// SQL NULL is null.
+    /// The first result set's rows in order, up to <paramref name="maxRows"/> when set. Keys are the
+    /// result's column names, compared ordinally; SQL NULL is null.
     /// </returns>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="maxRows"/> is zero or negative.</exception>
     /// <exception cref="InvalidOperationException">
     /// A row names the same column twice; statements that join tables alias the joined columns.
     /// </exception>
     /// <exception cref="OperationCanceledException">The call's token was cancelled.</exception>
     internal async Task<IReadOnlyList<IReadOnlyDictionary<string, object?>>> QueryRowsAsync(
         string sql,
-        DbParameters? p = null)
+        DbParameters? p = null,
+        int? maxRows = null)
     {
+        if (maxRows is <= 0)
+        {
+            const string PositiveRowLimitRequired = "The row limit must be positive.";
+            throw new ArgumentOutOfRangeException(nameof(maxRows), PositiveRowLimitRequired);
+        }
+
         await using var reader = await Connection.ExecuteReaderAsync(Command(sql, p));
 
         var result = new List<IReadOnlyDictionary<string, object?>>();
@@ -297,6 +307,10 @@ internal sealed class SqlCommandRunner
             }
 
             result.Add(row);
+            if (result.Count == maxRows)
+            {
+                return result;
+            }
         }
 
         // Preserve Dapper's buffered-query behavior: discard later result sets, but not their errors.

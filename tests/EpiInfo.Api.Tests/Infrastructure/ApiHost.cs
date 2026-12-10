@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
 using EpiInfo.Api.Hosting;
 using EpiInfo.CheckCode;
@@ -115,9 +116,9 @@ public sealed class ApiHostOptions
     public IReadOnlyDictionary<string, string?> Settings { get; init; } = ReadOnlyDictionary<string, string?>.Empty;
 
     /// <summary>
-    /// The store that replaces <c>SqlServerDataStore</c>, usually a <see cref="FakeDataStore"/>. When it is set and
-    /// <see cref="Permissions"/> is not, an allow-all <see cref="FakeFormPermissions"/> replaces the permission reader
-    /// too, so a database-free host never queries SQL Server.
+    /// The store that replaces <c>SqlServerDataStore</c>. A <see cref="FakeDataStore"/> defaults to granting both
+    /// permissions only for its known forms. Any other replacement store requires explicit <see cref="Permissions"/>
+    /// to build the host, rather than falling back to the SQL Server permission reader.
     /// </summary>
     public IDataStore? DataStore { get; init; }
 
@@ -202,10 +203,8 @@ public sealed class ApiHost : IAsyncDisposable
     /// The effective listen configuration is refused, for example <c>urls</c> set to <c>http://0.0.0.0:5000</c>;
     /// nothing binds.
     /// </exception>
-    /// <exception cref="InvalidOperationException">
-    /// <see cref="ApiHostConnection.TestDatabase"/> is not configured, or <c>Database:CommandTimeoutSeconds</c> is
-    /// not a positive integer.
-    /// </exception>
+    /// <exception cref="InvalidOperationException"><see cref="ApiHostConnection.TestDatabase"/> is not configured.</exception>
+    /// <exception cref="ApiConfigurationException">The nonblank database command timeout is not a positive integer.</exception>
     public static WebApplication Build(ApiHostOptions options) => Build(options, out _);
 
     /// <summary>
@@ -221,10 +220,8 @@ public sealed class ApiHost : IAsyncDisposable
     /// </exception>
     /// <exception cref="ArgumentException"><see cref="ApiHostOptions.Environment"/> is blank.</exception>
     /// <exception cref="LoopbackGuardException">The effective listen configuration is refused; nothing binds.</exception>
-    /// <exception cref="InvalidOperationException">
-    /// <see cref="ApiHostConnection.TestDatabase"/> is not configured, or <c>Database:CommandTimeoutSeconds</c> is
-    /// not a positive integer.
-    /// </exception>
+    /// <exception cref="InvalidOperationException"><see cref="ApiHostConnection.TestDatabase"/> is not configured.</exception>
+    /// <exception cref="ApiConfigurationException">The nonblank database command timeout is not a positive integer.</exception>
     public static WebApplication Build(ApiHostOptions options, out LogCapture logs)
     {
         ArgumentNullException.ThrowIfNull(options);
@@ -272,9 +269,9 @@ public sealed class ApiHost : IAsyncDisposable
     /// The listen configuration is refused, or the server reports an address other than <c>127.0.0.1</c>.
     /// </exception>
     /// <exception cref="InvalidOperationException">
-    /// <see cref="ApiHostConnection.TestDatabase"/> is not configured, the command timeout setting is invalid, or the
-    /// server exposes no listening address.
+    /// <see cref="ApiHostConnection.TestDatabase"/> is not configured, or the server exposes no listening address.
     /// </exception>
+    /// <exception cref="ApiConfigurationException">The nonblank database command timeout is not a positive integer.</exception>
     public static async Task<ApiHost> StartAsync(ApiHostOptions options, CancellationToken ct = default)
     {
         var app = Build(options, out var logs);
@@ -349,9 +346,14 @@ public sealed class ApiHost : IAsyncDisposable
             services.AddSingleton<IDataStore>(store);
         }
 
-        // With a replacement store, the real permission reader would still query SQL Server, so it is replaced
-        // by an allow-all fake unless the test supplies its own permissions.
-        var permissions = options.Permissions ?? (options.DataStore is null ? null : new FakeFormPermissions());
+        var permissions = options.Permissions ?? (options.DataStore switch
+        {
+            null => null,
+            FakeDataStore fakeStore => new FakeFormPermissions(fakeStore.KnownViewIds),
+            _ => throw new ArgumentException(
+                $"A replacement store other than {nameof(FakeDataStore)} requires explicit {nameof(ApiHostOptions.Permissions)}.",
+                nameof(options)),
+        });
         if (permissions is not null)
         {
             services.RemoveAll<IFormPermissions>();
@@ -457,5 +459,38 @@ public sealed class ThrowingInterpreter : CheckCodeInterpreter
         }
 
         return base.ListBlocks(program);
+    }
+}
+
+/// <summary>One interpreter call, with a copy of its values in order and the original target check, if any.</summary>
+internal sealed record RunCall(
+    string FormName,
+    string? Program,
+    string EventName,
+    string FieldName,
+    IReadOnlyList<KeyValuePair<string, object?>> Values,
+    IAssignmentTargetCheck? AssignmentTargetCheck);
+
+/// <summary>
+/// Records every <see cref="CheckCodeInterpreter.Run"/> call and delegates it, so a test sees what the service
+/// handed the interpreter, or that it was never reached, whichever interpreter the build ships.
+/// </summary>
+/// <remarks>Calls arrive on request threads, so they are kept in a concurrent queue.</remarks>
+internal sealed class RecordingInterpreter : CheckCodeInterpreter
+{
+    private readonly ConcurrentQueue<RunCall> calls = new();
+
+    public IReadOnlyList<RunCall> Calls => [.. calls];
+
+    public override FieldEventResponse Run(
+        string formName,
+        string? program,
+        string eventName,
+        string fieldName,
+        IReadOnlyDictionary<string, object?> values)
+    {
+        ArgumentNullException.ThrowIfNull(values);
+        calls.Enqueue(new RunCall(formName, program, eventName, fieldName, [.. values], values as IAssignmentTargetCheck));
+        return base.Run(formName, program, eventName, fieldName, values);
     }
 }

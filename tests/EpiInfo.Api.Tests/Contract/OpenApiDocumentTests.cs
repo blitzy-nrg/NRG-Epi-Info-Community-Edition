@@ -2,8 +2,13 @@ using System.Net;
 using System.Text;
 using System.Text.Json;
 using EpiInfo.Api.Errors;
+using EpiInfo.Api.OpenApi;
 using EpiInfo.Api.Tests.Infrastructure;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc.ApiExplorer;
+using Microsoft.AspNetCore.OpenApi;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.OpenApi;
 using Xunit;
 using Xunit.Sdk;
 
@@ -377,6 +382,40 @@ public sealed class OpenApiDocumentTests : IClassFixture<DocumentFixture>
             // A string, never a union: with numbers read from strings the generator writes ["integer", "string"].
             AssertExactType(Resolve(Member(declared, "schema", context), context), parameter.Type, $"{context} schema");
         }
+    }
+
+    [Theory]
+    [InlineData("api/forms/{viewId?}/records", new[] { "viewId" }, new[] { "page", "pageSize", "includeDeleted", "q" })]
+    [InlineData("api/forms/{viewId:int?}/records/at/{position}", new[] { "viewId", "position" }, new[] { "includeDeleted" })]
+    [InlineData("/api/forms/{viewId:int?}/records/at/{position}?x=1", new[] { "viewId", "position" }, new[] { "includeDeleted" })]
+    [InlineData("api/{{literal}}/forms/{viewId:regex(^[0-9]{{2}}$)?}/records/at/{position}", new[] { "viewId", "position" }, new string[] { })]
+    [InlineData("api/forms/{viewId}/{{literal?}}/at/{position}", new[] { "viewId" }, new string[] { })]
+    public async Task Transformer_normalises_optional_parameters_and_query_suffixes(
+        string relativePath, string[] expectedPathNames, string[] expectedQueryNames)
+    {
+        using var services = new ServiceCollection().BuildServiceProvider();
+        var operation = new OpenApiOperation();
+        var context = new OpenApiOperationTransformerContext
+        {
+            DocumentName = "v1",
+            Description = new ApiDescription { HttpMethod = HttpMethods.Get, RelativePath = relativePath },
+            ApplicationServices = services,
+        };
+
+        await new ContractOperationTransformer().TransformAsync(operation, context, CancellationToken.None);
+
+        Assert.NotNull(operation.Parameters);
+        var pathParameters = operation.Parameters.Where(parameter => parameter.In == ParameterLocation.Path).ToArray();
+        Assert.Equal(expectedPathNames, pathParameters.Select(parameter => parameter.Name));
+        Assert.All(pathParameters, parameter =>
+        {
+            Assert.True(parameter.Required);
+            Assert.NotNull(parameter.Schema);
+            Assert.Equal(JsonSchemaType.Integer, parameter.Schema.Type);
+            Assert.Equal("int32", parameter.Schema.Format);
+        });
+        var queryNames = operation.Parameters.Where(parameter => parameter.In == ParameterLocation.Query).Select(parameter => parameter.Name);
+        Assert.Equal(expectedQueryNames, queryNames);
     }
 
     [Theory]
@@ -1144,4 +1183,3 @@ public sealed class OpenApiDocumentTests : IClassFixture<DocumentFixture>
     // An object with exactly these members, inline or a component.
     private sealed record ObjectShape(IReadOnlyList<MemberSpec> Members) : Shape;
 }
-
