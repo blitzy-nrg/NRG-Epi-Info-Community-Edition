@@ -8,10 +8,12 @@
  * declaration file (no top-level import or export), picked up through the
  * tsconfig include.
  *
- * skipLibCheck is on because the declarations of @testing-library/react are
- * written against the full @types/react surface. Only library declaration
- * files go unchecked; application code is still checked strictly against the
- * types below, so a wrongly typed or undeclared prop is a compile error.
+ * skipLibCheck is on because @testing-library/react's declarations assume the
+ * full @types/react surface, which this file does not provide. The option
+ * skips type checking every declaration file, including this one, so tsc does
+ * not report type errors inside it. The client's .ts and .tsx files are still
+ * checked strictly against these types, so a wrongly typed or undeclared prop
+ * is a compile error.
  *
  * No element accepts a style attribute: all styling lives in
  * web/src/styles/app.css. React is imported by name only, as in
@@ -19,8 +21,6 @@
  */
 
 declare module 'react' {
-  /* ------------------------------------------------------------ Core types */
-
   export type Key = string | number;
 
   export interface ReactElement<P = unknown, T = unknown> {
@@ -52,8 +52,6 @@ declare module 'react' {
     readonly $$typeof: symbol;
   }
 
-  /* -------------------------------------------------------- State and refs */
-
   export type Dispatch<A> = (value: A) => void;
 
   export type SetStateAction<S> = S | ((prevState: S) => S);
@@ -82,8 +80,6 @@ declare module 'react' {
   // eslint-disable-next-line @typescript-eslint/no-invalid-void-type -- No value, or a sync cleanup.
   export type EffectCallback = () => void | Destructor;
 
-  /* --------------------------------------------------------------- Context */
-
   export interface ProviderProps<T> {
     value: T;
     children?: ReactNode;
@@ -93,8 +89,6 @@ declare module 'react' {
     Provider: ExoticComponent<ProviderProps<T>>;
     displayName?: string;
   }
-
-  /* ------------------------------------------------------ Synthetic events */
 
   // The DOM event types are reached through globalThis because this module's
   // own MouseEvent, FocusEvent and KeyboardEvent shadow them.
@@ -165,8 +159,6 @@ declare module 'react' {
 
   export type FormEventHandler<T = Element> = (event: FormEvent<T>) => void;
 
-  /* ----------------------------------------------------------------- Hooks */
-
   export function useState<S>(initialState: S | (() => S)): [S, Dispatch<SetStateAction<S>>];
   export function useState<S = undefined>(): [S | undefined, Dispatch<SetStateAction<S | undefined>>];
 
@@ -201,13 +193,9 @@ declare module 'react' {
 
   export function useContext<T>(context: Context<T>): T;
 
-  /* ------------------------------------------------------------ Components */
-
   export const Fragment: ExoticComponent<{ children?: ReactNode }>;
 
   export const StrictMode: ExoticComponent<{ children?: ReactNode }>;
-
-  /* ---------------------------------------------------- Element attributes */
 
   export type Booleanish = boolean | 'true' | 'false';
 

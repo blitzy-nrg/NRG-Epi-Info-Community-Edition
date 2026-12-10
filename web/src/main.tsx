@@ -1,7 +1,8 @@
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { App } from './App';
-// The only stylesheet imports in the client: tokens first, so app.css can read every custom property it defines.
+// The client's only stylesheet imports: tokens.css defines all shared custom properties,
+// and app.css reads them with var().
 import './styles/tokens.css';
 import './styles/app.css';
 

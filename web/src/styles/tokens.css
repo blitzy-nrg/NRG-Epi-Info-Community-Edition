@@ -1,26 +1,10 @@
 /*
- * Design tokens for the Data Entry client.
- *
- * Define every colour, font size, spacing step, radius and shadow value as
- * a custom property in this file only. app.css reads these values as var(--token).
- *
- * noHexLiterals.test.ts rejects a hash followed by 3 to 8 hex digits and a
- * word boundary in .ts, .tsx and .css files under web/src, except this file.
- * contrast.test.ts checks for a contrast ratio of at least 4.5:1 in the light
- * and dark palettes for text on background, text on surface, muted text on
- * surface and text on accent.
- *
- * Layout: one light palette with the scales on the root element, then the
- * dark palette in the colour-scheme media query below. Each colour token is
- * declared once per palette, one declaration per line. The translucent
- * backdrop and elevation shadows use rgb() numbers; other palette colours
- * use six-digit hex. Press shadows read the palette's accent colour tokens,
- * so the dark palette does not redeclare them. color-scheme is set by app.css,
- * not here. No web font is loaded.
+ * This file defines every colour, font size, spacing step, radius and shadow
+ * as a custom property. The light palette and scales are on :root; the dark
+ * palette is in the prefers-color-scheme media query. app.css reads them with var().
  */
 
 :root {
-  /* Light palette */
   --color-bg: #f8fafc;
   --color-surface: #ffffff;
   --color-border: #e2e8f0;
@@ -31,7 +15,6 @@
   --color-danger: #dc2626;
   --color-backdrop: rgb(15 23 42 / 0.5);
 
-  /* Spacing scale: 4, 8, 12, 16, 24 and 32 px */
   --space-1: 4px;
   --space-2: 8px;
   --space-3: 12px;
@@ -43,7 +26,6 @@
   --radius: 8px;
   --radius-pill: 9999px;
 
-  /* Typography: system font stack only */
   --font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   --font-size-sm: 0.875rem;
   --font-size-md: 1rem;
@@ -59,7 +41,6 @@
   --shadow-press: inset 0 0 0 var(--focus-ring-width) var(--color-accent);
   --shadow-press-on-accent: inset 0 0 0 var(--focus-ring-width) var(--color-on-accent);
 
-  /* Interaction: minimum hit area, focus ring and transition duration */
   --target-size: 44px;
   --focus-ring-width: 2px;
   --transition-duration: 150ms;
@@ -67,7 +48,6 @@
 
 @media (prefers-color-scheme: dark) {
   :root {
-    /* Dark palette */
     --color-bg: #0f172a;
     --color-surface: #1e293b;
     --color-border: #334155;

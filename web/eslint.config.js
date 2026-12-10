@@ -11,8 +11,8 @@ const TEST_IMPORTS =
 
 export default defineConfig([
   {
-    // Build output and generated artefacts. src/api/schema.d.ts is excluded from
-    // lint only; tsc still checks it.
+    // Build output and generated artefacts. ESLint ignores src/api/schema.d.ts;
+    // tsc loads its types to check client code without checking the file itself.
     ignores: [
       'dist/',
       'openapi/',
