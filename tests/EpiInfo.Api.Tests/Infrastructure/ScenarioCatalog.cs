@@ -135,8 +135,8 @@ public static class ScenarioCatalog
     /// </summary>
     /// <remarks>
     /// Add gaps only as committed entries in this initializer, with a matching row in the "Gaps" table of
-    /// <c>docs/parity-notes.md</c> and a skipped theory that consumes <see cref="KnownGapIds"/>.
-    /// This map is immutable so tests cannot change the theory sources through it.
+    /// <c>docs/parity-notes.md</c>; <c>CheckCodeScenarioTests.FieldEventScenario</c> then reports the row as skipped
+    /// through <see cref="KnownGapIds"/>. This map is immutable so tests cannot change the theory sources through it.
     /// <c>DataScenarioTests.ScenarioAccountingIsComplete</c> checks that each entry is documented and that
     /// each key belongs to <see cref="FieldEventScenarios"/>.
     /// </remarks>
@@ -152,11 +152,11 @@ public static class ScenarioCatalog
 
     /// <summary>A new row set holding the keys of <see cref="KnownGaps"/>, in <see cref="FieldEventScenarios"/> order.</summary>
     /// <remarks>
-    /// In xUnit 2.9.3 a theory whose member data yields no row fails with "No data found for &lt;Class&gt;.&lt;Method&gt;",
-    /// even when the <c>MemberData</c> attribute sets <c>Skip</c>, which is how the known-gap rows are bound; the
-    /// <c>SkipTestWithoutData</c> option exists only in xUnit v3. The skipped known-gap theory of
-    /// <c>CheckCodeScenarioTests</c> is therefore declared only while <see cref="KnownGaps"/> is non-empty, and is
-    /// added together with the first gap entry.
+    /// In xUnit 2.9.3 a theory fails with "No data found for &lt;Class&gt;.&lt;Method&gt;" only when all of its data
+    /// sources together yield no row, and a <c>MemberData</c> that sets <c>Skip</c> reports each of its rows as skipped
+    /// by id. <c>CheckCodeScenarioTests.FieldEventScenario</c> therefore binds this set, with <c>Skip</c>, beside
+    /// <see cref="FieldEventIds"/> on one theory, so this set may be empty. Never bind it alone on a theory of its own:
+    /// while <see cref="KnownGaps"/> is empty that theory would fail.
     /// </remarks>
     public static TheoryData<string> KnownGapIds =>
         ToTheoryData(FieldEventScenarios.Where(s => KnownGaps.ContainsKey(s.Id)).Select(s => s.Id));
