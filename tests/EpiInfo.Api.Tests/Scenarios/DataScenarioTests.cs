@@ -998,4 +998,3 @@ public sealed class DataScenarioTests : IAsyncLifetime
 
     private static string Invariant(FormattableString text) => FormattableString.Invariant(text);
 }
-

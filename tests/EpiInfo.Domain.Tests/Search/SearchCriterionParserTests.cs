@@ -754,4 +754,3 @@ public sealed class SearchCriterionParserTests
             new FieldValidation(false, false, null, null, null, pattern),
             options);
 }
-

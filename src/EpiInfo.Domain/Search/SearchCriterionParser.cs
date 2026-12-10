@@ -434,4 +434,3 @@ public static class LikePatterns
         return true;
     }
 }
-

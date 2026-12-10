@@ -322,9 +322,17 @@ internal static class ProjectFileChecker
         {
             if (Is(element, "Import"))
             {
-                if (element.Attribute("Sdk") is null)
+                // SDK declarations on Project are allowed; explicit imports can add unchecked properties and items.
+                var project = element.Attribute("Project")?.Value;
+                var sdk = element.Attribute("Sdk")?.Value;
+                if (sdk is null)
                 {
-                    descriptions.Add($"Import '{element.Attribute("Project")?.Value}' is not an SDK import; its properties cannot be checked");
+                    descriptions.Add($"Import '{project}' is not an SDK import; its properties cannot be checked");
+                }
+                else
+                {
+                    descriptions.Add($"Import '{project}' from SDK '{sdk}' is an explicit SDK import; "
+                        + "its properties and items cannot be checked (declare the SDK on the Project element)");
                 }
 
                 continue;
@@ -832,6 +840,24 @@ public sealed class ProjectReferenceTests
     }
 
     [Theory]
+    [InlineData("SdkImportsOnly",
+        "Import 'Sdk.props' from SDK 'Microsoft.NET.Sdk' is an explicit SDK import; its properties and items cannot be checked (declare the SDK on the Project element)",
+        "Import 'Sdk.targets' from SDK 'Microsoft.NET.Sdk' is an explicit SDK import; its properties and items cannot be checked (declare the SDK on the Project element)")]
+    [InlineData("SdkOtherImport",
+        "Import 'Other.props' from SDK 'Microsoft.NET.Sdk' is an explicit SDK import; its properties and items cannot be checked (declare the SDK on the Project element)")]
+    [InlineData("DisallowedSdkImport",
+        "SDK 'Microsoft.NET.Sdk.Web' is not allowed (expected Microsoft.NET.Sdk)",
+        "Import 'Sdk.props' from SDK 'Microsoft.NET.Sdk.Web' is an explicit SDK import; its properties and items cannot be checked (declare the SDK on the Project element)")]
+    [InlineData("SdkElement")]
+    public void DomainLikeSdkDeclarationsReportExpectedViolations(string variant, params string[] expectedDescriptions)
+    {
+        var messages = ProjectFileChecker.Check(
+            DomainProject, XDocument.Parse(Variant(variant)), ProjectRules.For(DomainProject), DetachedRoot);
+
+        Assert.Equal(expectedDescriptions.Select(description => $"{DomainProject}: {description}"), messages);
+    }
+
+    [Theory]
     [InlineData("..\\epiinfo.domain\\EpiInfo.Domain.csproj")]
     [InlineData("..\\EpiInfo.Domain\\epiinfo.domain.csproj")]
     public void ProjectReferenceWithWrongCaseIsReported(string reference)
@@ -1066,6 +1092,17 @@ public sealed class ProjectReferenceTests
         "WarningLevelInTarget" => InlineProject(projectChildren:
             "<Target Name=\"SetWarnings\"><PropertyGroup><WarningLevel>0</WarningLevel></PropertyGroup></Target>"),
         "NonSdkImport" => InlineProject(projectChildren: "<Import Project=\"shared.props\" />"),
+        "SdkImportsOnly" => $$"""
+            <Project>
+                <Import Project="Sdk.props" Sdk="Microsoft.NET.Sdk" />
+                <PropertyGroup>{{CleanProperties}}</PropertyGroup>
+                <Import Project="Sdk.targets" Sdk="Microsoft.NET.Sdk" />
+            </Project>
+            """,
+        "SdkOtherImport" => InlineProject(projectChildren: """<Import Project="Other.props" Sdk="Microsoft.NET.Sdk" />"""),
+        "DisallowedSdkImport" => InlineProject(sdkAttribute: "",
+            projectChildren: """<Import Project="Sdk.props" Sdk="Microsoft.NET.Sdk.Web" />"""),
+        "SdkElement" => InlineProject(sdkAttribute: "", projectChildren: """<Sdk Name="Microsoft.NET.Sdk" />"""),
         "UseWpf" => InlineProject(CleanProperties + "<UseWPF>true</UseWPF>"),
         "UseWpfDisabled" => InlineProject(CleanProperties + "<UseWPF>false</UseWPF>"),
         "OldStyleProject" => InlineProject(sdkAttribute: " xmlns=\"http://schemas.microsoft.com/developer/msbuild/2003\""),
