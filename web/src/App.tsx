@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api } from './api/client';
 import type { FormSummary } from './api/contract';
 import { FormWorkspace } from './screens/FormWorkspace';
@@ -45,6 +45,7 @@ function closeForm(state: AppState): AppState {
 export function App(props: AppProps): JSX.Element {
   const [state, setState] = useState<AppState>(INITIAL_STATE);
   const { screen } = state;
+  const launchLookup = useRef<AbortController | null>(null);
 
   // Launch parameters are read once, at start-up, as legacy read its command line once; a later `search` prop
   // does not reopen anything.
@@ -54,11 +55,13 @@ export function App(props: AppProps): JSX.Element {
       return;
     }
 
-    // StrictMode runs effects twice in development: only the lookup of the effect still mounted may act.
-    let cancelled = false;
-    void api.listForms().then(
+    // StrictMode re-runs this effect in development; cleanup aborts the earlier lookup.
+    const controller = new AbortController();
+    const { signal } = controller;
+    launchLookup.current = controller;
+    void api.listForms({ signal }).then(
       (forms) => {
-        if (cancelled) {
+        if (signal.aborted) {
           return;
         }
         const form = findLaunchForm(forms, view);
@@ -75,11 +78,13 @@ export function App(props: AppProps): JSX.Element {
       },
     );
     return () => {
-      cancelled = true;
+      controller.abort();
+      launchLookup.current = null;
     };
   }, []);
 
   const openFromList = (form: FormSummary): void => {
+    launchLookup.current?.abort();
     setState((current) => openForm(current, form, 1));
   };
 

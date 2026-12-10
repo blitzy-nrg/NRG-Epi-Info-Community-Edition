@@ -71,6 +71,7 @@ export type ContractAssertions = [
   Assert<Equivalent<Diagnostic, Schemas['Diagnostic']>>,
   Assert<Equivalent<FormSummary, Schemas['FormSummary']>>,
   Assert<Equivalent<FormDefinition, Schemas['FormDefinition']>>,
+  Assert<Equivalent<FormPermissions, Pick<Schemas['FormDefinitionWithPermissions'], 'canInsert' | 'canUpdate'>>>,
   Assert<Equivalent<FormDefinitionWithPermissions, Schemas['FormDefinitionWithPermissions']>>,
   Assert<Equivalent<RecordSummary, Schemas['RecordSummary']>>,
   Assert<Equivalent<RecordDto, Schemas['RecordDto']>>,

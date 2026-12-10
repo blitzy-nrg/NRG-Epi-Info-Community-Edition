@@ -1,13 +1,15 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { configureApi, resetApi } from '../api/client';
-import type { FieldDef, FormDefinition, PageDef, RecordDto } from '../api/contract';
+import type { FetchLike } from '../api/client';
+import type { FieldDef, FieldEventResponse, FormDefinition, PageDef, RecordDto, SaveRequest } from '../api/contract';
 import { validateField } from '../validation/validateField';
 import type { FieldDraft } from '../validation/validateField';
 import { PageFields, groupFields } from './GroupSection';
 import { PageTabs, pageTabId } from '../components/PageTabs';
 import { RecordEditor } from '../screens/RecordEditor';
 import { initialSessionState, recordSessionReducer } from '../state/recordSession';
+import type { RecordSessionState } from '../state/recordSession';
 import { useRecordSession } from '../state/useRecordSession';
 import type { RecordSessionActions } from '../state/useRecordSession';
 
@@ -15,7 +17,11 @@ import type { RecordSessionActions } from '../state/useRecordSession';
 // one field of every supported type, a null prompt, a read-only field, two positional groups and an unsupported
 // field. The names are synthetic on purpose; no seeded form name is used.
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  resetApi();
+  vi.useRealTimers();
+});
 
 type FieldOverrides = Partial<Omit<FieldDef, 'validation'>> & {
   name: string;
@@ -436,6 +442,411 @@ describe('form renderer', () => {
     expect(onChange).toHaveBeenCalledWith(expect.objectContaining({ name: 'gamma' }), '1e2');
 
     expect(onChange).toHaveBeenCalledTimes(5);
+  });
+});
+
+function fieldEventReply(effects: Partial<FieldEventResponse> = {}): Response {
+  const response: FieldEventResponse = {
+    enabled: [], disabled: [], cleared: [], assigned: {}, dialogs: [], diagnostics: [], ...effects,
+  };
+  return Response.json(response);
+}
+
+function holdResponse() {
+  let resolve!: (response: Response) => void;
+  const pending = new Promise<Response>((res) => {
+    resolve = res;
+  });
+  return { pending, resolve };
+}
+
+function mountFieldEventEditor() {
+  const recordAt = (position: number): RecordDto => ({
+    globalRecordId: `record-${position}`, uniqueKey: position, recStatus: 1, position, count: 2,
+    values: { ...initialSessionState(definition).drafts, alpha: `Stored ${position}` },
+  });
+  const postEvent = vi.fn<FetchLike>().mockImplementation(() => Promise.resolve(fieldEventReply()));
+  const loadNext = vi.fn<FetchLike>().mockImplementation(() => Promise.resolve(Response.json(recordAt(2))));
+  const write = vi.fn<FetchLike>().mockImplementation(async (request) => {
+    const { values } = (await request.clone().json()) as SaveRequest;
+    const record = recordAt(request.url.endsWith('/record-2') ? 2 : 1);
+    return Response.json({ ...record, values: { ...record.values, ...values } });
+  });
+  const fetch: FetchLike = (request) => {
+    const route = `${request.method} ${new URL(request.url).pathname}`;
+    switch (route) {
+      case 'GET /api/forms/9/records/count':
+        return Promise.resolve(Response.json({ count: 2 }));
+      case 'GET /api/forms/9/records/at/1':
+        return Promise.resolve(Response.json(recordAt(1)));
+      case 'GET /api/forms/9/records/at/2':
+        return loadNext(request);
+      case 'POST /api/forms/9/checkcode/field-event':
+        return postEvent(request);
+      case 'POST /api/forms/9/records':
+      case 'PUT /api/forms/9/records/record-1':
+      case 'PUT /api/forms/9/records/record-2':
+        return write(request);
+      default:
+        return Promise.reject(new Error(`Unexpected request: ${route}`));
+    }
+  };
+  configureApi({ baseUrl: 'http://editor.test', fetch });
+
+  function EditorWithSession({ showEditor = true }: { showEditor?: boolean }): JSX.Element {
+    const session = useRecordSession(definition);
+    return (
+      <>
+        <button onClick={session.actions.next}>Next</button>
+        {showEditor ? <RecordEditor definition={definition} {...session} onRequestDelete={() => undefined} /> : null}
+      </>
+    );
+  }
+
+  const view = render(<EditorWithSession />);
+  return { postEvent, loadNext, write, hideEditor: () => view.rerender(<EditorWithSession showEditor={false} />) };
+}
+
+describe('record editor', () => {
+  it('aborts a field event at the deadline and saves after the remaining event applies', async () => {
+    const { postEvent, write } = mountFieldEventEditor();
+    const alpha = asInput(await screen.findByDisplayValue('Stored 1'));
+    const save = screen.getByRole<HTMLButtonElement>('button', { name: 'Save' });
+    const editor = screen.getByTestId('record-editor');
+    const held = holdResponse();
+    postEvent.mockReturnValueOnce(held.pending).mockImplementationOnce(() =>
+      Promise.resolve(fieldEventReply({ assigned: { notes: 'From second event' } })),
+    );
+    vi.useFakeTimers();
+
+    fireEvent.change(alpha, { target: { value: 'Edited' } });
+    fireEvent.focus(alpha);
+    fireEvent.blur(alpha);
+    fireEvent.click(save);
+    await act(async () => vi.advanceTimersByTimeAsync(34_999));
+    expect(postEvent).toHaveBeenCalledTimes(1);
+    expect(postEvent.mock.calls[0][0].signal.aborted).toBe(false);
+    expect(editor.getAttribute('data-field-events')).toBe('busy');
+    expect(write).not.toHaveBeenCalled();
+
+    await act(async () => vi.advanceTimersByTimeAsync(1));
+    expect(postEvent.mock.calls[0][0].signal.aborted).toBe(true);
+    expect(postEvent).toHaveBeenCalledTimes(2);
+    expect(screen.getByText('Check code did not respond in time.')).toBeTruthy();
+    expect(editor.getAttribute('data-field-events')).toBe('idle');
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(await write.mock.calls[0][0].clone().json()).toEqual({
+      values: { alpha: 'Edited', notes: 'From second event' },
+    });
+  });
+
+  it('saves effects from another event queued while Save was waiting', async () => {
+    const { postEvent, write } = mountFieldEventEditor();
+    const alpha = asInput(await screen.findByDisplayValue('Stored 1'));
+    const first = holdResponse();
+    const second = holdResponse();
+    postEvent.mockReturnValueOnce(first.pending).mockReturnValueOnce(second.pending);
+
+    fireEvent.focus(alpha);
+    await waitFor(() => expect(postEvent).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    fireEvent.blur(alpha);
+
+    await act(async () => { first.resolve(fieldEventReply({ assigned: { alpha: 'First effect' } })); });
+    expect(postEvent).toHaveBeenCalledTimes(2);
+    expect(await postEvent.mock.calls[1][0].json()).toMatchObject({
+      event: 'FieldAfter', values: { alpha: 'First effect' },
+    });
+    expect(write).not.toHaveBeenCalled();
+
+    await act(async () => { second.resolve(fieldEventReply({ assigned: { alpha: 'Second effect' } })); });
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(await write.mock.calls[0][0].json()).toEqual({ values: { alpha: 'Second effect' } });
+  });
+
+  it.each(['New', 'Next', 'unmount'] as const)('drops a waiting Save after %s', async (departure) => {
+    const { postEvent, write, hideEditor } = mountFieldEventEditor();
+    const alpha = asInput(await screen.findByDisplayValue('Stored 1'));
+    const held = holdResponse();
+    postEvent.mockReturnValueOnce(held.pending);
+    fireEvent.change(alpha, { target: { value: 'Do not save' } });
+    fireEvent.focus(alpha);
+    await waitFor(() => expect(postEvent).toHaveBeenCalledTimes(1));
+    const save = screen.getByRole<HTMLButtonElement>('button', { name: 'Save' });
+    fireEvent.click(save);
+    expect(save.disabled).toBe(true);
+    expect(write).not.toHaveBeenCalled();
+
+    if (departure === 'unmount') {
+      hideEditor();
+      expect(screen.queryByTestId('record-editor')).toBeNull();
+    } else {
+      fireEvent.click(screen.getByRole('button', { name: departure }));
+      await waitFor(() => expect(alpha.value).toBe(departure === 'Next' ? 'Stored 2' : ''));
+      await waitFor(() => expect(save.disabled).toBe(false));
+      fireEvent.change(alpha, { target: { value: 'Different draft' } });
+    }
+
+    expect(postEvent.mock.calls[0][0].signal.aborted).toBe(true);
+    await act(async () => { held.resolve(fieldEventReply({ assigned: { alpha: 'Late effect' } })); });
+    expect(write).not.toHaveBeenCalled();
+    if (departure !== 'unmount') {
+      expect(alpha.value).toBe('Different draft');
+    }
+  });
+
+  it('disables Save while an intent drains and writes only once on repeated clicks', async () => {
+    const { postEvent, write } = mountFieldEventEditor();
+    const alpha = asInput(await screen.findByDisplayValue('Stored 1'));
+    const held = holdResponse();
+    postEvent.mockReturnValueOnce(held.pending);
+    fireEvent.focus(alpha);
+    await waitFor(() => expect(postEvent).toHaveBeenCalledTimes(1));
+    const save = screen.getByRole<HTMLButtonElement>('button', { name: 'Save' });
+
+    act(() => {
+      // The ref guard also handles a second click before React commits the disabled flag.
+      save.click();
+      save.click();
+    });
+    expect(save.disabled).toBe(true);
+    expect(write).not.toHaveBeenCalled();
+
+    await act(async () => { held.resolve(fieldEventReply({ assigned: { alpha: 'From check code' } })); });
+    await waitFor(() => expect(save.disabled).toBe(false));
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(await write.mock.calls[0][0].json()).toEqual({ values: { alpha: 'From check code' } });
+  });
+
+  it.each([
+    { transition: 'loading the next record', reason: 'loading' },
+    { transition: 'receiving a deleted conflict', reason: 'deleted' },
+  ] as const)('drops held field effects and aborts transport after $transition', async ({ reason }) => {
+    const { postEvent, loadNext, write } = mountFieldEventEditor();
+    const alpha = asInput(await screen.findByDisplayValue('Stored 1'));
+    const held = holdResponse();
+    const transition = holdResponse();
+    postEvent.mockReturnValueOnce(held.pending);
+
+    if (reason === 'loading') {
+      loadNext.mockReturnValueOnce(transition.pending);
+    } else {
+      write.mockReturnValueOnce(transition.pending);
+      fireEvent.change(alpha, { target: { value: 'Edited' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+      await waitFor(() => expect(write).toHaveBeenCalledTimes(1));
+    }
+
+    fireEvent.focus(alpha);
+    await waitFor(() => expect(postEvent).toHaveBeenCalledTimes(1));
+    if (reason === 'loading') {
+      fireEvent.click(screen.getByRole('button', { name: 'Next' }));
+      await waitFor(() => expect(loadNext).toHaveBeenCalledTimes(1));
+      expect(screen.getByText('Loading record…')).toBeTruthy();
+    } else {
+      await act(async () => {
+        transition.resolve(Response.json({ code: 'record_deleted', detail: 'Already deleted.' }, {
+          status: 409, headers: { 'Content-Type': 'application/problem+json' },
+        }));
+      });
+      expect(screen.getByText('Deleted')).toBeTruthy();
+    }
+
+    expect(postEvent.mock.calls[0][0].signal.aborted).toBe(true);
+    await act(async () => {
+      held.resolve(fieldEventReply({
+        assigned: { alpha: 'From old session' },
+        disabled: ['alpha'],
+        dialogs: [{ message: 'From old session', title: null }],
+        diagnostics: [{ severity: 'error', form: 'Synthetic', line: null, command: 'ASSIGN', message: 'Late error' }],
+      }));
+    });
+    expect(alpha.value).toBe(reason === 'loading' ? 'Stored 1' : 'Edited');
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.queryByText('Check code error: Late error')).toBeNull();
+    expect(screen.getByTestId('record-editor').getAttribute('data-field-events')).toBe('idle');
+  });
+
+  it.each([
+    { source: 'local', draft: 'xx', message: 'Later field must match the pattern ##.', writes: 0 },
+    { source: 'server', draft: '22', message: 'The server rejected the later field.', writes: 1 },
+  ])('announces $source save errors on other pages and reveals them without focusing a field', async ({
+    draft, message, writes,
+  }) => {
+    const validation = { pattern: '##' };
+    const editorDefinition: FormDefinition = {
+      ...definition,
+      pages: [
+        page1,
+        {
+          ...page2,
+          fields: [
+            field({ name: 'later', fieldType: 'text', prompt: 'Later field', pageId: 2, validation }),
+            field({ name: 'NoPrompt', fieldType: 'text', pageId: 2, validation }),
+          ],
+        },
+        {
+          pageId: 3,
+          name: 'Page Three',
+          position: 3,
+          fields: [field({ name: 'final', fieldType: 'text', prompt: 'Final field', pageId: 3, validation })],
+        },
+      ],
+    };
+    const record: RecordDto = {
+      globalRecordId: 'record-1', uniqueKey: 1, recStatus: 1, position: 1, count: 1,
+      values: initialSessionState(editorDefinition).drafts,
+    };
+    const transport = vi.fn<FetchLike>().mockImplementation((request) => {
+      const route = `${request.method} ${new URL(request.url).pathname}`;
+      switch (route) {
+        case 'GET /api/forms/9/records/count':
+          return Promise.resolve(Response.json({ count: 1 }));
+        case 'GET /api/forms/9/records/at/1':
+          return Promise.resolve(Response.json(record));
+        case 'PUT /api/forms/9/records/record-1':
+          return Promise.resolve(Response.json({
+            type: 'about:blank', title: 'Validation failed', status: 400, detail: 'Review the invalid fields.',
+            code: 'validation_failed',
+            errors: { later: [message], NoPrompt: ['Invalid entry.'], final: ['Invalid final entry.'] },
+          }, { status: 400, headers: { 'Content-Type': 'application/problem+json' } }));
+        default:
+          return Promise.reject(new Error(`Unexpected request: ${route}`));
+      }
+    });
+    configureApi({ baseUrl: 'http://editor.test', fetch: transport });
+
+    function EditorWithSession(): JSX.Element {
+      const session = useRecordSession(editorDefinition);
+      return <RecordEditor definition={editorDefinition} {...session} onRequestDelete={vi.fn()} />;
+    }
+
+    render(<EditorWithSession />);
+    const save = screen.getByRole<HTMLButtonElement>('button', { name: 'Save' });
+    await waitFor(() => expect(save.disabled).toBe(false));
+    const selectTab = (name: string): void => {
+      fireEvent.click(screen.getByRole('tab', { name }));
+    };
+    selectTab('Page Two');
+    for (const label of ['Later field', 'NoPrompt']) {
+      fireEvent.change(screen.getByLabelText(label), { target: { value: draft } });
+    }
+    selectTab('Page Three');
+    fireEvent.change(screen.getByLabelText('Final field'), { target: { value: draft } });
+    selectTab('Page One');
+    expect(screen.queryByRole('alert')).toBeNull();
+    fireEvent.click(save);
+
+    const summary = await screen.findByRole('alert');
+    expect(summary.textContent).toContain('Errors on other pages: Page Two (Later field, NoPrompt); Page Three (Final field).');
+    expect(screen.queryByLabelText('Later field')).toBeNull();
+    expect(transport.mock.calls.filter(([request]) => request.method === 'PUT')).toHaveLength(writes);
+
+    const reveal = screen.getByRole('button', { name: 'Show Page Two' });
+    reveal.focus();
+    fireEvent.click(reveal);
+    const selectedTab = screen.getByRole('tab', { name: 'Page Two' });
+    expect(selectedTab.getAttribute('aria-selected')).toBe('true');
+    expect(document.activeElement).toBe(selectedTab);
+    expect(screen.getByTestId('record-editor').getAttribute('data-field-events')).toBe('idle');
+    expect(screen.queryByRole('button', { name: 'Show Page Two' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Show Page Three' })).toBeTruthy();
+    expect(screen.getByRole('alert').textContent).not.toContain('Page Two');
+
+    const input = asInput(screen.getByLabelText('Later field'));
+    expect(input.value).toBe(draft);
+    expect(input.getAttribute('aria-invalid')).toBe('true');
+    expect(document.getElementById(input.getAttribute('aria-describedby') ?? '')?.textContent).toBe(message);
+  });
+
+  it.each([
+    { name: 'the initial load', shown: 'none', busy: 'loading', editable: false },
+    { name: 'a failed initial load', shown: 'none', busy: null, editable: false },
+    { name: 'a pending move or open', shown: 'record', busy: 'loading', editable: false },
+    { name: 'a load from New', shown: 'new', busy: 'loading', editable: false },
+    { name: 'a pending delete', shown: 'record', busy: 'deleting', editable: false },
+    { name: 'an idle record', shown: 'record', busy: null, editable: true },
+    { name: 'an idle New draft', shown: 'new', busy: null, editable: true },
+    { name: 'a pending save', shown: 'record', busy: 'saving', editable: true },
+    { name: 'a pending check', shown: 'new', busy: 'checking', editable: true },
+    { name: 'a loaded deleted record', shown: 'deleted', busy: null, editable: false },
+    { name: 'a record rejected as deleted', shown: 'conflict', busy: null, editable: false },
+  ] as const)('keeps fields and the loading status correct for $name', ({ shown, busy, editable }) => {
+    const initial = initialSessionState(definition);
+    const record: RecordDto = {
+      globalRecordId: 'record-1',
+      uniqueKey: 1,
+      recStatus: 1,
+      position: 1,
+      count: 1,
+      values: { ...initial.drafts, alpha: 'Stored value' },
+    };
+    const loaded: RecordSessionState = {
+      ...initial,
+      record,
+      position: 1,
+      count: 1,
+      busy: null,
+      drafts: record.values,
+      fieldStates: { locked: 'enabled', notes: 'disabled' },
+    };
+    const showRecord = shown !== 'none' && shown !== 'new';
+    const deleted = shown === 'deleted' || shown === 'conflict';
+    const state: RecordSessionState = {
+      ...(showRecord ? loaded : { ...initial, fieldStates: loaded.fieldStates }),
+      record: shown === 'deleted' ? { ...record, recStatus: 0 } : showRecord ? record : null,
+      position: shown === 'new' ? 'new' : showRecord ? 1 : null,
+      deletedConflict: shown === 'conflict',
+      busy,
+    };
+    const command = vi.fn<() => void>();
+    const request = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+    const edit = vi.fn<RecordSessionActions['edit']>();
+    const actions: RecordSessionActions = {
+      first: command,
+      previous: command,
+      next: command,
+      last: command,
+      goTo: command,
+      newRecord: command,
+      edit,
+      save: request,
+      remove: request,
+      open: request,
+      setIncludeDeleted: command,
+      retry: request,
+      checkAgain: request,
+      saveAsNew: request,
+      patchFields: command,
+      dismissNotice: command,
+    };
+    const tree = (session: RecordSessionState) => (
+      <RecordEditor definition={definition} state={session} actions={actions} onRequestDelete={command} />
+    );
+    const view = render(tree(loaded));
+    const status = screen.getByRole('status');
+    const tab = screen.getByRole('tab', { name: 'Page One' });
+    tab.focus();
+    view.rerender(tree(state));
+
+    expect(screen.getByRole('status')).toBe(status);
+    expect(status.textContent).toBe(busy === 'loading' ? 'Loading record…' : '');
+    expect(document.activeElement).toBe(tab);
+    const controls = screen.getByRole('tabpanel').querySelectorAll('input, select, textarea');
+    const alwaysDisabled: readonly Element[] = [screen.getByLabelText('Locked'), screen.getByLabelText('Notes')];
+    expect(controls).toHaveLength(13);
+    for (const control of controls) {
+      expect(isControlDisabled(control)).toBe(!editable || alwaysDisabled.includes(control));
+    }
+    expect(screen.queryByText('Deleted') !== null).toBe(deleted);
+    if (deleted) {
+      expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Save' }).disabled).toBe(true);
+      expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Delete' }).disabled).toBe(true);
+    }
+    if (editable) {
+      fireEvent.change(screen.getByLabelText('Alpha text'), { target: { value: 'Edited value' } });
+      expect(edit).toHaveBeenCalledWith('alpha', 'Edited value');
+    }
   });
 });
 

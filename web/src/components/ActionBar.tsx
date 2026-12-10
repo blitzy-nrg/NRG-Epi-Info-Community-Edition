@@ -1,3 +1,5 @@
+type PageWithErrors = { pageId: number; name: string };
+
 export type ActionBarProps = {
   onSave: () => void;
   onNew: () => void;
@@ -6,12 +8,15 @@ export type ActionBarProps = {
   newDisabled: boolean;
   deleteDisabled: boolean;
   message?: string | null;
+  pageErrors: readonly PageWithErrors[];
+  onShowPage: (pageId: number) => void;
 };
 
 /**
- * The editor's sticky Save, New and Delete bar, with the form-level save
- * message after the buttons. Presentational only: the workspace decides every
- * disabled flag (deleted record, permissions) and the message text.
+ * The editor's sticky Save, New and Delete bar. The form-level save message, which also names the
+ * invalid fields on other pages, follows the buttons, with a control to reveal each such page.
+ * Presentational only: the workspace decides every disabled flag (deleted record, permissions),
+ * the message text and the pages with errors.
  */
 export function ActionBar({
   onSave,
@@ -21,6 +26,8 @@ export function ActionBar({
   newDisabled,
   deleteDisabled,
   message,
+  pageErrors,
+  onShowPage,
 }: ActionBarProps): JSX.Element {
   return (
     <div className="action-bar">
@@ -38,6 +45,11 @@ export function ActionBar({
           {message}
         </p>
       ) : null}
+      {pageErrors.map(({ pageId, name }) => (
+        <button key={pageId} type="button" className="button" onClick={() => onShowPage(pageId)}>
+          Show {name}
+        </button>
+      ))}
     </div>
   );
 }

@@ -36,8 +36,8 @@ type EditorFieldEvents = {
   /** The first DIALOG still to show and the field-event notices, rendered by the editor as they are. */
   dialog: JSX.Element | null;
   notices: JSX.Element[];
-  /** Resolves once every field event queued so far has settled; it never rejects. */
-  drain: () => Promise<void>;
+  save: () => Promise<void>;
+  savePending: boolean;
 };
 
 function useEditorFieldEvents(
@@ -46,16 +46,47 @@ function useEditorFieldEvents(
   actions: RecordSessionActions,
 ): EditorFieldEvents {
   const deleted = isRecordReadOnly(state);
-  const shown = state.record !== null || state.position === 'new';
+  // A record being loaded or deleted, or never shown, raises no event either.
+  const active = !deleted && isDraftSessionReady(state);
+  const { loadSeq } = state;
   const events = useFieldEvents({
     definition,
-    // loadSeq changes on every record load, New and form change, which ends the previous queue.
-    sessionId: state.loadSeq,
+    sessionId: loadSeq,
     drafts: state.drafts,
-    // A record being loaded or deleted, or never shown, raises no event either.
-    active: shown && !deleted && state.busy !== 'loading' && state.busy !== 'deleting',
+    active,
     patchFields: actions.patchFields,
   });
+
+  const pendingSave = useRef<{ readonly loadSeq: number } | null>(null);
+  const [savePending, setSavePending] = useState(false);
+  useLayoutEffect(() => {
+    setSavePending(false);
+    return () => {
+      // Cancel the intent whenever the field-event queue ends, including on unmount.
+      pendingSave.current = null;
+    };
+  }, [active, definition.viewId, loadSeq]);
+
+  async function save(): Promise<void> {
+    if (!active || !canSave(state) || pendingSave.current !== null) {
+      return;
+    }
+    const intent = { loadSeq };
+    pendingSave.current = intent;
+    setSavePending(true);
+    try {
+      await events.drain();
+      if (pendingSave.current === intent) {
+        // The controller also checks its store, which can advance before this editor renders again.
+        await actions.save(intent.loadSeq);
+      }
+    } finally {
+      if (pendingSave.current === intent) {
+        pendingSave.current = null;
+        setSavePending(false);
+      }
+    }
+  }
 
   const current = events.dialogs[0];
   const dialogOpen = current !== undefined;
@@ -118,22 +149,17 @@ function useEditorFieldEvents(
         onDismiss={() => events.dismissNotice(notice.id)}
       />
     )),
-    drain: events.drain,
+    save,
+    savePending,
   };
 }
 
-/** Waits for the queued field events, so their effects are saved too, then saves; a field-event failure never blocks it. */
-async function saveAfterFieldEvents(drain: () => Promise<void>, save: () => Promise<void>): Promise<void> {
-  try {
-    await drain();
-  } catch {
-    // drain() never rejects. Were it to, the save must still run, and its own outcome is the session's to show.
-  }
-
-  await save();
-}
-
 /* ------------------------------------------------------------------------------------ Editor */
+
+// Loading and deleting can replace the drafts. Saving uses a snapshot so later edits can stay.
+function isDraftSessionReady(state: RecordSessionState): boolean {
+  return (state.record !== null || state.position === 'new') && state.busy !== 'loading' && state.busy !== 'deleting';
+}
 
 // Only the selected page is mounted, so summarize off-page errors rather than leave Save feedback empty;
 // selected-page errors use their own live regions.
@@ -165,15 +191,35 @@ function offPageErrorSummary(
  * As legacy Canvas.EnableDisableCurrentRecord does, a deleted record (recStatus 0, or a save rejected with 409
  * record_deleted) disables every field, and otherwise read-only fields are disabled and the rest follow the
  * check-code overrides. A deleted record also shows the "Deleted" badge, as legacy DisplayRecordStatus showed it on
- * the status bar, and its Save and Delete are disabled. The selected page survives record navigation; nothing here
- * moves focus, because a programmatic focus would raise FieldBefore on a record load or New.
+ * the status bar, and its Save and Delete are disabled. The selected page survives record navigation;
+ * revealing a page from the error summary focuses its tab, not a field that would raise FieldBefore.
  */
 export function RecordEditor({ definition, state, actions, onRequestDelete }: RecordEditorProps): JSX.Element {
   const panelId = useId();
+  const editorRef = useRef<HTMLDivElement>(null);
+  const focusRevealedTab = useRef(false);
   const pages = definition.pages;
   const [selectedPageId, setSelectedPageId] = useState<number | null>(() => pages[0]?.pageId ?? null);
   // Pages arrive in position order; a selection that names no page of the definition falls back to the first.
   const selectedPage = pages.find((page) => page.pageId === selectedPageId) ?? pages[0];
+  const { fieldErrors } = state;
+  // The pages the off-page summary names, each with a control that reveals it.
+  const pageErrors = pages
+    .filter(
+      ({ pageId, fields }) =>
+        pageId !== selectedPage?.pageId
+        && fields.some((field) => Object.hasOwn(fieldErrors, field.name) && fieldErrors[field.name].length > 0),
+    )
+    .map(({ pageId, name }) => ({ pageId, name }));
+
+  useLayoutEffect(() => {
+    if (focusRevealedTab.current) {
+      focusRevealedTab.current = false;
+      // The reveal button disappears from the summary now that its page is visible.
+      editorRef.current?.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]')?.focus();
+    }
+  }, [selectedPageId]);
+
   const panelRef = useRef<HTMLDivElement>(null);
   const [hasFocusableControl, setHasFocusableControl] = useState(false);
 
@@ -190,26 +236,30 @@ export function RecordEditor({ definition, state, actions, onRequestDelete }: Re
 
   const fieldEvents = useEditorFieldEvents(definition, state, actions);
   const deleted = isRecordReadOnly(state);
+  const loading = state.busy === 'loading';
+  const draftSessionReady = isDraftSessionReady(state);
   const { formError } = state;
   let message = formError;
   if (selectedPage !== undefined) {
-    const summary = offPageErrorSummary(pages, selectedPage.pageId, state.fieldErrors);
+    const summary = offPageErrorSummary(pages, selectedPage.pageId, fieldErrors);
     message = formError && summary ? `${formError} ${summary}` : formError || summary;
   }
 
-  // canSave disables Save while a request is in flight, and the session's own guard drops a save that starts while
-  // one runs, so a double click saves once.
   const handleSave = (): void => {
-    void saveAfterFieldEvents(fieldEvents.drain, actions.save);
+    void fieldEvents.save();
   };
 
   return (
     <div
+      ref={editorRef}
       data-testid="record-editor"
       data-field-events={fieldEvents.busy ? 'busy' : 'idle'}
       data-deleted={deleted ? 'true' : 'false'}
     >
       {deleted ? <span className="badge badge--deleted">Deleted</span> : null}
+      <p role="status" className={loading ? undefined : 'visually-hidden'}>
+        {loading ? 'Loading record…' : null}
+      </p>
       {selectedPage === undefined ? (
         <p>This form has no pages.</p>
       ) : (
@@ -232,7 +282,7 @@ export function RecordEditor({ definition, state, actions, onRequestDelete }: Re
               page={selectedPage}
               drafts={state.drafts}
               errors={state.fieldErrors}
-              isDisabled={(field) => !isFieldEnabled(state, field)}
+              isDisabled={(field) => !draftSessionReady || !isFieldEnabled(state, field)}
               onChange={(field, draft) => actions.edit(field.name, draft)}
               {...fieldEvents.handlers}
             />
@@ -244,10 +294,15 @@ export function RecordEditor({ definition, state, actions, onRequestDelete }: Re
         onSave={handleSave}
         onNew={() => actions.newRecord()}
         onDelete={onRequestDelete}
-        saveDisabled={!canSave(state)}
+        saveDisabled={fieldEvents.savePending || !canSave(state)}
         newDisabled={!canCreate(state)}
         deleteDisabled={!canDelete(state)}
         message={message}
+        pageErrors={pageErrors}
+        onShowPage={(pageId) => {
+          focusRevealedTab.current = true;
+          setSelectedPageId(pageId);
+        }}
       />
       {fieldEvents.dialog}
     </div>

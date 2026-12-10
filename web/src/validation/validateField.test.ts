@@ -5,6 +5,7 @@ import {
   MINIMUM_DATE,
   canonicalDecimal,
   classifyPattern,
+  coerceFieldDraft,
   formatDateWithPattern,
   isEmptyDraft,
   isRealIsoDate,
@@ -665,6 +666,28 @@ describe('validateField: options', () => {
     const unlisted = makeField({ fieldType: 'legalValues', name: 'Answer', prompt: 'Answer', options: null });
 
     expect(messagesOf(validateField(unlisted, PAGE, 'Yes'))).toEqual([LegacyMessages.INVALID_DROPDOWN_VALUE]);
+  });
+});
+
+describe('coerceFieldDraft', () => {
+  it.each([
+    ['option', -32768, -32768],
+    ['option', 32767, 32767],
+    ['option', -32769, null],
+    ['option', 32768, null],
+    ['option', 1.5, null],
+    ['legalValues', 'Unlisted', 'Unlisted'],
+    ['number', ' 1e2 ', 100],
+    ['number', '1e400', null],
+    ['date', '1800-01-01', '1800-01-01'],
+    ['date', '1799-12-31', null],
+    ['date', '2011-02-29', null],
+    ['checkbox', false, false],
+    ['checkbox', 'false', null],
+    ['text', '', null],
+    ['multiline', 7, null],
+  ] as const)('coerces a %s draft of %j to %j without field validation', (fieldType, draft, expected) => {
+    expect(coerceFieldDraft(makeField({ fieldType }), draft)).toBe(expected);
   });
 });
 

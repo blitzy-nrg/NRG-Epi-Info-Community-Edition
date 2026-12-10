@@ -41,12 +41,12 @@ export function FormsList({ onOpen }: FormsListProps): JSX.Element {
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    // StrictMode mounts effects twice in development, and a retry can overlap a slow earlier request;
-    // only the response of the effect still mounted may change the screen.
-    let cancelled = false;
-    api.listForms().then(
+    // Cleanup aborts the earlier request when StrictMode re-runs the effect or a retry replaces it.
+    const controller = new AbortController();
+    const { signal } = controller;
+    void api.listForms({ signal }).then(
       (result) => {
-        if (cancelled) {
+        if (signal.aborted) {
           return;
         }
         setForms(result);
@@ -54,16 +54,14 @@ export function FormsList({ onOpen }: FormsListProps): JSX.Element {
         setLoading(false);
       },
       (caught: unknown) => {
-        if (cancelled) {
+        if (signal.aborted) {
           return;
         }
         setFailure(describeFailure(caught));
         setLoading(false);
       },
     );
-    return () => {
-      cancelled = true;
-    };
+    return () => controller.abort();
   }, [attempt]);
 
   // The banner stays up while the retry is in flight, showing its own progress, so the failure is

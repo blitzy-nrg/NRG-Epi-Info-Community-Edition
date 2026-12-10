@@ -36,7 +36,7 @@ export type RecordSessionActions = {
   readonly goTo: (text: string) => void;
   readonly newRecord: () => void;
   readonly edit: (field: string, draft: FieldDraft) => void;
-  readonly save: () => Promise<void>;
+  readonly save: (expectedLoadSeq?: number) => Promise<void>;
   /** Soft-deletes the shown record; the screen asks for confirmation first. */
   readonly remove: () => Promise<void>;
   /** Opens a record by id; `candidate` is the ordinal to verify when deleted records are shown. */
@@ -74,7 +74,7 @@ function bindActions(controller: SessionController): RecordSessionActions {
     edit: (field, draft) => {
       controller.edit(field, draft);
     },
-    save: () => controller.save(),
+    save: (expectedLoadSeq) => controller.save(expectedLoadSeq),
     remove: () => controller.remove(),
     open: (id, candidate) => controller.open(id, candidate),
     setIncludeDeleted: (flag) => {
@@ -122,9 +122,10 @@ export function useRecordSession(
     return createSessionController(deps, store, { initialPosition });
   }, [definition, deps]);
 
-  // Reads only. Under StrictMode the effect runs twice and the later load wins, so it needs no cleanup.
+  // Cleanup cancels the old load; StrictMode's next setup starts a new one on the same controller.
   useEffect(() => {
     void controller.mount();
+    return () => controller.dispose();
   }, [controller]);
 
   const actions = useMemo(() => bindActions(controller), [controller]);

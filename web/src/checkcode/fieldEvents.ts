@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ApiError, api } from '../api/client';
 import type {
   Diagnostic,
@@ -11,7 +11,7 @@ import type {
 import type { FieldHandlers } from '../fields/GroupSection';
 import { dataFieldsOf, draftFromScalar } from '../state/recordSession';
 import type { FieldPatch, FieldState } from '../state/recordSession';
-import { validateField } from '../validation/validateField';
+import { coerceFieldDraft, validateField } from '../validation/validateField';
 import type { FieldDraft } from '../validation/validateField';
 
 // The client half of check-code field events. It raises FieldBefore, FieldAfter and FieldClick at the moments legacy
@@ -34,6 +34,9 @@ export type FieldEventDialog = FieldEventResponse['dialogs'][number];
 
 /** A non-blocking message: a check-code runtime error, or a field-event call that failed. */
 export type FieldEventNotice = { readonly id: number; readonly message: string };
+
+type NoticeKind = 'diagnostic' | 'failure';
+type StoredNotice = { readonly kind: NoticeKind; readonly notice: FieldEventNotice };
 
 /** A response reduced to what the editor applies. */
 export type AppliedFieldEvent = {
@@ -71,7 +74,7 @@ export type FieldEvents = {
   dismissDialog: () => void;
   notices: readonly FieldEventNotice[];
   dismissNotice: (id: number) => void;
-  /** Resolves once every request queued so far has settled. It never rejects, so it never blocks a save. */
+  /** Resolves when the originating session's queue is empty or the session ends. It never rejects. */
   drain: () => Promise<void>;
 };
 
@@ -102,7 +105,7 @@ const CLICK_RULES: Readonly<Partial<Record<FieldType, ClickRule>>> = {
 };
 
 const NO_DIALOGS: readonly FieldEventDialog[] = [];
-const NO_NOTICES: readonly FieldEventNotice[] = [];
+const NO_NOTICES: readonly StoredNotice[] = [];
 
 /**
  * Whether a field raises field events: a data field that is not read-only. A read-only control is disabled, as in
@@ -120,31 +123,15 @@ function pageNameOf(definition: FormDefinition, field: FieldDef): string {
   return definition.pages.find((page) => page.pageId === field.pageId)?.name ?? '';
 }
 
-// A copy of a field that validateField judges by its JSON type alone, so the interpreter sees what the user typed (an
-// out-of-range number is still sent as a number) and the request passes the server's type-only shape check. A
-// read-only field is unchecked by validateField, so the copy is not read-only. validateField's membership check
-// rejects every value of a field without an option list, so a legal-values copy is judged as text, whose type check is
-// the same string check, and an option copy keeps its options.
-function typeOnly(field: FieldDef): FieldDef {
-  return {
-    ...field,
-    fieldType: field.fieldType === 'legalValues' ? 'text' : field.fieldType,
-    validation: { required: false, readOnly: false, maxLength: null, lower: null, upper: null, pattern: null },
-    options: field.fieldType === 'option' ? field.options : null,
-  };
-}
-
-// Legacy CloseFieldHandler runs After only when IsValidData accepts the control: its type, range, pattern and list
-// checks. Required is not among them; legacy checks it when the record is left, so an empty field still raises After.
+// FieldAfter fires only when the blurred field passes client validation, including its required check.
 function passesFieldChecks(definition: FormDefinition, field: FieldDef, draft: FieldDraft): boolean {
-  const optional: FieldDef = { ...field, validation: { ...field.validation, required: false } };
-  return validateField(optional, pageNameOf(definition, field), draft).ok;
+  return validateField(field, pageNameOf(definition, field), draft).ok;
 }
 
 /**
  * The request for one event. `values` holds every data field of the definition, read-only ones included, keyed by
- * stored name: the complete current record. Each draft is sent as its JSON scalar; an empty draft, or one whose type
- * does not fit its field, is sent as null.
+ * stored name: the complete current record. Drafts are coerced to JSON scalars, not checked against the current
+ * option lists or other validation rules.
  */
 export function buildFieldEventRequest(
   definition: FormDefinition,
@@ -153,10 +140,10 @@ export function buildFieldEventRequest(
   drafts: Readonly<Record<string, FieldDraft>>,
 ): FieldEventRequest {
   const values = Object.fromEntries(
-    dataFieldsOf(definition).map(({ field: dataField, pageName }): [string, Scalar] => {
-      const check = validateField(typeOnly(dataField), pageName, draftIn(drafts, dataField.name));
-      return [dataField.name, check.ok ? check.value : null];
-    }),
+    dataFieldsOf(definition).map(({ field: dataField }): [string, Scalar] => [
+      dataField.name,
+      coerceFieldDraft(dataField, draftIn(drafts, dataField.name)),
+    ]),
   );
 
   return { event, fieldName: field.name, values };
@@ -225,15 +212,36 @@ function hasChanges(patch: FieldEventPatch): boolean {
   return Object.keys(patch.values ?? {}).length > 0 || Object.keys(patch.fieldStates ?? {}).length > 0;
 }
 
-// One editor session's queue. Its object identity is the session: a job whose session object is no longer the
-// current one is never sent, and a response that arrives for it is discarded.
-type Session = { readonly id: number; tail: Promise<void>; pending: number };
+// Leave time for the API's default 30-second database command timeout to return its own error.
+const FIELD_EVENT_TIMEOUT_MS = 35_000;
+const FIELD_EVENT_TIMEOUT = new Error('Check code did not respond in time.');
+const MAX_PENDING_FIELD_EVENTS = 16;
+const MAX_FIELD_EVENT_FAILURE_NOTICES = 5;
+const FIELD_EVENTS_SKIPPED = 'Some check code events were skipped because too many were waiting.';
 
-// The session of no editor: before the first commit and after the editor unmounts. loadSeq is never negative.
-const DETACHED_SESSION_ID = -1;
+async function runFieldEventWithDeadline(
+  viewId: number,
+  request: FieldEventRequest,
+  controller: AbortController,
+): Promise<FieldEventResponse> {
+  const { signal } = controller;
+  const timer = setTimeout(() => controller.abort(FIELD_EVENT_TIMEOUT), FIELD_EVENT_TIMEOUT_MS);
+  try {
+    // Settle on abort even if the transport never settles (including while reading the response body).
+    return await new Promise<FieldEventResponse>((resolve, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      void api.runFieldEvent(viewId, request, { signal }).then(resolve, reject);
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
-function createSession(id: number): Session {
-  return { id, tail: Promise.resolve(), pending: 0 };
+// Object identity distinguishes queues, including when the same loadSeq becomes active again.
+type Session = { tail: Promise<void>; pending: number; inFlight: AbortController | null };
+
+function createSession(): Session {
+  return { tail: Promise.resolve(), pending: 0, inFlight: null };
 }
 
 /**
@@ -244,13 +252,18 @@ function createSession(id: number): Session {
  * control's post-click value. Nothing fires while `active` is false, so a deleted record and a record being loaded
  * raise no events.
  *
- * One request is in flight at a time per session. Each request is built when it is sent, from the drafts left by every
- * earlier response, and each response's effects go to `patchFields`, its dialogs to `dialogs` and its error
- * diagnostics to `notices`. A failed call adds a notice and changes nothing else. A new `sessionId` ends the session:
- * its queued requests are never sent, its late responses are discarded, and its dialogs and notices are cleared.
+ * One request is in flight at a time, with a 35-second deadline measured from send time. Each request uses the drafts
+ * left by earlier responses; effects, dialogs and diagnostics are applied in order. Failure adds a notice without
+ * changing drafts or field states. At most 16 events may be pending, including the in-flight request. Extras are
+ * skipped with a notice. Identical messages coalesce. Only the five newest failure notices (failed calls, timeouts
+ * and skipped events) are kept; diagnostic notices stay until dismissed or the session ends.
+ *
+ * A new `sessionId`, form change, inactivity or unmount ends the queue: the in-flight request is aborted silently,
+ * jobs still waiting are never sent, and late effects and failures are ignored. Dialogs and notices do not carry over.
  */
 export function useFieldEvents(options: UseFieldEventsOptions): FieldEvents {
-  const { sessionId } = options;
+  const { active, sessionId } = options;
+  const { viewId } = options.definition;
 
   // Read by jobs when they run, not when they are queued. Assigning them on every render is idempotent.
   const definitionRef = useRef(options.definition);
@@ -262,44 +275,81 @@ export function useFieldEvents(options: UseFieldEventsOptions): FieldEvents {
   activeRef.current = options.active;
   patchFieldsRef.current = options.patchFields;
 
-  const sessionRef = useRef(createSession(DETACHED_SESSION_ID));
+  const sessionRef = useRef<Session | null>(null);
   const noticeSeqRef = useRef(0);
   const [pending, setPending] = useState(0);
   const [dialogs, setDialogs] = useState(NO_DIALOGS);
-  const [notices, setNotices] = useState(NO_NOTICES);
+  const [storedNotices, setStoredNotices] = useState(NO_NOTICES);
+  const notices = useMemo(() => storedNotices.map(({ notice }) => notice), [storedNotices]);
 
   useLayoutEffect(() => {
-    sessionRef.current = createSession(sessionId);
+    const session = active ? createSession() : null;
+    sessionRef.current = session;
     setPending(0);
     setDialogs((current) => (current.length === 0 ? current : NO_DIALOGS));
-    setNotices((current) => (current.length === 0 ? current : NO_NOTICES));
+    setStoredNotices((current) => (current.length === 0 ? current : NO_NOTICES));
 
     return () => {
-      sessionRef.current = createSession(DETACHED_SESSION_ID);
+      sessionRef.current = null;
+      session?.inFlight?.abort();
     };
-  }, [sessionId]);
+  }, [active, sessionId, viewId]);
 
-  const addNotices = useCallback((messages: readonly string[]): void => {
+  const addNotices = useCallback((kind: NoticeKind, messages: readonly string[]): void => {
     if (messages.length === 0) {
       return;
     }
 
     // The ids are taken here, outside the state updater, which React may call twice.
-    const added = messages.map((message): FieldEventNotice => {
+    const added = messages.map((message): StoredNotice => {
       noticeSeqRef.current += 1;
-      return { id: noticeSeqRef.current, message };
+      return { kind, notice: { id: noticeSeqRef.current, message } };
     });
-    setNotices((current) => [...current, ...added]);
+    setStoredNotices((current) => {
+      const shown = new Set(current.map(({ notice }) => notice.message));
+      const fresh = added.filter(({ notice }) => {
+        if (shown.has(notice.message)) {
+          return false;
+        }
+        shown.add(notice.message);
+        return true;
+      });
+      if (fresh.length === 0) {
+        return current;
+      }
+
+      const combined = [...current, ...fresh];
+      if (kind === 'diagnostic') {
+        return combined;
+      }
+
+      const failures = combined.filter((entry) => entry.kind === 'failure').length;
+      let toEvict = failures - MAX_FIELD_EVENT_FAILURE_NOTICES;
+      return toEvict <= 0
+        ? combined
+        : combined.filter((entry) => {
+            if (entry.kind === 'diagnostic' || toEvict === 0) {
+              return true;
+            }
+            toEvict -= 1;
+            return false;
+          });
+    });
   }, []);
 
   const enqueue = useCallback(
     (event: FieldEventName, field: FieldDef, clickDraft?: FieldDraft): void => {
-      if (!activeRef.current || !isEventField(field)) {
+      const session = sessionRef.current;
+      if (session === null || !activeRef.current || !isEventField(field)) {
         return;
       }
 
-      const session = sessionRef.current;
-      const isCurrent = (): boolean => session === sessionRef.current;
+      if (session.pending >= MAX_PENDING_FIELD_EVENTS) {
+        addNotices('failure', [FIELD_EVENTS_SKIPPED]);
+        return;
+      }
+
+      const isCurrent = (): boolean => session === sessionRef.current && activeRef.current;
 
       // Set inside the DOM event handler, so the editor shows busy before the request starts and can never show idle
       // while one is queued.
@@ -308,7 +358,7 @@ export function useFieldEvents(options: UseFieldEventsOptions): FieldEvents {
 
       const job = async (): Promise<void> => {
         // A record that became read-only or began loading while the job waited raises no event either.
-        if (!isCurrent() || !activeRef.current) {
+        if (!isCurrent()) {
           return;
         }
 
@@ -316,7 +366,11 @@ export function useFieldEvents(options: UseFieldEventsOptions): FieldEvents {
         const drafts =
           clickDraft === undefined ? draftsRef.current : { ...draftsRef.current, [field.name]: clickDraft };
         const request = buildFieldEventRequest(definition, event, field, drafts);
-        const response = await api.runFieldEvent(definition.viewId, request);
+        const controller = new AbortController();
+        session.inFlight = controller;
+        const response = await runFieldEventWithDeadline(definition.viewId, request, controller).finally(() => {
+          session.inFlight = null;
+        });
         if (!isCurrent()) {
           return;
         }
@@ -332,14 +386,15 @@ export function useFieldEvents(options: UseFieldEventsOptions): FieldEvents {
           setDialogs((current) => [...current, ...applied.dialogs]);
         }
 
-        addNotices(applied.notices);
+        addNotices('diagnostic', applied.notices);
       };
 
       session.tail = session.tail
         .then(job)
         .catch((error: unknown) => {
           if (isCurrent()) {
-            addNotices([fieldEventFailureNotice(error)]);
+            const message = error === FIELD_EVENT_TIMEOUT ? FIELD_EVENT_TIMEOUT.message : fieldEventFailureNotice(error);
+            addNotices('failure', [message]);
           }
         })
         .finally(() => {
@@ -348,7 +403,7 @@ export function useFieldEvents(options: UseFieldEventsOptions): FieldEvents {
             setPending(session.pending);
           }
         })
-        // The tail is what drain() hands out, so it must never reject.
+        // The drain must settle even if a queue job fails unexpectedly.
         .catch(() => undefined);
     },
     [addNotices],
@@ -389,12 +444,21 @@ export function useFieldEvents(options: UseFieldEventsOptions): FieldEvents {
   }, []);
 
   const dismissNotice = useCallback((id: number): void => {
-    setNotices((current) =>
-      current.some((notice) => notice.id === id) ? current.filter((notice) => notice.id !== id) : current,
+    setStoredNotices((current) =>
+      current.some(({ notice }) => notice.id === id) ? current.filter(({ notice }) => notice.id !== id) : current,
     );
   }, []);
 
-  const drain = useCallback((): Promise<void> => sessionRef.current.tail, []);
+  const drain = useCallback(async (): Promise<void> => {
+    const session = sessionRef.current;
+    while (session !== null && session === sessionRef.current) {
+      const tail = session.tail;
+      await tail;
+      if (tail === session.tail) {
+        return;
+      }
+    }
+  }, []);
 
   return {
     onFieldFocus,

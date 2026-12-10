@@ -72,28 +72,26 @@ export function FormWorkspace({ form, initialPosition, onClose }: FormWorkspaceP
   const [retrying, setRetrying] = useState(false);
 
   useEffect(() => {
-    // StrictMode runs effects twice in development, and a retry can overlap a slow earlier request: only the
-    // response of the effect still mounted may change the screen.
-    let cancelled = false;
-    void api.getForm(viewId).then(
+    // Cleanup aborts the earlier request on a StrictMode re-run, a form change, or a retry.
+    const controller = new AbortController();
+    const { signal } = controller;
+    void api.getForm(viewId, { signal }).then(
       (definition) => {
-        if (cancelled) {
+        if (signal.aborted) {
           return;
         }
         setResult({ viewId, kind: 'loaded', definition });
         setRetrying(false);
       },
       (caught: unknown) => {
-        if (cancelled) {
+        if (signal.aborted) {
           return;
         }
         setResult({ viewId, kind: 'failed', failure: describeLoadFailure(caught) });
         setRetrying(false);
       },
     );
-    return () => {
-      cancelled = true;
-    };
+    return () => controller.abort();
   }, [viewId, attempt]);
 
   const current = result !== null && result.viewId === viewId ? result : null;

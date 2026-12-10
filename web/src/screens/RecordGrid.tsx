@@ -89,8 +89,7 @@ export function RecordGrid({ definition, includeDeleted, onIncludeDeletedChange,
   const [query, setQuery] = useState<ListQuery>({ q: '', page: 1 });
   const [retries, setRetries] = useState(0);
   const [loaded, setLoaded] = useState<Loaded | null>(null);
-  // Wrapped, so a thrown function value is never taken for a state updater.
-  const [failure, setFailure] = useState<{ error: unknown } | null>(null);
+  const [failure, setFailure] = useState<{ viewId: number; query: ListQuery; includeDeleted: boolean; error: unknown } | null>(null);
   const [loading, setLoading] = useState(true);
   const debounce = useRef<number | null>(null);
 
@@ -107,16 +106,16 @@ export function RecordGrid({ definition, includeDeleted, onIncludeDeletedChange,
   }, [definition]);
 
   useEffect(() => {
-    // Cleared by the next request and on unmount, so a slower earlier response never replaces a later one.
-    let cancelled = false;
+    const controller = new AbortController();
+    const { signal } = controller;
     setLoading(true);
     const { q, page } = query;
     // A blank q applies no filter and is not sent; any other q is sent as typed, untrimmed.
     void api
-      .listRecords(viewId, { q: q.trim() === '' ? undefined : q, includeDeleted, page, pageSize: PAGE_SIZE })
+      .listRecords(viewId, { q: q.trim() === '' ? undefined : q, includeDeleted, page, pageSize: PAGE_SIZE }, { signal })
       .then(
         (response) => {
-          if (cancelled) {
+          if (signal.aborted) {
             return;
           }
           setLoaded({ viewId, q, includeDeleted, response });
@@ -124,17 +123,14 @@ export function RecordGrid({ definition, includeDeleted, onIncludeDeletedChange,
           setLoading(false);
         },
         (error: unknown) => {
-          if (cancelled) {
+          if (signal.aborted) {
             return;
           }
-          // The rows of the last success stay on screen beside the error.
-          setFailure({ error });
+          setFailure({ viewId, query, includeDeleted, error });
           setLoading(false);
         },
       );
-    return () => {
-      cancelled = true;
-    };
+    return () => controller.abort();
   }, [viewId, query, includeDeleted, retries]);
 
   useEffect(
@@ -179,16 +175,17 @@ export function RecordGrid({ definition, includeDeleted, onIncludeDeletedChange,
     setRetries((count) => count + 1);
   };
 
-  const shown = loaded !== null && loaded.viewId === viewId ? loaded : null;
+  const shown = loaded !== null && loaded.viewId === viewId && loaded.includeDeleted === includeDeleted ? loaded : null;
   const response = shown === null ? null : shown.response;
   const items = response === null ? [] : response.items;
   const pageCount = response === null ? 1 : Math.max(1, Math.ceil(response.total / Math.max(1, response.pageSize)));
-  const failureView = failure === null ? null : describeFailure(failure.error);
+  const failureView = failure !== null && failure.viewId === viewId && failure.includeDeleted === includeDeleted
+    && failure.query === query ? describeFailure(failure.error) : null;
   const queryMessages = failureView?.kind === 'query' ? failureView.messages : [];
   const queryErrorIds = queryMessages.map((_, index) => `${queryErrorId}-${String(index)}`);
-  // A row's place in an unfiltered page is its ordinal in the set that page was read from. Under a q filter,
-  // or for rows read from the other set while the toggle's reload is pending, the session locates it instead.
-  const ordinalsKnown = shown !== null && shown.q.trim() === '' && shown.includeDeleted === includeDeleted;
+  const pending = loading || (shown === null && failureView === null);
+  // Only an unfiltered page in the selected set supplies an ordinal; under a q filter the session locates it.
+  const ordinalsKnown = shown !== null && shown.q.trim() === '';
 
   const candidateFor = (index: number): number | null =>
     response !== null && ordinalsKnown ? (response.page - 1) * response.pageSize + index + 1 : null;
@@ -221,11 +218,13 @@ export function RecordGrid({ definition, includeDeleted, onIncludeDeletedChange,
           aria-invalid={queryMessages.length > 0 ? 'true' : undefined}
           aria-describedby={queryErrorIds.length > 0 ? queryErrorIds.join(' ') : undefined}
         />
-        {queryMessages.map((message, index) => (
-          <p key={queryErrorIds[index]} id={queryErrorIds[index]} className="field-error">
-            {message}
-          </p>
-        ))}
+        <div aria-live="polite" aria-atomic="true">
+          {queryMessages.map((message, index) => (
+            <p key={queryErrorIds[index]} id={queryErrorIds[index]} className="field-error">
+              {message}
+            </p>
+          ))}
+        </div>
       </form>
       <label>
         <input type="checkbox" checked={includeDeleted} onChange={changeIncludeDeleted} /> Show deleted records
@@ -234,9 +233,9 @@ export function RecordGrid({ definition, includeDeleted, onIncludeDeletedChange,
         <ConnectionBanner detail={failureView.detail} onRetry={retry} busy={loading} />
       ) : null}
       {failureView?.kind === 'notice' ? <Notice tone="error" message={failureView.message} /> : null}
-      {loading ? <p role="status">Loading records…</p> : null}
+      {pending ? <p role="status">Loading records…</p> : null}
       <div className="table-scroll">
-        <table className="record-grid" aria-busy={loading}>
+        <table className="record-grid" aria-busy={pending}>
           <caption className="visually-hidden">{`${definition.name} records`}</caption>
           <thead>
             <tr>

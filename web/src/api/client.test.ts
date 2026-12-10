@@ -1,7 +1,7 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
 import type { Mock } from 'vitest';
 import { ApiError, api, configureApi, createApi, isUncertainSave, resetApi } from './client';
-import type { Api, FetchLike } from './client';
+import type { Api, FetchLike, RequestOptions } from './client';
 import type {
   CountResponse,
   FieldEventRequest,
@@ -963,6 +963,93 @@ describe('unexpected responses', () => {
     expect(stub).toHaveBeenCalledTimes(1);
   });
 
+  const wrongShapes: { name: string; call: (target: Api) => Promise<unknown>; body: unknown; status?: number }[] = [
+    { name: 'listForms with an invalid summary', call: (target) => target.listForms(), body: [{ ...forms[0], pageCount: '1' }] },
+    { name: 'getForm without a permission', call: (target) => target.getForm(2), body: { ...form, canInsert: undefined } },
+    {
+      name: 'getForm with an invalid nested field', call: (target) => target.getForm(2),
+      body: { ...form, pages: [{ ...form.pages[0], fields: [{ ...form.pages[0].fields[0], validation: null }] }] },
+    },
+    {
+      name: 'listRecords with an invalid row', call: (target) => target.listRecords(1),
+      body: { ...list, items: [{ ...list.items[0], values: [] }] },
+    },
+    { name: 'countRecords with a string count', call: (target) => target.countRecords(1, true), body: { count: '359' } },
+    {
+      name: 'countRecords with a count below int32', call: (target) => target.countRecords(1, true),
+      body: { count: -2_147_483_649 },
+    },
+    {
+      name: 'getRecordAt without a position', call: (target) => target.getRecordAt(1, 1, true),
+      body: { ...record, position: undefined },
+    },
+    {
+      name: 'getRecord with a non-scalar own value', call: (target) => target.getRecord(1, RECORD_ID),
+      body: { ...record, values: { Name: {} } },
+    },
+    { name: 'createRecord with {}', call: (target) => target.createRecord(1, saveBody), body: {}, status: 201 },
+    {
+      name: 'createRecord without values', call: (target) => target.createRecord(1, saveBody),
+      body: { ...record, values: undefined }, status: 201,
+    },
+    {
+      name: 'createRecord with a wrong recStatus', call: (target) => target.createRecord(1, saveBody),
+      body: { ...record, recStatus: 2 }, status: 201,
+    },
+    {
+      name: 'updateRecord with an invalid id', call: (target) => target.updateRecord(1, RECORD_ID, saveBody),
+      body: { ...record, globalRecordId: 12 },
+    },
+    {
+      name: 'searchRecords with an invalid result', call: (target) => target.searchRecords(1, searchBody),
+      body: { ...searchResponse, items: list.items },
+    },
+    {
+      name: 'runFieldEvent with an invalid enabled list', call: (target) => target.runFieldEvent(1, fieldEventBody),
+      body: { ...fieldEventResponse, enabled: [1] },
+    },
+    {
+      name: 'runFieldEvent with a non-scalar assignment', call: (target) => target.runFieldEvent(1, fieldEventBody),
+      body: { ...fieldEventResponse, assigned: { Age: [] } },
+    },
+    {
+      name: 'runFieldEvent with an invalid dialog', call: (target) => target.runFieldEvent(1, fieldEventBody),
+      body: { ...fieldEventResponse, dialogs: [{ message: 'Look.', title: false }] },
+    },
+    {
+      name: 'runFieldEvent with invalid diagnostic severity', call: (target) => target.runFieldEvent(1, fieldEventBody),
+      body: { ...fieldEventResponse, diagnostics: [{ ...form.unsupportedCheckCode[0], severity: 'fatal' }] },
+    },
+    { name: 'health with an invalid status', call: (target) => target.health(), body: { status: 'unknown' } },
+  ];
+
+  it.each(wrongShapes)('maps valid JSON of the wrong shape from $name to unexpected_response', async ({ call, body, status = 200 }) => {
+    stub.mockResolvedValueOnce(json(status, body));
+
+    const error = await failureOf(call(client));
+
+    expect(error).toMatchObject({ status, code: 'unexpected_response', network: false });
+    if (status === 201) {
+      expect(isUncertainSave(error)).toBe(true);
+    }
+  });
+
+  it.each([
+    { name: 'a blank id', fields: { globalRecordId: '' } },
+    { name: 'a whitespace-only id', fields: { globalRecordId: ' \t\n' } },
+    { name: 'a fractional unique key', fields: { uniqueKey: 12.5 } },
+    { name: 'a fractional position', fields: { position: 12.5 } },
+    { name: 'a count above int32', fields: { count: 2_147_483_648 } },
+  ])('treats a 201 create with $name as uncertain', async ({ fields }) => {
+    stub.mockResolvedValueOnce(json(201, { ...record, ...fields }));
+
+    const error = await failureOf(client.createRecord(1, saveBody));
+
+    expect(error).toMatchObject({ status: 201, code: 'unexpected_response', network: false });
+    expect(isUncertainSave(error)).toBe(true);
+    expect(stub).toHaveBeenCalledTimes(1);
+  });
+
   it('keeps the parse failure as the cause of an unreadable success', async () => {
     stub.mockResolvedValueOnce(text(200, 'not json', 'application/json'));
 
@@ -1001,6 +1088,42 @@ describe('unexpected responses', () => {
     const error = await failureOf(client.health());
 
     expectApiError(error, { status, code, detail, errors: null, network: false, saveOutcomeUnknown: false });
+  });
+});
+
+describe('read cancellation', () => {
+  const reads: { name: keyof Api; call: (options: RequestOptions) => Promise<unknown> }[] = [
+    { name: 'listForms', call: (options) => api.listForms(options) },
+    { name: 'getForm', call: (options) => api.getForm(1, options) },
+    { name: 'listRecords', call: (options) => api.listRecords(1, undefined, options) },
+    { name: 'countRecords', call: (options) => api.countRecords(1, true, options) },
+    { name: 'getRecordAt', call: (options) => api.getRecordAt(1, 1, true, options) },
+    { name: 'getRecord', call: (options) => api.getRecord(1, RECORD_ID, options) },
+    { name: 'searchRecords', call: (options) => api.searchRecords(1, searchBody, options) },
+    { name: 'runFieldEvent', call: (options) => api.runFieldEvent(1, fieldEventBody, options) },
+    { name: 'health', call: (options) => api.health(options) },
+  ];
+
+  it.each(reads)('$name forwards cancellation through the shared API to a pending fetch', async ({ call }) => {
+    configureApi({ baseUrl: BASE, fetch: stub });
+    stub.mockImplementationOnce(({ signal }) => new Promise((_, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    }));
+    const controller = new AbortController();
+    const rejected = failureOf(call({ signal: controller.signal }));
+    const sent = stub.mock.lastCall?.[0];
+    expect(sent?.signal.aborted).toBe(false);
+
+    controller.abort();
+
+    expect(sent?.signal.aborted).toBe(true);
+    expect(await rejected).toMatchObject({ status: 0, code: 'network_error', network: true });
+  });
+
+  it('does not offer cancellation options on writes', () => {
+    expectTypeOf<Parameters<Api['createRecord']>>().toEqualTypeOf<[number, SaveRequest]>();
+    expectTypeOf<Parameters<Api['updateRecord']>>().toEqualTypeOf<[number, string, SaveRequest]>();
+    expectTypeOf<Parameters<Api['deleteRecord']>>().toEqualTypeOf<[number, string]>();
   });
 });
 

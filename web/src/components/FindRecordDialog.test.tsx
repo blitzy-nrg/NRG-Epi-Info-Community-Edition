@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { FindRecordDialog } from './FindRecordDialog';
 import { configureApi, resetApi } from '../api/client';
 import type { FetchLike } from '../api/client';
-import type { FieldDef, FormDefinition, SearchResponse, SearchResult } from '../api/contract';
+import type { FieldDef, FormDefinition, ListResponse, SearchResponse, SearchResult } from '../api/contract';
+import { RecordGrid } from '../screens/RecordGrid';
 import { FindMessages } from '../validation/messages';
 
 // Node's Request, which openapi-fetch builds every call on, rejects relative URLs, so the client under test
@@ -329,6 +330,69 @@ describe('FindRecordDialog', () => {
     expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
   });
 
+  function pendingUntilAborted({ signal }: Request): Promise<Response> {
+    return new Promise((_, reject) => {
+      signal.throwIfAborted();
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    });
+  }
+
+  it.each(['rejects', 'returns a late response'] as const)(
+    'aborts a superseded search without changing the replacement when the old transport %s',
+    async (outcome) => {
+      let release = (): void => { throw new Error('The replacement search was not held.'); };
+      const hold = new Promise<void>((resolve) => { release = resolve; });
+      const lateResponse: FetchLike = ({ signal }) => new Promise((resolve) => {
+        signal.addEventListener('abort', () => {
+          resolve(new Response(JSON.stringify(NO_MATCHES), { headers: { 'Content-Type': 'application/json' } }));
+        }, { once: true });
+      });
+      const transport = vi.fn<FetchLike>()
+        .mockImplementationOnce(outcome === 'rejects' ? pendingUntilAborted : lateResponse)
+        .mockImplementationOnce(async (request) => {
+          await hold;
+          return stub(request);
+        });
+      configureApi({ baseUrl: BASE, fetch: transport });
+      replies.push(ok(NO_MATCHES));
+      renderDialog();
+      addCriterion('Surname');
+
+      const search = screen.getByRole('button', { name: 'Search' });
+      // Both clicks arrive before React commits the disabled state.
+      await act(async () => {
+        search.click();
+        search.click();
+      });
+
+      expect(transport.mock.calls.map(([request]) => [request.url, request.method, request.signal.aborted])).toEqual([
+        [SEARCH_URL, 'POST', true],
+        [SEARCH_URL, 'POST', false],
+      ]);
+      expect(screen.queryByRole('alert')).toBeNull();
+      expect(screen.queryByText('No records match.')).toBeNull();
+      expect(search).toHaveProperty('disabled', true);
+
+      release();
+      await screen.findByText('No records match.');
+      expect(search).toHaveProperty('disabled', false);
+    },
+  );
+
+  it('aborts an in-flight search when the dialog unmounts', async () => {
+    const transport = vi.fn<FetchLike>(pendingUntilAborted);
+    configureApi({ baseUrl: BASE, fetch: transport });
+    renderDialog();
+    addCriterion('Surname');
+    clickSearch();
+
+    const request = transport.mock.calls[0]?.[0];
+    expect(request?.signal.aborted).toBe(false);
+
+    await act(async () => { cleanup(); });
+    expect(request?.signal.aborted).toBe(true);
+  });
+
   it('reports no match', async () => {
     replies.push(ok(NO_MATCHES));
     renderDialog();
@@ -390,5 +454,150 @@ describe('FindRecordDialog', () => {
 
     expect(onOpen).toHaveBeenCalledTimes(1);
     expect(onOpen).toHaveBeenCalledWith(result);
+  });
+});
+
+describe('RecordGrid', () => {
+  function respond(status: number, body: unknown): Response {
+    return new Response(JSON.stringify(body), {
+      status,
+      headers: { 'Content-Type': status === 200 ? 'application/json' : 'application/problem+json' },
+    });
+  }
+
+  function page(surname: string, recStatus: 0 | 1): Response {
+    const body: ListResponse = {
+      items: [{ globalRecordId: surname, uniqueKey: 1, recStatus, values: { Surname: surname } }],
+      total: 51,
+      page: 1,
+      pageSize: 50,
+    };
+    return respond(200, body);
+  }
+
+  function heldResponse() {
+    let finish: (response: Response) => void = () => { throw new Error('Request not held.'); };
+    const promise = new Promise<Response>((resolve) => { finish = resolve; });
+    return { promise, finish };
+  }
+
+  function renderGrid(includeDeleted = false) {
+    const props = { definition, onIncludeDeletedChange: vi.fn(), onOpen: vi.fn() };
+    const result = render(<RecordGrid {...props} includeDeleted={includeDeleted} />);
+    return {
+      ...result,
+      ...props,
+      selectDeleted(value: boolean) {
+        result.rerender(<RecordGrid {...props} includeDeleted={value} />);
+      },
+    };
+  }
+
+  it.each([
+    { outcome: 'succeeds', reply: () => page('Active', 1) },
+    {
+      outcome: 'fails',
+      reply: () => respond(503, { code: 'database_unavailable', detail: 'The database is unavailable.' }),
+    },
+  ])('hides all-record rows and disables paging while unchecking reloads and when it $outcome', async ({ outcome, reply }) => {
+    const refresh = heldResponse();
+    const transport = vi.fn<FetchLike>()
+      .mockResolvedValueOnce(page('Deleted surname', 0))
+      .mockReturnValueOnce(refresh.promise);
+    configureApi({ baseUrl: BASE, fetch: transport });
+    const grid = renderGrid(true);
+
+    await screen.findByText('Deleted surname');
+    expect(screen.getByRole('button', { name: 'Open' })).not.toBeNull();
+    expect(screen.getByRole('button', { name: 'Next page' })).toHaveProperty('disabled', false);
+
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Show deleted records' }));
+    expect(grid.onIncludeDeletedChange).toHaveBeenCalledWith(false);
+    grid.selectDeleted(false);
+
+    expect(screen.getByRole('status').textContent).toBe('Loading records…');
+    expect(screen.queryByText('Deleted surname')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Open' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Next page' })).toHaveProperty('disabled', true);
+    const request = transport.mock.calls[1]?.[0];
+    expect(request && new URL(request.url).searchParams.get('includeDeleted')).toBe('false');
+
+    refresh.finish(reply());
+
+    if (outcome === 'fails') {
+      await screen.findByText('The database is unavailable.');
+      expect(screen.queryByRole('button', { name: 'Open' })).toBeNull();
+      expect(screen.getByRole('button', { name: 'Next page' })).toHaveProperty('disabled', true);
+    } else {
+      await screen.findByText('Active');
+      fireEvent.click(screen.getByRole('button', { name: 'Open' }));
+      expect(grid.onOpen).toHaveBeenCalledWith('Active', 1);
+    }
+    expect(screen.queryByText('Deleted surname')).toBeNull();
+  });
+
+  it('aborts superseded and unmounted list fetches without showing a connection error', async () => {
+    const transport = vi.fn<FetchLike>(({ signal }) => new Promise((_, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    }));
+    configureApi({ baseUrl: BASE, fetch: transport });
+    const grid = renderGrid();
+    const search = screen.getByRole('searchbox', { name: 'Search records' });
+    const form = screen.getByRole('search');
+    const first = transport.mock.calls[0]?.[0];
+    expect(first?.signal.aborted).toBe(false);
+
+    fireEvent.change(search, { target: { value: 'Different' } });
+    await act(async () => { fireEvent.submit(form); });
+
+    expect(first?.signal.aborted).toBe(true);
+    expect(screen.queryByText(NETWORK_DETAIL)).toBeNull();
+    const second = transport.mock.calls[1]?.[0];
+    expect(second && new URL(second.url).searchParams.get('q')).toBe('Different');
+    expect(second?.signal.aborted).toBe(false);
+
+    grid.unmount();
+
+    expect(second?.signal.aborted).toBe(true);
+  });
+
+  it('announces the q error without moving focus and clears it as a different query starts', async () => {
+    const refresh = heldResponse();
+    const message = 'The search text is too long.';
+    configureApi({
+      baseUrl: BASE,
+      fetch: vi.fn<FetchLike>()
+        .mockResolvedValueOnce(page('Initial', 1))
+        .mockResolvedValueOnce(respond(400, { code: 'bad_request', detail: message, errors: { q: [message] } }))
+        .mockReturnValueOnce(refresh.promise),
+    });
+    const { onOpen } = renderGrid();
+    await screen.findByText('Initial');
+    const form = screen.getByRole('search');
+    const search = screen.getByRole('searchbox', { name: 'Search records' });
+    const region = form.querySelector('[aria-live="polite"]');
+    expect(region?.textContent).toBe('');
+    search.focus();
+    fireEvent.change(search, { target: { value: 'x'.repeat(4001) } });
+    fireEvent.submit(form);
+
+    const error = await screen.findByText(message);
+    expect(error.closest('[aria-live="polite"]')).toBe(region);
+    expect(search.getAttribute('aria-describedby')).toBe(error.id);
+    expect(search.getAttribute('aria-invalid')).toBe('true');
+    expect(document.activeElement).toBe(search);
+
+    fireEvent.change(search, { target: { value: 'Filtered' } });
+    fireEvent.submit(form);
+
+    expect(region?.textContent).toBe('');
+    expect(form.querySelector('[aria-live="polite"]')).toBe(region);
+    expect(search.hasAttribute('aria-describedby')).toBe(false);
+    expect(search.hasAttribute('aria-invalid')).toBe(false);
+
+    refresh.finish(page('Filtered', 1));
+    await screen.findByText('Filtered');
+    fireEvent.click(screen.getByRole('button', { name: 'Open' }));
+    expect(onOpen).toHaveBeenCalledWith('Filtered', null);
   });
 });

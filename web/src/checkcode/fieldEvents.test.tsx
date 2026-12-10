@@ -100,6 +100,10 @@ function emptyResponse(): FieldEventResponse {
   return { enabled: [], disabled: [], cleared: [], assigned: {}, dialogs: [], diagnostics: [] };
 }
 
+function runtimeError(line: number, message: string): Diagnostic {
+  return { severity: 'error', form: 'Synthetic', line, command: 'ASSIGN', message };
+}
+
 /* ------------------------------------------------------------------ Stub transport */
 
 type Deferred<T> = { promise: Promise<T>; resolve: (value: T) => void; reject: (reason: unknown) => void };
@@ -114,7 +118,7 @@ function deferred<T>(): Deferred<T> {
   return { promise, resolve, reject };
 }
 
-type SentCall = { url: string; method: string; body: FieldEventRequest };
+type SentCall = { url: string; method: string; body: FieldEventRequest; signal: AbortSignal };
 
 /** A response to answer with, or the rejection fetch raises when no response arrives. */
 type Outcome = Response | Error;
@@ -126,7 +130,7 @@ let autoReply: (() => Response) | null = null;
 
 const stub: FetchLike = async (request) => {
   const body: unknown = JSON.parse(await request.text());
-  calls.push({ url: request.url, method: request.method, body: body as FieldEventRequest });
+  calls.push({ url: request.url, method: request.method, body: body as FieldEventRequest, signal: request.signal });
   if (autoReply !== null) {
     return autoReply();
   }
@@ -139,12 +143,12 @@ function ok(body: FieldEventResponse): Response {
   return new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } });
 }
 
-function internalError(): Response {
+function internalError(detail = 'An unexpected error occurred.'): Response {
   const body = {
     type: 'about:blank',
     title: 'Internal Server Error',
     status: 500,
-    detail: 'An unexpected error occurred.',
+    detail,
     code: 'internal_error',
   };
   return new Response(JSON.stringify(body), { status: 500, headers: { 'Content-Type': 'application/problem+json' } });
@@ -372,6 +376,20 @@ describe('buildFieldEventRequest', () => {
       },
     });
   });
+
+  it('preserves a stored unlisted option on another page when a different field raises an event', () => {
+    const option = {
+      ...field(1, { name: 'StoredOption', fieldType: 'option', options: [{ value: 0, label: 'Current' }] }),
+      pageId: 2,
+    };
+    const otherPage = { pageId: 2, name: 'Page 2', position: 2, fields: [option] };
+    const request = buildFieldEventRequest({ ...definition, pages: [PAGE, otherPage] }, 'FieldAfter', TRIGGER, {
+      Trigger: 'ready',
+      StoredOption: draftFromScalar(option, 7),
+    });
+
+    expect(request).toMatchObject({ fieldName: 'Trigger', values: { Trigger: 'ready', StoredOption: 7 } });
+  });
 });
 
 describe('isEventField', () => {
@@ -491,6 +509,29 @@ describe('useFieldEvents', () => {
     expect(input('Amount').value).toBe('5');
   });
 
+  it('bounds the pending queue, coalesces overflow notices and sends accepted jobs in order', async () => {
+    renderHarness();
+    const accepted = Array.from({ length: 16 }, (_, index) => (index % 2 === 0 ? 'Trigger' : 'Target'));
+    fireEvent.focus(input(accepted[0]));
+    await waitForCalls(1);
+
+    for (const field of [...accepted.slice(1), 'Amount', 'Amount']) {
+      fireEvent.focus(input(field));
+    }
+    expect(calls).toHaveLength(1);
+    expect(queueState()).toBe('busy');
+    expect(screen.getAllByText('Some check code events were skipped because too many were waiting.')).toHaveLength(1);
+
+    autoReply = () => ok(emptyResponse());
+    await settle(0, ok(emptyResponse()));
+    expect(sentRequests().map(({ fieldName }) => fieldName)).toEqual(accepted);
+    expect(queueState()).toBe('idle');
+
+    fireEvent.focus(input('Amount'));
+    await settleQueue();
+    expect(sentRequests().map(({ fieldName }) => fieldName)).toEqual([...accepted, 'Amount']);
+  });
+
   it('discards a response that arrives after its editor session ended', async () => {
     const view = renderHarness();
 
@@ -529,7 +570,9 @@ describe('useFieldEvents', () => {
     const endedQueue = events().drain();
     view.rerender({ sessionId: 2 });
 
-    await settle(0, ok(emptyResponse()), endedQueue);
+    expect(calls[0].signal.aborted).toBe(true);
+    await act(async () => endedQueue);
+    await answer(0, ok(emptyResponse()));
 
     expect(calls).toHaveLength(1);
     expect(queueState()).toBe('idle');
@@ -544,10 +587,14 @@ describe('useFieldEvents', () => {
     autoReply = () => ok(emptyResponse());
     const queue = events().drain();
     view.rerender({ active: false });
+    expect(calls[0].signal.aborted).toBe(true);
+    await act(async () => queue);
+    expect(queueState()).toBe('idle');
 
-    await settle(0, ok(emptyResponse()), queue);
-
+    view.rerender({ active: true });
+    await answer(0, new TypeError('Aborted transport'));
     expect(calls).toHaveLength(1);
+    expect(screen.queryByRole('status')).toBeNull();
   });
 
   it('shows an error diagnostic as a notice and keeps the effects before it', async () => {
@@ -576,6 +623,106 @@ describe('useFieldEvents', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
     expect(screen.queryByRole('status')).toBeNull();
+  });
+
+  function expectNoticeMessages(messages: readonly string[]): void {
+    const notices = screen.getAllByRole('status');
+    expect(notices).toHaveLength(messages.length);
+    messages.forEach((message, index) => {
+      expect(within(notices[index]).getByText(message)).toBeTruthy();
+    });
+  }
+
+  it('shows all six distinct error diagnostics from one successful response in order', async () => {
+    renderHarness();
+    const diagnostics = Array.from({ length: 6 }, (_, index) => runtimeError(index + 1, `Unknown field ${index + 1}.`));
+    autoReply = () => ok({ ...emptyResponse(), diagnostics });
+
+    fireEvent.focus(input('Trigger'));
+    await settleQueue();
+
+    expect(calls).toHaveLength(1);
+    expectNoticeMessages(diagnostics.map(({ line, message }) => `Check code error (line ${line}): ${message}`));
+  });
+
+  it('evicts only the oldest failures and leaves interleaved diagnostics in place', async () => {
+    renderHarness();
+    const trigger = input('Trigger');
+    const outcomes = [
+      internalError('Failure 1.'),
+      ok({ ...emptyResponse(), diagnostics: [runtimeError(3, 'Unknown field X.')] }),
+      internalError('Failure 2.'),
+      internalError('Failure 3.'),
+      ok({ ...emptyResponse(), diagnostics: [runtimeError(9, 'Unknown field Y.')] }),
+      ...[4, 5, 6, 7].map((number) => internalError(`Failure ${number}.`)),
+    ];
+    for (const response of outcomes) {
+      autoReply = () => response;
+      fireEvent.focus(trigger);
+      await settleQueue();
+    }
+
+    expect(calls).toHaveLength(outcomes.length);
+    expectNoticeMessages([
+      'Check code error (line 3): Unknown field X.',
+      'Check code could not run: Failure 3.',
+      'Check code error (line 9): Unknown field Y.',
+      'Check code could not run: Failure 4.',
+      'Check code could not run: Failure 5.',
+      'Check code could not run: Failure 6.',
+      'Check code could not run: Failure 7.',
+    ]);
+  });
+
+  it('coalesces identical diagnostics in and across responses without merging different lines', async () => {
+    renderHarness();
+    const trigger = input('Trigger');
+    const error = runtimeError(3, 'Unknown field X.');
+    const diagnostics = [error, error, { ...error, line: 4 }];
+    autoReply = () => ok({ ...emptyResponse(), diagnostics });
+    const messages = ['Check code error (line 3): Unknown field X.', 'Check code error (line 4): Unknown field X.'];
+
+    fireEvent.focus(trigger);
+    await settleQueue();
+    expectNoticeMessages(messages);
+
+    fireEvent.focus(trigger);
+    await settleQueue();
+    expect(calls).toHaveLength(2);
+    expectNoticeMessages(messages);
+  });
+
+  it('coalesces a repeated failure until its notice is dismissed', async () => {
+    renderHarness();
+    autoReply = () => internalError();
+    const trigger = input('Trigger');
+    const message = 'Check code could not run: An unexpected error occurred.';
+
+    fireEvent.focus(trigger);
+    fireEvent.focus(trigger);
+    await settleQueue();
+    expect(calls).toHaveLength(2);
+    expect(screen.getAllByText(message)).toHaveLength(1);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
+    expect(screen.queryByText(message)).toBeNull();
+    fireEvent.focus(trigger);
+    await settleQueue();
+    expect(screen.getAllByText(message)).toHaveLength(1);
+  });
+
+  it('keeps only the five newest distinct notices in arrival order', async () => {
+    renderHarness();
+    const messages = Array.from({ length: 7 }, (_, index) => `Failure ${index + 1}.`);
+    for (const message of messages) {
+      autoReply = () => internalError(message);
+      fireEvent.focus(input('Trigger'));
+      await settleQueue();
+    }
+    expect(calls).toHaveLength(messages.length);
+    expect(events().notices.map(({ message }) => message)).toEqual(
+      messages.slice(-5).map((message) => `Check code could not run: ${message}`),
+    );
   });
 
   it.each([
@@ -639,14 +786,17 @@ describe('useFieldEvents', () => {
     }
   });
 
-  it('raises FieldAfter on blur of an empty required field, as the required gate runs at save', async () => {
+  it.each([
+    { fieldName: 'Needed', required: true },
+    { fieldName: 'Target', required: false },
+  ])('raises FieldAfter on blur of an empty field only when optional (required: $required)', async ({ fieldName, required }) => {
     autoReply = () => ok(emptyResponse());
     renderHarness();
 
-    fireEvent.blur(input('Needed'));
+    fireEvent.blur(input(fieldName));
     await settleQueue();
 
-    expect(sent('FieldAfter')).toMatchObject([{ fieldName: 'Needed', values: { Needed: null } }]);
+    expect(sent('FieldAfter')).toMatchObject(required ? [] : [{ fieldName, values: { [fieldName]: null } }]);
   });
 
   it('raises FieldClick once for a checkbox click, carrying the toggled value', async () => {

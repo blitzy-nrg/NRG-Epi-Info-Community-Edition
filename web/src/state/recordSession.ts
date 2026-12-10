@@ -642,6 +642,12 @@ function isProblem(error: unknown, status: number, code: string): error is ApiEr
   return error instanceof ApiError && error.status === status && error.code === code;
 }
 
+function checkCurrent(isCurrent?: () => boolean): void {
+  if (isCurrent?.() === false) {
+    throw new DOMException('The read was superseded.', 'AbortError');
+  }
+}
+
 function isNotFound(error: unknown): boolean {
   return error instanceof ApiError && error.status === 404;
 }
@@ -653,6 +659,7 @@ function isNotFound(error: unknown): boolean {
  * a deleted record has no place in that set and is shown with the active count. With deleted records, the record's
  * own position is over the set of its status, not over every record, so a candidate ordinal is verified with
  * getRecordAt, and otherwise the ordinal is found once by binary search over uniqueKey with a fresh count.
+ * If isCurrent reports a superseded read, the next probe is skipped and the call rejects with AbortError.
  */
 export async function locateRecord(
   deps: LocateDeps,
@@ -660,7 +667,9 @@ export async function locateRecord(
   id: string,
   includeDeleted: boolean,
   candidate?: number | 'last',
+  isCurrent?: () => boolean,
 ): Promise<LocateResult> {
+  checkCurrent(isCurrent);
   if (!includeDeleted) {
     const record = await deps.getRecord(viewId, id);
     if (record.recStatus === 1) {
@@ -668,6 +677,7 @@ export async function locateRecord(
     }
 
     // The deleted record's own count is over every record, which is not the N of the active set.
+    checkCurrent(isCurrent);
     const { count } = await deps.countRecords(viewId, false);
     return { kind: 'unplaced', record, count, notice: DELETED_NOTICE };
   }
@@ -675,6 +685,7 @@ export async function locateRecord(
   const { count } = await deps.countRecords(viewId, true);
   const ordinal = candidate === 'last' ? count : candidate;
   if (ordinal !== undefined && Number.isInteger(ordinal) && ordinal >= 1 && ordinal <= count) {
+    checkCurrent(isCurrent);
     try {
       const probe = await deps.getRecordAt(viewId, ordinal, true);
       if (probe.globalRecordId === id) {
@@ -688,11 +699,14 @@ export async function locateRecord(
     }
   }
 
+  checkCurrent(isCurrent);
   const target = await deps.getRecord(viewId, id);
+  checkCurrent(isCurrent);
   const { count: fresh } = await deps.countRecords(viewId, true);
   let low = 1;
   let high = fresh;
   while (low <= high) {
+    checkCurrent(isCurrent);
     const middle = Math.floor((low + high) / 2);
     let probe: RecordDto;
     try {
@@ -737,17 +751,21 @@ export async function readSaveBaseline(deps: BaselineDeps, viewId: number): Prom
 /**
  * Lists the records written after a baseline: the ordinals past the baseline count, at most MAX_UNCERTAIN_CANDIDATES
  * of them, read one at a time, keeping each record whose uniqueKey exceeds the baseline key. A set that shrinks while
- * it is read ends the scan.
+ * it is read ends the scan. If isCurrent reports a superseded read, the next probe is skipped and the call
+ * rejects with AbortError.
  */
 export async function findLateCommits(
   deps: BaselineDeps,
   viewId: number,
   baseline: SaveBaseline,
+  isCurrent?: () => boolean,
 ): Promise<UncertainCandidate[]> {
+  checkCurrent(isCurrent);
   const { count } = await deps.countRecords(viewId, true);
   const lastOrdinal = Math.min(count, baseline.count + MAX_UNCERTAIN_CANDIDATES);
   const candidates: UncertainCandidate[] = [];
   for (let ordinal = baseline.count + 1; ordinal <= lastOrdinal; ordinal++) {
+    checkCurrent(isCurrent);
     let record: RecordDto;
     try {
       record = await deps.getRecordAt(viewId, ordinal, true);
@@ -780,6 +798,8 @@ export type SessionOptions = { initialPosition?: number };
  */
 export type SessionController = {
   mount(): Promise<void>;
+  /** Cancels outstanding reads and ignores stale completions; mount can start a fresh load. */
+  dispose(): void;
   first(): Promise<void>;
   previous(): Promise<void>;
   next(): Promise<void>;
@@ -787,7 +807,8 @@ export type SessionController = {
   goTo(text: string): Promise<void>;
   newRecord(): void;
   edit(field: string, draft: FieldDraft): void;
-  save(): Promise<void>;
+  /** Saves the current draft only if it still belongs to the expected editor session, when given. */
+  save(expectedLoadSeq?: number): Promise<void>;
   /** Soft-deletes the shown record; the screen asks for confirmation before calling it. */
   remove(): Promise<void>;
   open(id: string, candidate?: number | 'last'): Promise<void>;
@@ -880,11 +901,16 @@ export function createSessionController(
   options: SessionOptions = {},
 ): SessionController {
   let sequence = 0;
+  let readController = new AbortController();
   const initialPosition = startingPosition(options.initialPosition);
 
   function nextSeq(): number {
-    sequence = Math.max(sequence, store.getState().requestSeq) + 1;
-    return sequence;
+    const previous = readController;
+    const seq = Math.max(sequence, store.getState().requestSeq) + 1;
+    sequence = seq;
+    readController = new AbortController();
+    previous.abort();
+    return seq;
   }
 
   function begin(busy: Busy): number {
@@ -893,7 +919,33 @@ export function createSessionController(
     return seq;
   }
 
+  const isCurrent = (seq: number): boolean => seq === sequence && !isStale(store.getState(), seq);
+
+  // All probes in a sequence share its signal; even a transport that resolves after abort cannot start another.
+  function readsFor(seq: number): LocateDeps {
+    const options = { signal: readController.signal };
+    const assertCurrent = () => checkCurrent(() => isCurrent(seq));
+    return {
+      countRecords(viewId, includeDeleted) {
+        assertCurrent();
+        return deps.countRecords(viewId, includeDeleted, options);
+      },
+      getRecordAt(viewId, position, includeDeleted) {
+        assertCurrent();
+        return deps.getRecordAt(viewId, position, includeDeleted, options);
+      },
+      getRecord(viewId, id) {
+        assertCurrent();
+        return deps.getRecord(viewId, id, options);
+      },
+    };
+  }
+
   function fail(seq: number, error: unknown, retry: RetryRequest | null): void {
+    if (!isCurrent(seq)) {
+      return;
+    }
+
     if (!(error instanceof ApiError)) {
       store.dispatch({ type: 'unexpectedFailure', message: UNEXPECTED_ERROR_MESSAGE, seq });
     } else if (isRetryable(error)) {
@@ -926,19 +978,27 @@ export function createSessionController(
     provisional: number,
     recovering: boolean,
   ): Promise<void> {
+    const reads = readsFor(seq);
     let target: number | null = null;
     let attempts = recovering ? 1 : 0;
-    for (;;) {
+    while (isCurrent(seq)) {
       const { viewId, includeDeleted } = store.getState();
       try {
-        const { count } = await deps.countRecords(viewId, includeDeleted);
+        const { count } = await reads.countRecords(viewId, includeDeleted);
+        if (!isCurrent(seq)) {
+          return;
+        }
         if (count === 0) {
           store.dispatch({ type: 'enteredNew', seq, count, notice });
           return;
         }
 
         target = clampPosition(target ?? pick(count), count);
-        const record = await deps.getRecordAt(viewId, target, includeDeleted);
+        const record = await reads.getRecordAt(viewId, target, includeDeleted);
+        if (!isCurrent(seq)) {
+          return;
+        }
+
         // Without deleted records the record's own position and count are over the active set, read with it.
         store.dispatch({
           type: 'recordLoaded',
@@ -950,6 +1010,9 @@ export function createSessionController(
         });
         return;
       } catch (error) {
+        if (!isCurrent(seq)) {
+          return;
+        }
         if (!isProblem(error, 404, POSITION_OUT_OF_RANGE)) {
           fail(seq, error, retryFor(target ?? provisional));
           return;
@@ -1016,7 +1079,10 @@ export function createSessionController(
     const { viewId, includeDeleted } = store.getState();
     const preferred = preferredPosition();
     try {
-      const result = await locateRecord(deps, viewId, id, includeDeleted, candidate);
+      const result = await locateRecord(readsFor(seq), viewId, id, includeDeleted, candidate, () => isCurrent(seq));
+      if (!isCurrent(seq)) {
+        return;
+      }
       store.dispatch({
         type: 'recordLoaded',
         seq,
@@ -1027,6 +1093,9 @@ export function createSessionController(
         keepDrafts,
       });
     } catch (error) {
+      if (!isCurrent(seq)) {
+        return;
+      }
       if (isProblem(error, 404, RECORD_NOT_FOUND)) {
         await recover(seq, preferred, RECORD_GONE_NOTICE);
         return;
@@ -1056,7 +1125,10 @@ export function createSessionController(
     const { viewId } = store.getState();
     const id = record.globalRecordId;
     try {
-      const result = await locateRecord(deps, viewId, id, true, candidate);
+      const result = await locateRecord(readsFor(seq), viewId, id, true, candidate, () => isCurrent(seq));
+      if (!isCurrent(seq)) {
+        return;
+      }
       store.dispatch({
         type: 'recordSaved',
         seq,
@@ -1067,6 +1139,9 @@ export function createSessionController(
         snapshot,
       });
     } catch (error) {
+      if (!isCurrent(seq)) {
+        return;
+      }
       if (isProblem(error, 404, RECORD_NOT_FOUND)) {
         await recover(seq, preferredPosition(), RECORD_GONE_NOTICE);
         return;
@@ -1085,17 +1160,23 @@ export function createSessionController(
       const { viewId } = store.getState();
       let baseline: SaveBaseline;
       try {
-        baseline = await readSaveBaseline(deps, viewId);
+        baseline = await readSaveBaseline(readsFor(seq), viewId);
       } catch (error) {
         // Nothing was posted, so the whole create may be repeated.
         fail(seq, error, retry);
         return;
       }
 
+      if (!isCurrent(seq)) {
+        return;
+      }
       let created: RecordDto;
       try {
         created = await deps.createRecord(viewId, { values });
       } catch (error) {
+        if (!isCurrent(seq)) {
+          return;
+        }
         if (error instanceof ApiError && isUncertainCreate(error)) {
           store.dispatch({
             type: 'uncertainSaveDetected',
@@ -1112,6 +1193,9 @@ export function createSessionController(
         return;
       }
 
+      if (!isCurrent(seq)) {
+        return;
+      }
       // The flag is read once the response arrives, so a toggle during the request is honoured.
       if (!store.getState().includeDeleted) {
         store.dispatch({
@@ -1139,6 +1223,9 @@ export function createSessionController(
       try {
         updated = await deps.updateRecord(before.viewId, id, { values });
       } catch (error) {
+        if (!isCurrent(seq)) {
+          return;
+        }
         if (isProblem(error, 409, RECORD_DELETED)) {
           store.dispatch({ type: 'deletedConflict', seq });
           return;
@@ -1153,6 +1240,9 @@ export function createSessionController(
         return;
       }
 
+      if (!isCurrent(seq)) {
+        return;
+      }
       const after = store.getState();
       if (!after.includeDeleted) {
         store.dispatch({
@@ -1194,6 +1284,9 @@ export function createSessionController(
       try {
         await deps.deleteRecord(before.viewId, id);
       } catch (error) {
+        if (!isCurrent(seq)) {
+          return;
+        }
         if (isProblem(error, 404, RECORD_NOT_FOUND)) {
           await recover(seq, preferred, RECORD_GONE_NOTICE);
           return;
@@ -1203,6 +1296,9 @@ export function createSessionController(
         return;
       }
 
+      if (!isCurrent(seq)) {
+        return;
+      }
       if (!store.getState().includeDeleted) {
         // The record left the active set, so the next one now holds its position.
         await loadNear(seq, () => preferred, null, loadAtRetry, preferred, false);
@@ -1219,8 +1315,10 @@ export function createSessionController(
     await settle(seq, async () => {
       const { viewId, includeDeleted } = store.getState();
       try {
-        const { count } = await deps.countRecords(viewId, includeDeleted);
-        store.dispatch({ type: 'countLoaded', count, seq });
+        const { count } = await readsFor(seq).countRecords(viewId, includeDeleted);
+        if (isCurrent(seq)) {
+          store.dispatch({ type: 'countLoaded', count, seq });
+        }
       } catch (error) {
         fail(seq, error, { kind: 'count' });
       }
@@ -1233,12 +1331,15 @@ export function createSessionController(
     await settle(seq, async () => {
       const { viewId } = store.getState();
       try {
-        const candidates = await findLateCommits(deps, viewId, {
-          count: uncertain.baselineCount,
-          uniqueKey: uncertain.baselineKey,
-        });
-        store.dispatch({ type: 'uncertainChecked', candidates, seq });
+        const baseline = { count: uncertain.baselineCount, uniqueKey: uncertain.baselineKey };
+        const candidates = await findLateCommits(readsFor(seq), viewId, baseline, () => isCurrent(seq));
+        if (isCurrent(seq)) {
+          store.dispatch({ type: 'uncertainChecked', candidates, seq });
+        }
       } catch (error) {
+        if (!isCurrent(seq)) {
+          return;
+        }
         if (error instanceof ApiError) {
           // Every failure of the check offers the check again, which never posts.
           store.dispatch({ type: 'requestFailed', error, retry, seq });
@@ -1253,6 +1354,12 @@ export function createSessionController(
   return {
     async mount() {
       await runMount(initialPosition);
+    },
+
+    dispose() {
+      // Invalidate without dispatching to a component that is being unmounted.
+      sequence++;
+      readController.abort();
     },
 
     first: () => runMove('first'),
@@ -1292,9 +1399,9 @@ export function createSessionController(
       store.dispatch({ type: 'edited', field, draft });
     },
 
-    async save() {
+    async save(expectedLoadSeq) {
       const state = store.getState();
-      if (!canSave(state)) {
+      if ((expectedLoadSeq !== undefined && expectedLoadSeq !== state.loadSeq) || !canSave(state)) {
         return;
       }
 

@@ -1,9 +1,12 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { StrictMode } from 'react';
 import { App } from '../App';
 import { configureApi, resetApi } from '../api/client';
 import type { FetchLike } from '../api/client';
 import type { CountResponse, FormDefinitionWithPermissions, FormSummary, RecordDto } from '../api/contract';
+import { FormsList } from '../screens/FormsList';
+import { FormWorkspace } from '../screens/FormWorkspace';
 import { findLaunchForm, readLaunchParams } from './launchParams';
 import type { LaunchParams } from './launchParams';
 
@@ -225,6 +228,108 @@ describe('App launch parameters', () => {
 
     await expectCaseReportAt('[2] of 5');
     expect(requestedPaths()).toContain('GET /api/forms/1/records/at/2');
+  });
+});
+
+/* --------------------------------------------------------------------------------- Read cancellation */
+
+const formsList = <FormsList onOpen={vi.fn()} />;
+const caseReportWorkspace = <FormWorkspace form={caseReportSummary} onClose={vi.fn()} />;
+const expectWorkspace = () => expectCaseReportAt('[1] of 5');
+
+const retryableScreens = [
+  { name: 'FormsList', element: formsList, path: '/api/forms', ready: expectFormsList },
+  { name: 'FormWorkspace', element: caseReportWorkspace, path: '/api/forms/1', ready: expectWorkspace },
+];
+
+function pendingUntilAborted({ signal }: Request): Promise<Response> {
+  return new Promise((_, reject) => {
+    signal.throwIfAborted();
+    signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+  });
+}
+
+describe('screen read cancellation', () => {
+  it.each([
+    ...retryableScreens.map((entry) => ({ ...entry, readsPerMount: 1 })),
+    {
+      name: 'App launch lookup',
+      element: <App search="?view=CaseReport&record=2" />,
+      path: '/api/forms',
+      readsPerMount: 2, // The forms list and the launch lookup each read the list.
+      ready: () => expectCaseReportAt('[2] of 5'),
+    },
+  ])('$name aborts reads on StrictMode replay and unmount without reporting a failure', async ({ element, path, readsPerMount, ready }) => {
+    const transport = vi.fn<FetchLike>(pendingUntilAborted);
+    configureApi({ baseUrl: BASE, fetch: transport });
+    await act(async () => { render(<StrictMode>{element}</StrictMode>); });
+
+    const sent = transport.mock.calls.map(([request]) => request);
+    expect(sent.map((request) => new URL(request.url).pathname)).toEqual(Array.from({ length: 2 * readsPerMount }, () => path));
+    expect(sent.slice(0, readsPerMount).every((request) => request.signal.aborted)).toBe(true);
+    expect(sent.slice(readsPerMount).every((request) => !request.signal.aborted)).toBe(true);
+    expect(screen.queryByRole('alert')).toBeNull();
+
+    await act(async () => { cleanup(); });
+    expect(sent.every((request) => request.signal.aborted)).toBe(true);
+
+    configureApi({ baseUrl: BASE, fetch: stubFetch });
+    render(element);
+    await ready();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it.each(retryableScreens)('$name retries a genuine connection failure with a fresh signal', async ({ element, path, ready }) => {
+    const detail = 'The database is unavailable.';
+    const transport = vi.fn<FetchLike>(stubFetch)
+      .mockResolvedValueOnce(json(503, { code: 'database_unavailable', detail }, 'application/problem+json'));
+    configureApi({ baseUrl: BASE, fetch: transport });
+    render(element);
+
+    await screen.findByText(detail);
+    const first = transport.mock.calls[0]?.[0];
+    expect(first?.signal.aborted).toBe(false);
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+
+    await ready();
+    const second = transport.mock.calls[1]?.[0];
+    expect(second?.url).toBe(`${BASE}${path}`);
+    expect(first?.signal.aborted).toBe(true);
+    expect(second?.signal.aborted).toBe(false);
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('aborts the App launch lookup when a form is opened from the list', async () => {
+    const transport = vi.fn<FetchLike>(stubFetch)
+      .mockResolvedValueOnce(json(200, forms))
+      .mockImplementationOnce(pendingUntilAborted);
+    configureApi({ baseUrl: BASE, fetch: transport });
+    render(<App search="?view=FoodHistory&record=2" />);
+
+    const open = await screen.findByRole('button', { name: 'CaseReport' });
+    const lookup = transport.mock.calls[1]?.[0];
+    expect(lookup?.url).toBe(`${BASE}/api/forms`);
+    expect(lookup?.signal.aborted).toBe(false);
+    fireEvent.click(open);
+
+    await expectWorkspace();
+    expect(lookup?.signal.aborted).toBe(true);
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('aborts the previous definition read when the workspace changes forms', async () => {
+    const transport = vi.fn<FetchLike>(stubFetch).mockImplementationOnce(pendingUntilAborted);
+    configureApi({ baseUrl: BASE, fetch: transport });
+    const workspace = render(<FormWorkspace form={foodHistorySummary} onClose={vi.fn()} />);
+    const first = transport.mock.calls[0]?.[0];
+    expect(first?.url).toBe(`${BASE}/api/forms/2`);
+    expect(first?.signal.aborted).toBe(false);
+
+    workspace.rerender(caseReportWorkspace);
+
+    await expectWorkspace();
+    expect(first?.signal.aborted).toBe(true);
+    expect(screen.queryByRole('alert')).toBeNull();
   });
 });
 

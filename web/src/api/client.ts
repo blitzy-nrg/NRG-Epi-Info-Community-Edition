@@ -2,15 +2,22 @@ import createClient from 'openapi-fetch';
 import type { paths } from './schema';
 import type {
   CountResponse,
+  Diagnostic,
+  FieldDef,
   FieldEventRequest,
   FieldEventResponse,
   FormDefinitionWithPermissions,
   FormSummary,
   ListResponse,
+  PageDef,
   RecordDto,
+  RecordSummary,
   SaveRequest,
+  Scalar,
   SearchRequest,
   SearchResponse,
+  SearchResult,
+  Values,
 } from './contract';
 
 /** The transport every request goes through; one parameter, as openapi-fetch calls it. */
@@ -24,6 +31,9 @@ export type ApiOptions = {
   fetch?: FetchLike;
 };
 
+/** Allows a caller to abandon a read without interrupting a write. */
+export type RequestOptions = { signal?: AbortSignal };
+
 /** The optional query of `GET /api/forms/{viewId}/records`; an undefined member is not sent. */
 export type ListRecordsQuery = { q?: string; includeDeleted?: boolean; page?: number; pageSize?: number };
 
@@ -36,17 +46,17 @@ export type HealthStatus = { status: string };
  */
 export type Api = {
   /** `GET /api/forms`. */
-  listForms: () => Promise<FormSummary[]>;
+  listForms: (options?: RequestOptions) => Promise<FormSummary[]>;
   /** `GET /api/forms/{viewId}`, with the form's insert and update permissions. */
-  getForm: (viewId: number) => Promise<FormDefinitionWithPermissions>;
+  getForm: (viewId: number, options?: RequestOptions) => Promise<FormDefinitionWithPermissions>;
   /** `GET /api/forms/{viewId}/records`, sending only the query members that are defined. */
-  listRecords: (viewId: number, query?: ListRecordsQuery) => Promise<ListResponse>;
+  listRecords: (viewId: number, query?: ListRecordsQuery, options?: RequestOptions) => Promise<ListResponse>;
   /** `GET /api/forms/{viewId}/records/count`; `includeDeleted` is always sent. */
-  countRecords: (viewId: number, includeDeleted: boolean) => Promise<CountResponse>;
+  countRecords: (viewId: number, includeDeleted: boolean, options?: RequestOptions) => Promise<CountResponse>;
   /** `GET /api/forms/{viewId}/records/at/{position}`; `position` is 1-based. */
-  getRecordAt: (viewId: number, position: number, includeDeleted: boolean) => Promise<RecordDto>;
+  getRecordAt: (viewId: number, position: number, includeDeleted: boolean, options?: RequestOptions) => Promise<RecordDto>;
   /** `GET /api/forms/{viewId}/records/{globalRecordId}`, a deleted record included. */
-  getRecord: (viewId: number, globalRecordId: string) => Promise<RecordDto>;
+  getRecord: (viewId: number, globalRecordId: string, options?: RequestOptions) => Promise<RecordDto>;
   /** `POST /api/forms/{viewId}/records`; resolves with the 201 body. */
   createRecord: (viewId: number, body: SaveRequest) => Promise<RecordDto>;
   /** `PUT /api/forms/{viewId}/records/{globalRecordId}`. */
@@ -54,11 +64,11 @@ export type Api = {
   /** `DELETE /api/forms/{viewId}/records/{globalRecordId}`; any 2xx resolves `undefined`. */
   deleteRecord: (viewId: number, globalRecordId: string) => Promise<void>;
   /** `POST /api/forms/{viewId}/records/search`. */
-  searchRecords: (viewId: number, body: SearchRequest) => Promise<SearchResponse>;
+  searchRecords: (viewId: number, body: SearchRequest, options?: RequestOptions) => Promise<SearchResponse>;
   /** `POST /api/forms/{viewId}/checkcode/field-event`. */
-  runFieldEvent: (viewId: number, body: FieldEventRequest) => Promise<FieldEventResponse>;
+  runFieldEvent: (viewId: number, body: FieldEventRequest, options?: RequestOptions) => Promise<FieldEventResponse>;
   /** `GET /health`; resolves for the 200 and for the 503 `{status}` body alike. */
-  health: () => Promise<HealthStatus>;
+  health: (options?: RequestOptions) => Promise<HealthStatus>;
 };
 
 const NETWORK_ERROR = 'network_error';
@@ -86,7 +96,7 @@ export class ApiError extends Error {
   readonly status: number;
   /**
    * The problem body's `code`; `network_error` when no response arrived; `unexpected_response` when a
-   * response arrived without a usable problem body, or a 2xx body could not be read.
+   * response arrived without a usable problem body, or a 2xx body was unusable.
    */
   readonly code: string;
   /** The problem body's fixed `detail` sentence, or this client's own sentence for the two codes above. */
@@ -113,7 +123,7 @@ export class ApiError extends Error {
 
 /**
  * Whether a failed save may nevertheless have been written: no response arrived, the database did not
- * confirm the commit, or the server answered with a 2xx status whose body could not be read.
+ * confirm the commit, or the server answered with a 2xx status and an unusable body.
  */
 export function isUncertainSave(error: unknown): boolean {
   // A 2xx status means the server applied the write, and a POST repeated after it would create the record
@@ -224,19 +234,144 @@ async function send<R extends Outcome>(base: FetchLike, invoke: (fetch: FetchLik
   }
 }
 
-function requireData<T>(data: T | undefined, response: Response): T {
-  // Every contract success body is an object or an array, so a JSON `null` is as unusable as no body.
-  if (data === undefined || data === null) {
-    throw unexpectedResponse(response);
-  }
-  return data;
+type Guard<T> = (value: unknown) => value is T;
+
+function isArrayOf<T>(value: unknown, accepts: Guard<T>): value is T[] {
+  return Array.isArray(value) && value.every(accepts);
 }
 
-function bodyOf<T>(outcome: { data?: T; error?: unknown; response: Response }): T {
+function isNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+function isInt32(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= -2_147_483_648 && value <= 2_147_483_647;
+}
+
+function isString(value: unknown): value is string {
+  return typeof value === 'string';
+}
+
+function isStringOrNumber(value: unknown): value is string | number {
+  return isString(value) || isNumber(value);
+}
+
+function isScalar(value: unknown): value is Scalar {
+  return value === null || typeof value === 'boolean' || isStringOrNumber(value);
+}
+
+function isValues(value: unknown): value is Values {
+  return isJsonObject(value) && Object.values(value).every(isScalar);
+}
+
+function isRecordSummary(value: unknown): value is RecordSummary {
+  return isJsonObject(value) && isString(value.globalRecordId) && isInt32(value.uniqueKey)
+    && (value.recStatus === 0 || value.recStatus === 1) && isValues(value.values);
+}
+
+function isSearchResult(value: unknown): value is SearchResult {
+  return isJsonObject(value) && isInt32(value.position) && isRecordSummary(value);
+}
+
+function isRecord(value: unknown): value is RecordDto {
+  return isJsonObject(value) && isInt32(value.count) && isSearchResult(value) && value.globalRecordId.trim() !== '';
+}
+
+function isListResponse(value: unknown): value is ListResponse {
+  return isJsonObject(value) && isArrayOf(value.items, isRecordSummary)
+    && isInt32(value.total) && isInt32(value.page) && isInt32(value.pageSize);
+}
+
+function isCountResponse(value: unknown): value is CountResponse {
+  return isJsonObject(value) && isInt32(value.count);
+}
+
+function isSearchResponse(value: unknown): value is SearchResponse {
+  return isJsonObject(value) && isArrayOf(value.items, isSearchResult)
+    && isInt32(value.total) && typeof value.truncated === 'boolean';
+}
+
+function isDiagnostic(value: unknown): value is Diagnostic {
+  if (!isJsonObject(value)) {
+    return false;
+  }
+  const { severity, form, line, command, message } = value;
+  return (severity === 'info' || severity === 'warning' || severity === 'error') && isString(form)
+    && (line === null || isInt32(line)) && isString(command) && isString(message);
+}
+
+function isDialog(value: unknown): value is FieldEventResponse['dialogs'][number] {
+  return isJsonObject(value) && isString(value.message) && (value.title === null || isString(value.title));
+}
+
+function isFieldEventResponse(value: unknown): value is FieldEventResponse {
+  return isJsonObject(value) && isArrayOf(value.enabled, isString) && isArrayOf(value.disabled, isString)
+    && isArrayOf(value.cleared, isString) && isValues(value.assigned)
+    && isArrayOf(value.dialogs, isDialog) && isArrayOf(value.diagnostics, isDiagnostic);
+}
+
+function isFormSummary(value: unknown): value is FormSummary {
+  return isJsonObject(value) && isInt32(value.viewId) && isString(value.name) && isInt32(value.pageCount);
+}
+
+function isFormList(value: unknown): value is FormSummary[] {
+  return isArrayOf(value, isFormSummary);
+}
+
+function isFieldType(value: unknown): value is FieldDef['fieldType'] {
+  return value === 'label' || value === 'group' || value === 'text' || value === 'multiline' || value === 'number'
+    || value === 'date' || value === 'checkbox' || value === 'option' || value === 'legalValues' || value === 'unsupported';
+}
+
+function isValidation(value: unknown): value is FieldDef['validation'] {
+  if (!isJsonObject(value)) {
+    return false;
+  }
+  const { required, readOnly, maxLength, lower, upper, pattern } = value;
+  return typeof required === 'boolean' && typeof readOnly === 'boolean' && (maxLength === null || isInt32(maxLength))
+    && (lower === null || isStringOrNumber(lower)) && (upper === null || isStringOrNumber(upper))
+    && (pattern === null || isString(pattern));
+}
+
+function isFieldOption(value: unknown): value is NonNullable<FieldDef['options']>[number] {
+  return isJsonObject(value) && isStringOrNumber(value.value) && isString(value.label);
+}
+
+function isField(value: unknown): value is FieldDef {
+  if (!isJsonObject(value)) {
+    return false;
+  }
+  const { name, fieldType, prompt, tabIndex, pageId, unsupported, unsupportedType, validation, options } = value;
+  return isString(name) && isFieldType(fieldType) && (prompt === null || isString(prompt))
+    && isInt32(tabIndex) && isInt32(pageId) && typeof unsupported === 'boolean'
+    && (unsupportedType === null || isString(unsupportedType)) && isValidation(validation)
+    && (options === null || isArrayOf(options, isFieldOption));
+}
+
+function isPage(value: unknown): value is PageDef {
+  return isJsonObject(value) && isInt32(value.pageId) && isString(value.name)
+    && isInt32(value.position) && isArrayOf(value.fields, isField);
+}
+
+function isForm(value: unknown): value is FormDefinitionWithPermissions {
+  return isJsonObject(value) && isInt32(value.viewId) && isString(value.name) && isArrayOf(value.pages, isPage)
+    && isArrayOf(value.gridColumns, isString) && isArrayOf(value.unsupportedCheckCode, isDiagnostic)
+    && typeof value.canInsert === 'boolean' && typeof value.canUpdate === 'boolean';
+}
+
+function isHealthStatus(value: unknown, status: 'healthy' | 'unhealthy'): value is HealthStatus {
+  return isJsonObject(value) && value.status === status;
+}
+
+function bodyOf<T>(outcome: Outcome, accepts: Guard<T>): T {
   if (!outcome.response.ok) {
     throw failure(outcome.response, outcome.error);
   }
-  return requireData(outcome.data, outcome.response);
+  // Generated types cannot check the server's JSON. Preserve the status if a body cannot be used.
+  if (!accepts(outcome.data)) {
+    throw unexpectedResponse(outcome.response);
+  }
+  return outcome.data;
 }
 
 /** Builds a client over {@link ApiOptions}; the shared {@link api} delegates to one of these. */
@@ -245,58 +380,69 @@ export function createApi(options: ApiOptions): Api {
   const base: FetchLike = options.fetch ?? ((request) => globalThis.fetch(request));
 
   return {
-    async listForms() {
-      return bodyOf(await send(base, (fetch) => client.GET('/api/forms', { fetch })));
+    async listForms(options) {
+      return bodyOf(await send(base, (fetch) => client.GET('/api/forms', { fetch, signal: options?.signal })), isFormList);
     },
 
-    async getForm(viewId) {
+    async getForm(viewId, options) {
       return bodyOf(
-        await send(base, (fetch) => client.GET('/api/forms/{viewId}', { params: { path: { viewId } }, fetch })),
+        await send(base, (fetch) =>
+          client.GET('/api/forms/{viewId}', { params: { path: { viewId } }, fetch, signal: options?.signal }),
+        ),
+        isForm,
       );
     },
 
-    async listRecords(viewId, query = {}) {
+    async listRecords(viewId, query = {}, options) {
       const { q, includeDeleted, page, pageSize } = query;
       return bodyOf(
         await send(base, (fetch) =>
           client.GET('/api/forms/{viewId}/records', {
             params: { path: { viewId }, query: { q, includeDeleted, page, pageSize } },
             fetch,
+            signal: options?.signal,
           }),
         ),
+        isListResponse,
       );
     },
 
-    async countRecords(viewId, includeDeleted) {
+    async countRecords(viewId, includeDeleted, options) {
       return bodyOf(
         await send(base, (fetch) =>
           client.GET('/api/forms/{viewId}/records/count', {
             params: { path: { viewId }, query: { includeDeleted } },
             fetch,
+            signal: options?.signal,
           }),
         ),
+        isCountResponse,
       );
     },
 
-    async getRecordAt(viewId, position, includeDeleted) {
+    async getRecordAt(viewId, position, includeDeleted, options) {
       return bodyOf(
         await send(base, (fetch) =>
           client.GET('/api/forms/{viewId}/records/at/{position}', {
             params: { path: { viewId, position }, query: { includeDeleted } },
             fetch,
+            signal: options?.signal,
           }),
         ),
+        isRecord,
       );
     },
 
-    async getRecord(viewId, globalRecordId) {
+    async getRecord(viewId, globalRecordId, options) {
       return bodyOf(
         await send(base, (fetch) =>
           client.GET('/api/forms/{viewId}/records/{globalRecordId}', {
             params: { path: { viewId, globalRecordId } },
             fetch,
+            signal: options?.signal,
           }),
         ),
+        isRecord,
       );
     },
 
@@ -305,6 +451,7 @@ export function createApi(options: ApiOptions): Api {
         await send(base, (fetch) =>
           client.POST('/api/forms/{viewId}/records', { params: { path: { viewId } }, body, fetch }),
         ),
+        isRecord,
       );
     },
 
@@ -317,6 +464,7 @@ export function createApi(options: ApiOptions): Api {
             fetch,
           }),
         ),
+        isRecord,
       );
     },
 
@@ -334,33 +482,35 @@ export function createApi(options: ApiOptions): Api {
       }
     },
 
-    async searchRecords(viewId, body) {
+    async searchRecords(viewId, body, options) {
       return bodyOf(
         await send(base, (fetch) =>
-          client.POST('/api/forms/{viewId}/records/search', { params: { path: { viewId } }, body, fetch }),
+          client.POST('/api/forms/{viewId}/records/search', {
+            params: { path: { viewId } }, body, fetch, signal: options?.signal,
+          }),
         ),
+        isSearchResponse,
       );
     },
 
-    async runFieldEvent(viewId, body) {
+    async runFieldEvent(viewId, body, options) {
       return bodyOf(
         await send(base, (fetch) =>
-          client.POST('/api/forms/{viewId}/checkcode/field-event', { params: { path: { viewId } }, body, fetch }),
+          client.POST('/api/forms/{viewId}/checkcode/field-event', {
+            params: { path: { viewId } }, body, fetch, signal: options?.signal,
+          }),
         ),
+        isFieldEventResponse,
       );
     },
 
-    async health() {
-      const outcome = await send(base, (fetch) => client.GET('/health', { fetch }));
+    async health(options) {
+      const outcome = await send(base, (fetch) => client.GET('/health', { fetch, signal: options?.signal }));
       // The one non-2xx that is not a problem: an unhealthy server answers 503 with its plain status body.
-      if (outcome.response.status === 503) {
-        const body: unknown = outcome.error;
-        const status = isJsonObject(body) ? body.status : undefined;
-        if (typeof status === 'string') {
-          return { status };
-        }
+      if (outcome.response.status === 503 && isHealthStatus(outcome.error, 'unhealthy')) {
+        return { status: outcome.error.status };
       }
-      return bodyOf(outcome);
+      return bodyOf(outcome, (value): value is HealthStatus => isHealthStatus(value, 'healthy'));
     },
   };
 }
@@ -370,18 +520,18 @@ const sameOrigin = (): Api => createApi({ baseUrl: '' });
 let current: Api = sameOrigin();
 
 const delegate: Api = {
-  listForms: () => current.listForms(),
-  getForm: (viewId) => current.getForm(viewId),
-  listRecords: (viewId, query) => current.listRecords(viewId, query),
-  countRecords: (viewId, includeDeleted) => current.countRecords(viewId, includeDeleted),
-  getRecordAt: (viewId, position, includeDeleted) => current.getRecordAt(viewId, position, includeDeleted),
-  getRecord: (viewId, globalRecordId) => current.getRecord(viewId, globalRecordId),
+  listForms: (options) => current.listForms(options),
+  getForm: (viewId, options) => current.getForm(viewId, options),
+  listRecords: (viewId, query, options) => current.listRecords(viewId, query, options),
+  countRecords: (viewId, includeDeleted, options) => current.countRecords(viewId, includeDeleted, options),
+  getRecordAt: (viewId, position, includeDeleted, options) => current.getRecordAt(viewId, position, includeDeleted, options),
+  getRecord: (viewId, globalRecordId, options) => current.getRecord(viewId, globalRecordId, options),
   createRecord: (viewId, body) => current.createRecord(viewId, body),
   updateRecord: (viewId, globalRecordId, body) => current.updateRecord(viewId, globalRecordId, body),
   deleteRecord: (viewId, globalRecordId) => current.deleteRecord(viewId, globalRecordId),
-  searchRecords: (viewId, body) => current.searchRecords(viewId, body),
-  runFieldEvent: (viewId, body) => current.runFieldEvent(viewId, body),
-  health: () => current.health(),
+  searchRecords: (viewId, body, options) => current.searchRecords(viewId, body, options),
+  runFieldEvent: (viewId, body, options) => current.runFieldEvent(viewId, body, options),
+  health: (options) => current.health(options),
 };
 
 /**

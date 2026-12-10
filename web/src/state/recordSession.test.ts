@@ -1,5 +1,7 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { ApiError } from '../api/client';
+import { act, cleanup, renderHook, waitFor } from '@testing-library/react';
+import { StrictMode } from 'react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ApiError, createApi } from '../api/client';
 import type { CountResponse, FieldDef, FormDefinition, PageDef, RecordDto, Values } from '../api/contract';
 import { maxLengthMessage } from '../validation/messages';
 import {
@@ -30,9 +32,9 @@ import type {
   SessionDeps,
   SessionStore,
 } from './recordSession';
+import { useRecordSession } from './useRecordSession';
 
-// The record session against an in-memory backend that applies the server's ordinal rules. No DOM and no fetch:
-// every API call goes to the fake below, which logs it, so each test can assert exactly what was sent.
+// The record session against an in-memory backend that applies the server's ordinal rules and logs its calls.
 
 /* ---------------------------------------------------------------------- Form fixture */
 
@@ -338,6 +340,16 @@ function callsSince(fake: FakeStore, mark: number): Call[] {
   return fake.calls.slice(mark);
 }
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((accept, deny) => {
+    resolve = accept;
+    reject = deny;
+  });
+  return { promise, resolve, reject };
+}
+
 function shownRecord(state: RecordSessionState): RecordDto {
   if (state.record === null) {
     throw new Error('No record is shown.');
@@ -409,6 +421,56 @@ describe('record navigation', () => {
     expect(shownRecord(h.store.state).globalRecordId).toBe('rec-0010');
     expect(h.store.state.drafts).toEqual({ Name: 'Ann', Age: 34, Visited: true, Code: 'A1' });
     expect(h.store.state.busy).toBeNull();
+  });
+
+  it('does not read a position when its count is superseded by the deleted toggle', async () => {
+    const counts = vi.spyOn(h.fake, 'countRecords');
+    const positions = vi.spyOn(h.fake, 'getRecordAt');
+    const initial = h.controller.mount();
+    const originalSignal = counts.mock.calls[0]?.[2]?.signal;
+    expect(originalSignal?.aborted).toBe(false);
+
+    const replacement = h.controller.setIncludeDeleted(true);
+    expect(originalSignal?.aborted).toBe(true);
+    await Promise.all([initial, replacement]);
+
+    expect(h.fake.callsOf('countRecords')).toEqual([call('countRecords', VIEW_ID, false), call('countRecords', VIEW_ID, true)]);
+    expect(h.fake.callsOf('getRecordAt')).toEqual([call('getRecordAt', VIEW_ID, 1, true)]);
+    const replacementSignal = counts.mock.calls[1]?.[2]?.signal;
+    expect(replacementSignal?.aborted).toBe(false);
+    expect(positions.mock.calls[0]?.[3]?.signal).toBe(replacementSignal);
+    expect(positionText(h.store.state)).toBe('[1] of 5');
+  });
+
+  it.each(['rejects on abort', 'resolves despite abort'])('ignores an obsolete record read that %s', async (outcome) => {
+    await h.controller.mount();
+    const held = deferred<RecordDto>();
+    const getRecord = vi.spyOn(h.fake, 'getRecord').mockImplementationOnce((_viewId, _id, options) => {
+      if (outcome === 'rejects on abort') {
+        options?.signal?.addEventListener('abort', () => held.reject(networkFailure()), { once: true });
+      }
+      return held.promise;
+    });
+    const opening = h.controller.open('rec-0020');
+    const signal = getRecord.mock.calls[0]?.[2]?.signal;
+    expect(signal?.aborted).toBe(false);
+
+    const count = deferred<CountResponse>();
+    vi.spyOn(h.fake, 'countRecords').mockReturnValueOnce(count.promise);
+    const replacement = h.controller.mount();
+    const loading = h.store.state;
+    expect(signal?.aborted).toBe(true);
+    if (outcome === 'resolves despite abort') {
+      held.resolve(NEXT_RECORD);
+    }
+    await opening;
+    expect(h.store.state).toBe(loading);
+
+    count.resolve({ count: 4 });
+    await replacement;
+    expect(h.store.state.pendingError).toBeNull();
+    expect(h.store.state.notice).toBeNull();
+    expect(shownRecord(h.store.state).globalRecordId).toBe('rec-0010');
   });
 
   it('mounts at the initial position, counted over the active set', async () => {
@@ -602,6 +664,23 @@ describe('record navigation', () => {
     ]);
   });
 
+  it('does not issue another binary-search probe after a newer load starts', async () => {
+    h = await mounted({ includeDeleted: true });
+    const mark = h.fake.callsOf('getRecordAt').length;
+    let replacement: Promise<void> | undefined;
+    h.fake.afterNext('getRecordAt', () => { replacement = h.controller.mount(); });
+
+    await h.controller.open('rec-0020');
+    await replacement;
+
+    expect(h.fake.callsOf('getRecordAt').slice(mark)).toEqual([
+      call('getRecordAt', VIEW_ID, 3, true),
+      call('getRecordAt', VIEW_ID, 1, true),
+    ]);
+    expect(shownRecord(h.store.state).globalRecordId).toBe('rec-0010');
+    expect(h.store.state.notice).toBeNull();
+  });
+
   it('reads the last candidate from the fresh count of every record', async () => {
     // Another writer adds a record after the screen last counted.
     h.fake.addRow({ Name: 'Fay' });
@@ -634,6 +713,42 @@ describe('record navigation', () => {
     expect(state.position).toBeNull();
     expect(state.notice).toBe("This record's position changed; open it from Records to see its place.");
     expect(positionText(state)).toBe('\u2013 of 4');
+  });
+});
+
+describe('record session effect lifecycle', () => {
+  afterEach(cleanup);
+
+  it('aborts a held initial count on unmount and does not load a record after it resolves', async () => {
+    const fake = createFakeStore(SAMPLE_ROWS);
+    const held = deferred<CountResponse>();
+    const counts = vi.spyOn(fake, 'countRecords').mockReturnValueOnce(held.promise);
+    const { unmount } = renderHook(() => useRecordSession(definition, { deps: fake }));
+    const signal = counts.mock.calls[0]?.[2]?.signal;
+    expect(signal?.aborted).toBe(false);
+
+    unmount();
+    expect(signal?.aborted).toBe(true);
+    await act(async () => held.resolve({ count: 4 }));
+
+    expect(fake.callsOf('getRecordAt')).toEqual([]);
+  });
+
+  it('loads normally when StrictMode mounts again after cleanup', async () => {
+    const fake = createFakeStore(SAMPLE_ROWS);
+    const held = deferred<CountResponse>();
+    const counts = vi.spyOn(fake, 'countRecords').mockReturnValueOnce(held.promise);
+    const { result } = renderHook(() => useRecordSession(definition, { deps: fake }), { wrapper: StrictMode });
+
+    await waitFor(() => expect(positionText(result.current.state)).toBe('[1] of 4'));
+    expect(counts).toHaveBeenCalledTimes(2);
+    expect(counts.mock.calls[0]?.[2]?.signal?.aborted).toBe(true);
+    expect(counts.mock.calls[1]?.[2]?.signal?.aborted).toBe(false);
+    const loaded = result.current.state;
+    await act(async () => held.resolve({ count: 0 }));
+
+    expect(result.current.state).toBe(loaded);
+    expect(fake.callsOf('getRecordAt')).toEqual([call('getRecordAt', VIEW_ID, 1, false)]);
   });
 });
 
@@ -714,6 +829,36 @@ describe('recovering a vanished position', () => {
     expect(writesOf(h.fake)).toEqual([]);
   });
 
+  it('does not retry a vanished position after a newer load starts', async () => {
+    const h = await mounted({ initialPosition: 2 });
+    let replacement: Promise<void> | undefined;
+    const controller = createSessionController({
+      ...h.fake,
+      async getRecordAt(viewId, position, includeDeleted) {
+        try {
+          return await h.fake.getRecordAt(viewId, position, includeDeleted);
+        } catch (error) {
+          replacement = controller.mount();
+          throw error;
+        }
+      },
+    }, h.store);
+    h.fake.failNext('getRecordAt', problem(404, 'position_out_of_range'));
+    const mark = h.fake.calls.length;
+
+    await controller.next();
+    await replacement;
+
+    expect(callsSince(h.fake, mark)).toEqual([
+      call('countRecords', VIEW_ID, false),
+      call('getRecordAt', VIEW_ID, 3, false),
+      call('countRecords', VIEW_ID, false),
+      call('getRecordAt', VIEW_ID, 1, false),
+    ]);
+    expect(shownRecord(h.store.state).globalRecordId).toBe('rec-0010');
+    expect(h.store.state.pendingError).toBeNull();
+  });
+
   it('shows that a record no longer exists when its PUT finds no record, then recovers', async () => {
     const h = await mounted({ initialPosition: 2 });
     h.controller.edit('Name', 'Zed');
@@ -737,6 +882,22 @@ describe('recovering a vanished position', () => {
 /* ---------------------------------------------------------------------- Saving */
 
 describe('saving a record', () => {
+  it('does not save or change state when the expected load sequence is stale', async () => {
+    const h = await mounted();
+    const expectedLoadSeq = h.store.state.loadSeq;
+    await h.controller.next();
+    h.controller.edit('Name', 'Bea');
+    const destination = h.store.state;
+    const mark = h.fake.calls.length;
+    expect(destination.loadSeq).not.toBe(expectedLoadSeq);
+    expect(canSave(destination)).toBe(true);
+
+    await h.controller.save(expectedLoadSeq);
+
+    expect(callsSince(h.fake, mark)).toEqual([]);
+    expect(h.store.state).toBe(destination);
+  });
+
   it('blocks a save locally when a draft fails validation', async () => {
     const h = await mounted();
     h.controller.edit('Name', 'abcdefghijk');
@@ -898,6 +1059,34 @@ describe('saving a record', () => {
 /* ---------------------------------------------------------------------- Uncertain create */
 
 describe('a create whose outcome is unknown', () => {
+  it('blocks another ordinary Save when a committed create returns a 201 without values', async () => {
+    const h = await mounted();
+    const posts: Request[] = [];
+    const client = createApi({
+      baseUrl: 'http://api.test',
+      async fetch(request) {
+        posts.push(request);
+        const committed = h.fake.addRow({ Name: 'Created' });
+        return new Response(JSON.stringify({ ...committed, values: undefined }), { status: 201 });
+      },
+    });
+    const controller = createSessionController({ ...h.fake, createRecord: client.createRecord }, h.store);
+    controller.newRecord();
+    controller.edit('Name', 'Created');
+    await controller.save();
+
+    expect(h.store.state.pendingError?.error).toMatchObject({ status: 201, code: 'unexpected_response' });
+    expect(h.store.state.uncertainSave?.values).toEqual({ Name: 'Created' });
+    expect(h.store.state.drafts.Name).toBe('Created');
+    expect(canSave(h.store.state)).toBe(false);
+
+    await controller.save();
+    await controller.retry();
+
+    expect(posts.map(({ method }) => method)).toEqual(['POST']);
+    expect(h.store.state.uncertainSave?.candidates?.map(({ record }) => record.values.Name)).toEqual(['Created']);
+  });
+
   it('never resends the POST by itself, and lists the record that committed late', async () => {
     // 1. A new record with one edit.
     const h = await mounted();
@@ -972,6 +1161,116 @@ describe('a create whose outcome is unknown', () => {
 });
 
 describe('create baselines', () => {
+  it('does not post when the final baseline read resolves after disposal', async () => {
+    const h = await mounted();
+    h.controller.newRecord();
+    h.controller.edit('Name', 'Neo');
+    const held = deferred<RecordDto>();
+    const reading = deferred<undefined>();
+    const positions = vi.spyOn(h.fake, 'getRecordAt').mockImplementationOnce(() => {
+      reading.resolve(undefined);
+      return held.promise;
+    });
+    const saving = h.controller.save();
+    await reading.promise;
+    const signal = positions.mock.calls[0]?.[3]?.signal;
+    expect(signal?.aborted).toBe(false);
+
+    const beforeDisposal = h.store.state;
+    h.controller.dispose();
+    expect(signal?.aborted).toBe(true);
+    held.resolve(dto(SAMPLE_ROWS[4], 4, 4));
+    await saving;
+
+    expect(writesOf(h.fake)).toEqual([]);
+    expect(h.store.state).toBe(beforeDisposal);
+  });
+
+  it.each(['a newer load', 'disposal'])('lets a sent POST finish after %s without applying its obsolete outcome', async (invalidation) => {
+    const h = await mounted({ includeDeleted: true });
+    const posted = deferred<Request>();
+    const finish = deferred<undefined>();
+    const client = createApi({
+      baseUrl: 'http://api.test',
+      async fetch(request) {
+        posted.resolve(request);
+        await finish.promise;
+        return new Response(JSON.stringify(h.fake.addRow({ Name: 'Neo' })), { status: 201 });
+      },
+    });
+    const controller = createSessionController({ ...h.fake, createRecord: client.createRecord }, h.store);
+    controller.newRecord();
+    controller.edit('Name', 'Neo');
+    const saving = controller.save();
+    const request = await posted.promise;
+    expect(request.method).toBe('POST');
+
+    if (invalidation === 'a newer load') {
+      await controller.mount();
+    } else {
+      controller.dispose();
+    }
+    const mark = h.fake.calls.length;
+    const current = h.store.state;
+    expect(request.signal.aborted).toBe(false);
+    finish.resolve(undefined);
+    await saving;
+
+    expect(callsSince(h.fake, mark)).toEqual([]);
+    expect(h.store.state).toBe(current);
+    expect((await h.fake.getRecord(VIEW_ID, 'rec-0060')).values.Name).toBe('Neo');
+  });
+
+  it('aborts the count after a successful POST without publishing a fallback result or error', async () => {
+    const h = await mounted({ includeDeleted: true });
+    h.controller.newRecord();
+    h.controller.edit('Name', 'Neo');
+    const reading = deferred<AbortSignal | undefined>();
+    const held = deferred<CountResponse>();
+    h.fake.afterNext('createRecord', () => {
+      vi.spyOn(h.fake, 'countRecords').mockImplementationOnce((_viewId, _includeDeleted, options) => {
+        reading.resolve(options?.signal);
+        options?.signal?.addEventListener('abort', () => held.reject(networkFailure()), { once: true });
+        return held.promise;
+      });
+    });
+    const saving = h.controller.save();
+    const signal = await reading.promise;
+    expect(signal?.aborted).toBe(false);
+
+    const beforeDisposal = h.store.state;
+    h.controller.dispose();
+    expect(signal?.aborted).toBe(true);
+    await saving;
+
+    expect(h.store.state).toBe(beforeDisposal);
+    expect(writesOf(h.fake)).toEqual([call('createRecord', VIEW_ID, { values: { Name: 'Neo' } })]);
+  });
+
+  it('stops probing for late commits after a newer load starts', async () => {
+    const h = await mounted();
+    h.controller.newRecord();
+    h.controller.edit('Name', 'Late');
+    const late = h.fake.holdCreate();
+    await h.controller.save();
+    late.commitLate();
+    h.fake.addRow({ Name: 'Other' });
+
+    const mark = h.fake.callsOf('getRecordAt').length;
+    let replacement: Promise<void> | undefined;
+    h.fake.afterNext('getRecordAt', () => { replacement = h.controller.mount(); });
+    await h.controller.checkAgain();
+    await replacement;
+
+    expect(h.fake.callsOf('getRecordAt').slice(mark)).toEqual([
+      call('getRecordAt', VIEW_ID, 6, true),
+      call('getRecordAt', VIEW_ID, 1, false),
+    ]);
+    expect(shownRecord(h.store.state).globalRecordId).toBe('rec-0010');
+    expect(h.store.state.pendingError).toBeNull();
+    expect(h.fake.callsOf('createRecord')).toHaveLength(1);
+  });
+
   it('probes at most 20 ordinals past the baseline', async () => {
     const fake = createFakeStore(SAMPLE_ROWS);
     for (let added = 0; added < 25; added++) {

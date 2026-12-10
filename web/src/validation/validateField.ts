@@ -608,6 +608,20 @@ export function validateField(field: FieldDef, pageName: string, draft: FieldDra
   return messages.length > 0 ? { ok: false, messages } : { ok: true, value };
 }
 
+/**
+ * Coerces a draft to its JSON scalar without applying required, length, configured bounds, pattern or option
+ * membership checks. Empty or ill-typed drafts become null, as do option integers outside smallint: the field-event
+ * endpoint also treats those integers as missing.
+ */
+export function coerceFieldDraft(field: FieldDef, draft: FieldDraft): Scalar {
+  if (draft === null || isEmptyDraft(field, draft)) {
+    return null;
+  }
+
+  const decoded = decodeDraft(field.fieldType, draft);
+  return decoded.status === 'value' ? decoded.value : null;
+}
+
 function decodeDraft(type: FieldType, draft: string | number | boolean): DecodedDraft {
   switch (type) {
     case 'text':

@@ -331,13 +331,12 @@ export function FindRecordDialog({ definition, includeDeleted, onOpen, onClose }
   const [response, setResponse] = useState<SearchResponse | null>(null);
   const [searching, setSearching] = useState(false);
   const lastSearch = useRef<SentSearch | null>(null);
-  const ticket = useRef(0);
-  const mounted = useRef(false);
+  const activeSearch = useRef<AbortController | null>(null);
 
   useEffect(() => {
-    mounted.current = true;
     return () => {
-      mounted.current = false;
+      activeSearch.current?.abort();
+      activeSearch.current = null;
     };
   }, []);
 
@@ -401,23 +400,24 @@ export function FindRecordDialog({ definition, includeDeleted, onOpen, onClose }
   }
 
   async function send(search: SentSearch): Promise<void> {
-    ticket.current += 1;
-    const own = ticket.current;
-    // A response after unmount, or one overtaken by a later request, changes nothing.
-    const isCurrent = (): boolean => mounted.current && ticket.current === own;
+    activeSearch.current?.abort();
+    const controller = new AbortController();
+    const { signal } = controller;
+    activeSearch.current = controller;
     setSearching(true);
     try {
-      const result = await api.searchRecords(search.viewId, search.request);
-      if (isCurrent()) {
+      const result = await api.searchRecords(search.viewId, search.request, { signal });
+      if (!signal.aborted) {
         setFailure(null);
         setResponse(result);
       }
     } catch (error) {
-      if (isCurrent()) {
+      if (!signal.aborted) {
         showFailure(error);
       }
     } finally {
-      if (isCurrent()) {
+      if (!signal.aborted) {
+        activeSearch.current = null;
         setSearching(false);
       }
     }
