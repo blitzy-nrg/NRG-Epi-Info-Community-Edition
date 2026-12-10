@@ -14,7 +14,8 @@ import { requireValidBaseURL, readinessURL, apiEnvironment } from './e2e/support
 const validBaseURL = requireValidBaseURL();
 
 export default defineConfig({
-  // Without testDir Playwright scans all of web/ and loads the Vitest files under src/.
+  // Either testDir or testMatch alone limits discovery to e2e/smoke.spec.js.
+  // Removing both makes Playwright try to load Vitest files under src/, which fails discovery.
   testDir: 'e2e',
   testMatch: '*.spec.js',
 
