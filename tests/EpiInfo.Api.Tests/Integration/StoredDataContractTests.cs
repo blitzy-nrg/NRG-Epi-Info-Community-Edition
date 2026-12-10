@@ -26,9 +26,11 @@ namespace EpiInfo.Api.Tests.Integration;
 /// </summary>
 /// <remarks>
 /// <para>
-/// The assertions characterise legacy persistence (<c>CollectedDataProvider.SaveRecord</c> and <c>UpdateBaseTable</c>,
-/// <c>GuiMediator.MarkAsDeletedRecordHandler</c>): a new lowercase hyphenated <c>GlobalRecordId</c>, <c>RecStatus</c> 1,
-/// a NULL <c>FKEY</c> and both stamp pairs on insert, one page row per page keyed by <c>GlobalRecordId</c>; the last-save
+/// The stored-data expectations come from legacy persistence (<c>CollectedDataProvider.SaveRecord</c> and
+/// <c>UpdateBaseTable</c>, <c>GuiMediator.MarkAsDeletedRecordHandler</c>) and SC-3; the seeded rows independently
+/// corroborate the shape they share with new records. The API sequence expects a new lowercase hyphenated
+/// <c>GlobalRecordId</c>, <c>RecStatus</c> 1, a NULL <c>FKEY</c> and both stamp pairs on insert, one page row per page
+/// keyed by <c>GlobalRecordId</c>; the last-save
 /// stamps and the supplied page columns on update; <c>RecStatus</c> 0 and the last-save stamps on delete, with no page
 /// row rewritten; and nothing at all written by a delete of a record that is already deleted.
 /// </para>
@@ -42,8 +44,8 @@ namespace EpiInfo.Api.Tests.Integration;
 /// <para>
 /// Tables and columns are read from <c>metaViews</c>, <c>metaPages</c>, <c>sys.tables</c> and <c>sys.columns</c>, and the
 /// fields written are chosen from the form definition, so nothing about the seeded forms is hard-coded beyond the marker
-/// field. The test writes only its own record, marked <c>it-&lt;guid&gt;</c>, and compares that record's rows with
-/// snapshots taken around each call; no table total is compared, so reruns need no reset.
+/// field. Before each follow-up write, the test checks that only its own marked record differs from the pre-POST
+/// identity sets. It compares that record's columns with snapshots taken around each call, so reruns need no reset.
 /// </para>
 /// </remarks>
 [Collection(IntegrationCollection.Name)]
@@ -54,6 +56,7 @@ public sealed class StoredDataContractTests
     private const string UpdateSuffix = "-u";
     private const string GlobalRecordIdPattern = "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$";
     private const string DateFormat = "yyyy-MM-dd";
+    private const string AuditCategory = "EpiInfo.Audit";
 
     private const string UniqueKeyColumn = "UniqueKey";
     private const string RecStatusColumn = "RecStatus";
@@ -129,6 +132,7 @@ public sealed class StoredDataContractTests
         string[] baseAndPages = [tables.Base.Name, .. tables.Pages.Select(page => page.Name)];
 
         // POST: base row with both stamp pairs, one page row per page, nothing else written.
+        var beforePost = await ReadIdentityAsync(connection, tables, ct);
         var writesBeforePost = writes.Count;
         var (postStart, postEnd, created) = await SendTimedAsync(
             host.Client, HttpMethod.Post, $"/api/forms/{viewId}/records", Body(supplied, updated: false), ct);
@@ -148,6 +152,7 @@ public sealed class StoredDataContractTests
         }
 
         AssertWriteSteps(writes, writesBeforePost, "POST", id, baseAndPages);
+        var owned = await ProveCreatedRecordAsync(connection, tables, beforePost, id, uniqueKey, supplied, marker, ct);
         output.WriteLine($"Created {id} (UniqueKey {uniqueKey})");
         var afterPost = await ReadRowsAsync(connection, tables, id, ct);
 
@@ -155,18 +160,14 @@ public sealed class StoredDataContractTests
         Assert.Equal(uniqueKey, Convert.ToInt32(basePost[tables.Base.Column(UniqueKeyColumn)], CultureInfo.InvariantCulture));
         Assert.Equal(1, Convert.ToInt32(basePost[tables.Base.Column(RecStatusColumn)], CultureInfo.InvariantCulture));
         Assert.Equal(id, basePost[tables.Base.Column(GlobalRecordIdColumn)]);
-        Assert.Null(basePost[tables.Base.Column(ForeignKeyColumn)]);
+        AssertNoParent(basePost[tables.Base.Column(ForeignKeyColumn)]);
         Assert.Equal(logonName, basePost[tables.Base.Column(FirstSaveLogonNameColumn)]);
         Assert.Equal(logonName, basePost[tables.Base.Column(LastSaveLogonNameColumn)]);
         var firstSaveTime = AssertStampInWindow(basePost, tables.Base.Column(FirstSaveTimeColumn), postStart, postEnd);
         var lastSaveTime = AssertStampInWindow(basePost, tables.Base.Column(LastSaveTimeColumn), postStart, postEnd);
         Assert.Equal(firstSaveTime, lastSaveTime);
 
-        // The base table holds only the contract's columns; any other one stays NULL, as the writer never names it.
-        foreach (var column in tables.Base.Columns.Except(tables.BaseContractColumns, StringComparer.Ordinal))
-        {
-            Assert.True(basePost[column] is null, $"{tables.Base.Name}.{column} was written by the create");
-        }
+        AssertOtherBaseColumnsNull(tables, basePost);
 
         foreach (var page in tables.Pages)
         {
@@ -193,7 +194,8 @@ public sealed class StoredDataContractTests
         }
 
         // PUT must replace both sentinel stamps and store the new values on every page without other changes.
-        var beforePut = await SetLastSaveSentinelAsync(connection, tables, id, afterPost, PutSentinel, ct);
+        var beforePut = await SetLastSaveSentinelAsync(connection, tables, owned, marker, afterPost, PutSentinel, ct);
+        await AssertOwnsRecordAsync(connection, tables, owned, marker, ct);
         var writesBeforePut = writes.Count;
         var (putStart, putEnd, put) = await SendTimedAsync(
             host.Client, HttpMethod.Put, $"/api/forms/{viewId}/records/{id}", Body(supplied, updated: true), ct);
@@ -208,10 +210,8 @@ public sealed class StoredDataContractTests
 
         AssertWriteSteps(writes, writesBeforePut, "PUT", id, baseAndPages);
         var afterPut = await ReadRowsAsync(connection, tables, id, ct);
-        AssertLastSaveReplaced(tables.Base, beforePut, afterPut, logonName, putStart, putEnd);
-        AssertUnchangedExcept(beforePut.Base, afterPut.Base, tables.Base.Name,
-            tables.Base.Column(LastSaveLogonNameColumn), tables.Base.Column(LastSaveTimeColumn));
-        AssertUnchangedExcept(afterPost.Base, afterPut.Base, tables.Base.Name,
+        AssertUpdateStampsOnly(tables.Base, beforePut, afterPut, logonName, putStart, putEnd);
+        AssertUnchangedExcept(afterPost.Base, afterPut.Base,
             tables.Base.Column(LastSaveLogonNameColumn), tables.Base.Column(LastSaveTimeColumn));
         foreach (var page in tables.Pages)
         {
@@ -222,12 +222,14 @@ public sealed class StoredDataContractTests
             }
 
             var suppliedColumns = pageValues.Select(value => value.Column).ToArray();
-            AssertUnchangedExcept(beforePut.Pages[page.Name], afterPut.Pages[page.Name], page.Name, suppliedColumns);
-            AssertUnchangedExcept(afterPost.Pages[page.Name], afterPut.Pages[page.Name], page.Name, suppliedColumns);
+            AssertUnchangedExcept(beforePut.Pages[page.Name], afterPut.Pages[page.Name], suppliedColumns);
+            AssertUnchangedExcept(afterPost.Pages[page.Name], afterPut.Pages[page.Name], suppliedColumns);
         }
 
         // DELETE must replace both sentinel stamps, set RecStatus to 0 and leave all page values unchanged.
-        var beforeDelete = await SetLastSaveSentinelAsync(connection, tables, id, afterPut, DeleteSentinel, ct);
+        var updatedMarker = marker + UpdateSuffix;
+        var beforeDelete = await SetLastSaveSentinelAsync(connection, tables, owned, updatedMarker, afterPut, DeleteSentinel, ct);
+        await AssertOwnsRecordAsync(connection, tables, owned, updatedMarker, ct);
         var writesBeforeDelete = writes.Count;
         var (deleteStart, deleteEnd, deleted) = await SendTimedAsync(
             host.Client, HttpMethod.Delete, $"/api/forms/{viewId}/records/{id}", body: null, ct);
@@ -240,13 +242,13 @@ public sealed class StoredDataContractTests
         var afterDelete = await ReadRowsAsync(connection, tables, id, ct);
         Assert.Equal(0, Convert.ToInt32(afterDelete.Base[tables.Base.Column(RecStatusColumn)], CultureInfo.InvariantCulture));
         AssertLastSaveReplaced(tables.Base, beforeDelete, afterDelete, logonName, deleteStart, deleteEnd);
-        AssertUnchangedExcept(beforeDelete.Base, afterDelete.Base, tables.Base.Name,
+        AssertUnchangedExcept(beforeDelete.Base, afterDelete.Base,
             tables.Base.Column(RecStatusColumn),
             tables.Base.Column(LastSaveLogonNameColumn),
             tables.Base.Column(LastSaveTimeColumn));
         foreach (var page in tables.Pages)
         {
-            AssertUnchangedExcept(beforeDelete.Pages[page.Name], afterDelete.Pages[page.Name], page.Name);
+            AssertUnchangedExcept(beforeDelete.Pages[page.Name], afterDelete.Pages[page.Name]);
         }
 
         // A deleted record is still readable by id, with its stored values.
@@ -258,9 +260,12 @@ public sealed class StoredDataContractTests
             AssertResponseValues(read.RootElement, supplied, updated: true);
         }
 
-        // SQL Server equality matches the trailing space under any collation; the audit must use the stored id.
+        // Second DELETE must preserve both sentinel stamps and every other stored value. SQL Server equality
+        // matches the trailing space under any collation; the audit must use the stored id.
         var variantId = id + " ";
-        var beforeSecondDelete = await SetLastSaveSentinelAsync(connection, tables, id, afterDelete, SecondDeleteSentinel, ct);
+        var beforeSecondDelete = await SetLastSaveSentinelAsync(
+            connection, tables, owned, updatedMarker, afterDelete, SecondDeleteSentinel, ct);
+        await AssertOwnsRecordAsync(connection, tables, owned, updatedMarker, ct);
         var writesBeforeSecondDelete = writes.Count;
         using (var again = await host.Client.DeleteAsync($"/api/forms/{viewId}/records/{Uri.EscapeDataString(variantId)}", ct))
         {
@@ -272,10 +277,10 @@ public sealed class StoredDataContractTests
         Assert.Equal(0, secondDeleteWriteCount);
 
         var afterSecondDelete = await ReadRowsAsync(connection, tables, id, ct);
-        AssertUnchangedExcept(beforeSecondDelete.Base, afterSecondDelete.Base, tables.Base.Name);
+        AssertUnchangedExcept(beforeSecondDelete.Base, afterSecondDelete.Base);
         foreach (var page in tables.Pages)
         {
-            AssertUnchangedExcept(beforeSecondDelete.Pages[page.Name], afterSecondDelete.Pages[page.Name], page.Name);
+            AssertUnchangedExcept(beforeSecondDelete.Pages[page.Name], afterSecondDelete.Pages[page.Name]);
         }
 
         Assert.Equal(SecondDeleteSentinel.LogonName, afterSecondDelete.Base[tables.Base.Column(LastSaveLogonNameColumn)]);
@@ -314,6 +319,290 @@ public sealed class StoredDataContractTests
         output.WriteLine($"{operation}: {steps.Length} observed write step(s).");
         Assert.Equal(expectedTables, steps.Select(step => step.Table));
         Assert.All(steps, step => Assert.Equal(id, step.GlobalRecordId));
+    }
+
+    /// <summary>Independently checks the common stored-data shape, restricted to ids read from the seed scripts.</summary>
+    [Theory]
+    [InlineData("CaseReport")]
+    [InlineData("FoodHistory")]
+    public async Task SeededRowsCharacterizeTheStoredDataShape(string form)
+    {
+        var ct = CancellationToken.None;
+        var seed = SeededRows.For(form).ToDictionary(row => row.GlobalRecordId, row => row.RecStatus, StringComparer.Ordinal);
+        var ids = seed.Keys.Order(StringComparer.Ordinal).ToArray();
+        await using var connection = await fixture.Database.OpenAsync(ct);
+        var tables = await ReadFormTablesAsync(connection, form, ct);
+        var rows = await ReadSeedRowsAsync<(string Id, int UniqueKey, short RecStatus, string? Parent, DateTime? First, DateTime? Last)>(
+            connection, tables.Base, ids, ct, GlobalRecordIdColumn, UniqueKeyColumn, RecStatusColumn, ForeignKeyColumn,
+            FirstSaveTimeColumn, LastSaveTimeColumn);
+
+        Assert.True(ids.SequenceEqual(rows.Select(row => row.Id).Order(StringComparer.Ordinal)),
+            "Every seed id must occur exactly once in the base table.");
+        Assert.True(rows.Select(row => row.UniqueKey).Distinct().Count() == ids.Length, "Seeded base keys must be unique.");
+        Assert.True(rows.Any(row => row.First is null) && rows.Any(row => row.First is not null),
+            "The seed must hold both unstamped and stamped rows.");
+        foreach (var row in rows)
+        {
+            Assert.True(Regex.IsMatch(row.Id, GlobalRecordIdPattern), "The seed id must be lowercase and hyphenated.");
+            Assert.True(row.RecStatus is 0 or 1 && row.RecStatus == seed[row.Id], "The stored status must match the seed.");
+            AssertNoParent(row.Parent);
+
+            // The sample inserts have NULL stamps; the synthetic inserts have historical whole-second timestamps.
+            // Neither script establishes the current process identity, equal first/last stamps, or a save-call window.
+            Assert.True((row.First is null) == (row.Last is null), "Seed timestamp pairs must both be present or both absent.");
+            if (row.First is { } first)
+            {
+                AssertWholeSecond(first);
+            }
+
+            if (row.Last is { } last)
+            {
+                AssertWholeSecond(last);
+            }
+        }
+
+        foreach (var page in tables.Pages)
+        {
+            var pageIds = await ReadSeedRowsAsync<string>(connection, page, ids, ct, GlobalRecordIdColumn);
+            Assert.True(ids.SequenceEqual(pageIds.Order(StringComparer.Ordinal)),
+                "Each page must hold exactly one row per seed id under the same key.");
+        }
+    }
+
+    /// <summary>Each single corruption is rejected by an assertion also used by the live contract tests.</summary>
+    [Theory]
+    [InlineData("omitted page column")]
+    [InlineData("non-null FKEY")]
+    [InlineData("stamp outside window")]
+    [InlineData("sub-second stamp")]
+    [InlineData("unreplaced last-save time")]
+    [InlineData("unreplaced last-save logon")]
+    [InlineData("non-contract base column")]
+    [InlineData("second matching base row")]
+    [InlineData("pre-existing id")]
+    [InlineData("wrong unique key")]
+    [InlineData("wrong marker")]
+    [InlineData("second page addition")]
+    [InlineData("extra distinct page row after POST")]
+    public void ContractAssertionsRejectCorruptedSnapshots(string corruption)
+    {
+        const string id = "12345678-0000-0000-0000-123456789abc";
+        const string otherId = "12345678-0000-0000-0000-123456789abd";
+        const string extraId = "12345678-0000-0000-0000-123456789abe";
+        const string page = "Page";
+        const string marker = "it-owned";
+        const string logon = "writer";
+        const string extraColumn = "Unwritten";
+        var start = new DateTime(2020, 1, 1, 0, 0, 0);
+        var end = start.AddSeconds(1);
+        var beforePage = new Dictionary<string, object?> { [MarkerField] = marker };
+        var afterPage = new Dictionary<string, object?>(beforePage);
+        var baseRow = new Dictionary<string, object?>
+        {
+            [UniqueKeyColumn] = 2,
+            [GlobalRecordIdColumn] = id,
+            [RecStatusColumn] = 1,
+            [ForeignKeyColumn] = null,
+            [FirstSaveLogonNameColumn] = logon,
+            [FirstSaveTimeColumn] = start,
+            [LastSaveLogonNameColumn] = logon,
+            [LastSaveTimeColumn] = start,
+            [extraColumn] = null,
+        };
+        var table = new TableInfo("Base", null, baseRow.Keys.ToArray());
+        var tables = new FormTables(1, table, []);
+        var beforeStamp = new Dictionary<string, object?>(baseRow)
+        {
+            [LastSaveLogonNameColumn] = PutSentinel.LogonName,
+            [LastSaveTimeColumn] = end,
+        };
+        var pages = new Dictionary<string, IReadOnlyDictionary<string, object?>>();
+        var before = new FormRows(beforeStamp, pages);
+        var after = new FormRows(baseRow, pages);
+        var beforeIdentity = new FormIdentity([(otherId, 1)], new Dictionary<string, string[]> { [page] = [otherId] });
+        var pageIds = new Dictionary<string, string[]> { [page] = [id, otherId] };
+        var identity = new FormIdentity([(otherId, 1), (id, 2)], pageIds);
+        var owned = new OwnedRecord(id, 2, beforeIdentity, new SuppliedValue(MarkerField, "text", page, MarkerField, marker, marker));
+        IReadOnlyList<(string Id, int UniqueKey)> matching = [(id, 2)];
+        string?[] markers = [marker];
+
+        (Action Check, Action Corrupt) control = corruption switch
+        {
+            "omitted page column" => (() => AssertUnchangedExcept(beforePage, afterPage), () => afterPage[MarkerField] = null),
+            "non-null FKEY" => (() => AssertNoParent(baseRow[ForeignKeyColumn]), () => baseRow[ForeignKeyColumn] = otherId),
+            "stamp outside window" => (CheckStamp, () => baseRow[LastSaveTimeColumn] = start.AddSeconds(-1)),
+            "sub-second stamp" => (CheckStamp, () => baseRow[LastSaveTimeColumn] = start.AddMilliseconds(500)),
+            "unreplaced last-save time" => (CheckLastSave, () => baseRow[LastSaveTimeColumn] = beforeStamp[LastSaveTimeColumn]),
+            "unreplaced last-save logon" => (CheckLastSave, () => baseRow[LastSaveLogonNameColumn] = PutSentinel.LogonName),
+            "non-contract base column" => (() => AssertOtherBaseColumnsNull(tables, baseRow), () => baseRow[extraColumn] = logon),
+            "second matching base row" => (CheckOwnership, () => matching = [.. matching, (id, 3)]),
+            "pre-existing id" => (CheckOwnership, () => owned = owned with
+            { BeforePost = beforeIdentity with { Base = [.. beforeIdentity.Base, (id, 3)] } }),
+            "wrong unique key" => (CheckOwnership, () => matching = [(id, 3)]),
+            "wrong marker" => (CheckOwnership, () => markers[0] = null),
+            "second page addition" => (CheckOwnership, () => pageIds[page] = [id, id, otherId]),
+            "extra distinct page row after POST" => (CheckOwnership, () => pageIds[page] = [id, otherId, extraId]),
+            _ => throw new ArgumentOutOfRangeException(nameof(corruption)),
+        };
+
+        control.Check();
+        control.Corrupt();
+        Assert.ThrowsAny<Xunit.Sdk.XunitException>(control.Check);
+
+        void CheckStamp() => AssertStampInWindow(baseRow, LastSaveTimeColumn, start, end);
+        void CheckLastSave() => AssertLastSaveReplaced(table, before, after, logon, start, end);
+        void CheckOwnership() => AssertOwnedIdentity(owned, identity, matching, markers, marker);
+    }
+
+    /// <summary>FoodHistory PUT clears only the supplied column and repairs a missing page only when supplied.</summary>
+    [Fact]
+    public async Task PartialUpdateClearsOneColumnAndRepairsMissingPage()
+    {
+        const string form = "FoodHistory";
+        var ct = CancellationToken.None;
+        var logonName = PlatformLogonName();
+        await using var host = await ApiHost.StartAsync(new ApiHostOptions { Connection = ApiHostConnection.TestDatabase }, ct);
+        await using var connection = await fixture.Database.OpenAsync(ct);
+        var tables = await ReadFormTablesAsync(connection, form, ct);
+        var viewId = await ResolveViewIdAsync(host.Client, form, ct);
+        Assert.True(viewId == tables.ViewId && tables.Pages.Count == 2, "The form must have two page tables.");
+        var firstPage = tables.Pages[0];
+        var secondPage = tables.Pages[1];
+        using var definition = await GetJsonAsync(host.Client, $"/api/forms/{viewId}", HttpStatusCode.OK, "GET definition", ct);
+        var marker = $"it-{Guid.NewGuid():N}";
+        var candidates = ChooseValues(definition.RootElement, tables, marker);
+        var markerField = candidates.Single(value => string.Equals(value.Field, MarkerField, StringComparison.OrdinalIgnoreCase));
+        var firstPageFields = definition.RootElement.GetProperty("pages").EnumerateArray()
+            .Single(page => page.GetProperty("pageId").GetInt32() == firstPage.PageId).GetProperty("fields");
+        var clearField = candidates.FirstOrDefault(value => value.Table == firstPage.Name && value != markerField
+            && firstPageFields.EnumerateArray().Any(field => HasName(field, value.Field)
+                && !field.GetProperty("validation").GetProperty("required").GetBoolean()));
+        var repairField = candidates.FirstOrDefault(value => value.Table == secondPage.Name);
+        Assert.True(markerField.Table == firstPage.Name && clearField is not null && repairField is not null,
+            "The first page must hold the marker and a nullable test field, and the second a writable test field.");
+        SuppliedValue[] supplied = [markerField, clearField, repairField];
+
+        var recordsPath = $"/api/forms/{viewId}/records";
+        var beforePost = await ReadIdentityAsync(connection, tables, ct);
+        var (_, _, created) = await SendTimedAsync(host.Client, HttpMethod.Post, recordsPath, Body(supplied, updated: false), ct);
+        OwnedRecord owned;
+        using (created)
+        {
+            Assert.True(created.StatusCode == HttpStatusCode.Created, $"POST: expected 201, got {(int)created.StatusCode}.");
+            using var record = await ReadJsonAsync(created, HttpStatusCode.Created, "POST partial-update record", ct);
+            var root = record.RootElement;
+            var id = root.GetProperty("globalRecordId").GetString() ?? string.Empty;
+            Assert.True(Regex.IsMatch(id, GlobalRecordIdPattern), "POST must return a lowercase hyphenated record id.");
+            owned = await ProveCreatedRecordAsync(connection, tables, beforePost, id,
+                root.GetProperty("uniqueKey").GetInt32(), supplied, marker, ct);
+        }
+
+        var recordPath = $"{recordsPath}/{owned.Id}";
+        var afterPost = await ReadRowsAsync(connection, tables, owned.Id, ct);
+        Assert.True(Equals(clearField.Stored(updated: false), afterPost.Pages[firstPage.Name][clearField.Column]),
+            "POST must populate the field that will be cleared.");
+        Assert.True(Equals(repairField.Stored(updated: false), afterPost.Pages[secondPage.Name][repairField.Column]),
+            "POST must populate an omitted field on the second page.");
+
+        var beforeClear = await SetLastSaveSentinelAsync(connection, tables, owned, marker, afterPost, PutSentinel, ct);
+        await AssertOwnsRecordAsync(connection, tables, owned, marker, ct);
+        var (clearStart, clearEnd, cleared) = await SendTimedAsync(host.Client, HttpMethod.Put, recordPath,
+            Body(new Dictionary<string, object?> { [clearField.Field] = null }), ct);
+        using (cleared)
+        {
+            Assert.True(cleared.StatusCode == HttpStatusCode.OK, $"PUT null: expected 200, got {(int)cleared.StatusCode}.");
+        }
+
+        var afterClear = await ReadRowsAsync(connection, tables, owned.Id, ct);
+        Assert.True(afterClear.Pages[firstPage.Name][clearField.Column] is null, "PUT must store NULL for the supplied field.");
+        AssertUnchangedExcept(beforeClear.Pages[firstPage.Name], afterClear.Pages[firstPage.Name], clearField.Column);
+        AssertUnchangedExcept(beforeClear.Pages[secondPage.Name], afterClear.Pages[secondPage.Name]);
+        AssertUpdateStampsOnly(tables.Base, beforeClear, afterClear, logonName, clearStart, clearEnd);
+
+        // Tests only create, update or soft-delete their own rows, never physically delete them. Seed a record as if
+        // it were saved before its second page existed.
+        var repairMarker = $"it-{Guid.NewGuid():N}";
+        var firstSave = (LogonName: "it-sentinel:repair-first", Time: new DateTime(2000, 1, 4, 0, 0, 0));
+        var lastSave = (LogonName: "it-sentinel:repair-last", Time: new DateTime(2000, 1, 5, 0, 0, 0));
+        var repairOwned = await InsertRepairRecordAsync(connection, tables, firstPage, markerField, repairMarker,
+            firstSave, lastSave, ct);
+        await AssertOwnsRecordAsync(connection, tables, repairOwned, repairMarker, ct, intentionallyMissingPage: secondPage.Name);
+        var beforeRepair = await ReadRowsAsync(connection, tables with { Pages = [firstPage] }, repairOwned.Id, ct);
+        var baseTable = tables.Base;
+        Assert.True(Equals((short)1, beforeRepair.Base[baseTable.Column(RecStatusColumn)]), "The repair record must be active.");
+        AssertNoParent(beforeRepair.Base[baseTable.Column(ForeignKeyColumn)]);
+        Assert.True(Equals(firstSave.LogonName, beforeRepair.Base[baseTable.Column(FirstSaveLogonNameColumn)]) &&
+            Equals(firstSave.Time, beforeRepair.Base[baseTable.Column(FirstSaveTimeColumn)]), "The first-save sentinels were not stored.");
+        Assert.True(Equals(lastSave.LogonName, beforeRepair.Base[baseTable.Column(LastSaveLogonNameColumn)]) &&
+            Equals(lastSave.Time, beforeRepair.Base[baseTable.Column(LastSaveTimeColumn)]), "The last-save sentinels were not stored.");
+
+        var idColumn = secondPage.Column(GlobalRecordIdColumn);
+        var countSecondPage = new CommandDefinition(
+            $"SELECT COUNT(*) FROM {QuoteTable(secondPage.Name)} WHERE {QuoteColumn(idColumn)} = @id",
+            new { id = repairOwned.Id }, cancellationToken: ct);
+        Assert.True(await connection.QuerySingleAsync<int>(countSecondPage) == 0, "The repair record must start without a second-page row.");
+
+        var repairValue = repairField.Json(updated: true);
+        var (repairStart, repairEnd, repaired) = await SendTimedAsync(host.Client, HttpMethod.Put, $"{recordsPath}/{repairOwned.Id}",
+            Body(new Dictionary<string, object?> { [repairField.Field] = repairValue }), ct);
+        using (repaired)
+        {
+            Assert.True(repaired.StatusCode == HttpStatusCode.OK, "PUT repair must return 200.");
+            Assert.True(await connection.QuerySingleAsync<int>(countSecondPage) == 1, "PUT repair must add exactly one second-page row.");
+            await AssertOwnsRecordAsync(connection, tables, repairOwned, repairMarker, ct);
+            var afterRepair = await ReadRowsAsync(connection, tables, repairOwned.Id, ct);
+            var repairedPage = afterRepair.Pages[secondPage.Name];
+            Assert.True(Equals(repairOwned.Id, repairedPage[idColumn]), "The repaired page must use the owned record id.");
+            Assert.True(Equals(repairField.Stored(updated: true), repairedPage[repairField.Column]),
+                "The repaired page must store the supplied value.");
+            Assert.True(repairedPage.All(column => column.Key == idColumn || column.Key == repairField.Column || column.Value is null),
+                "Every omitted column on the repaired page must be NULL.");
+            AssertUnchangedExcept(beforeRepair.Pages[firstPage.Name], afterRepair.Pages[firstPage.Name]);
+            AssertUpdateStampsOnly(baseTable, beforeRepair, afterRepair, logonName, repairStart, repairEnd);
+
+            Assert.True(repaired.Content.Headers.ContentType?.MediaType == "application/json", "PUT repair must return JSON.");
+            using var record = JsonDocument.Parse(await repaired.Content.ReadAsStringAsync(ct));
+            var expected = JsonSerializer.SerializeToElement(repairValue);
+            Assert.True(record.RootElement.GetProperty("values").TryGetProperty(repairField.Field, out var actual)
+                && JsonElement.DeepEquals(expected, actual), "The PUT response must return the repaired value.");
+        }
+    }
+
+    private static async Task<OwnedRecord> InsertRepairRecordAsync(
+        SqlConnection connection, FormTables tables, TableInfo firstPage, SuppliedValue markerField, string marker,
+        (string LogonName, DateTime Time) firstSave, (string LogonName, DateTime Time) lastSave, CancellationToken ct)
+    {
+        var beforeInsert = await ReadIdentityAsync(connection, tables, ct);
+        var id = Guid.NewGuid().ToString("D");
+        var baseTable = tables.Base;
+        string[] contractColumns =
+        [
+            GlobalRecordIdColumn, RecStatusColumn, ForeignKeyColumn, FirstSaveLogonNameColumn, FirstSaveTimeColumn,
+            LastSaveLogonNameColumn, LastSaveTimeColumn,
+        ];
+        var baseColumns = string.Join(", ", contractColumns.Select(column => QuoteColumn(baseTable.Column(column))));
+        await using var transaction = await connection.BeginTransactionAsync(ct);
+        var uniqueKey = await connection.QuerySingleAsync<int>(new CommandDefinition(
+            $"INSERT INTO {QuoteTable(baseTable.Name)} ({baseColumns}) " +
+            $"OUTPUT INSERTED.{QuoteColumn(baseTable.Column(UniqueKeyColumn))} " +
+            "VALUES (@id, @status, @parent, @firstLogon, @firstTime, @lastLogon, @lastTime)",
+            new
+            {
+                id,
+                status = (short)1,
+                parent = (string?)null,
+                firstLogon = firstSave.LogonName,
+                firstTime = firstSave.Time,
+                lastLogon = lastSave.LogonName,
+                lastTime = lastSave.Time,
+            }, transaction, cancellationToken: ct));
+        var affected = await connection.ExecuteAsync(new CommandDefinition(
+            $"INSERT INTO {QuoteTable(firstPage.Name)} ({QuoteColumn(firstPage.Column(GlobalRecordIdColumn))}, " +
+            $"{QuoteColumn(markerField.Column)}) VALUES (@id, @marker)",
+            new { id, marker }, transaction, cancellationToken: ct));
+        Assert.True(affected == 1, "The repair setup must insert exactly one first-page row.");
+        await transaction.CommitAsync(ct);
+        return new OwnedRecord(id, uniqueKey, beforeInsert, markerField with { Initial = marker, Updated = marker + UpdateSuffix });
     }
 
     // The stored-data contract's logon stamp: the Windows identity on Windows, as legacy writes it, and the process
@@ -430,9 +719,12 @@ public sealed class StoredDataContractTests
 
     private static string Body(IReadOnlyList<SuppliedValue> supplied, bool updated)
     {
-        var values = supplied.ToDictionary(value => value.Field, value => value.Json(updated), StringComparer.Ordinal);
-        return JsonSerializer.Serialize(new Dictionary<string, object> { ["values"] = values });
+        var values = supplied.ToDictionary(value => value.Field, value => (object?)value.Json(updated), StringComparer.Ordinal);
+        return Body(values);
     }
+
+    private static string Body(Dictionary<string, object?> values) =>
+        JsonSerializer.Serialize(new Dictionary<string, object> { ["values"] = values });
 
     // A record response carries every supplied field under its stored name with the JSON scalar of its family.
     private static void AssertResponseValues(JsonElement record, IReadOnlyList<SuppliedValue> supplied, bool updated)
@@ -470,16 +762,37 @@ public sealed class StoredDataContractTests
         Assert.True(Equals(expected, actual),
             $"{table}.{column}: expected {Describe(expected)}, stored {Describe(actual)}");
 
+    private static void AssertNoParent(object? parent) => Assert.True(parent is null, "FKEY must be NULL.");
+
+    private static void AssertOtherBaseColumnsNull(FormTables tables, IReadOnlyDictionary<string, object?> baseRow)
+    {
+        foreach (var column in tables.Base.Columns.Except(tables.BaseContractColumns, StringComparer.Ordinal))
+        {
+            Assert.True(baseRow[column] is null, "Columns outside the base contract must stay NULL on create.");
+        }
+    }
+
     // A stamp time is a whole-second datetime inside the call's window; DateTimeKind is ignored, as SQL Server
     // returns Unspecified.
     private static DateTime AssertStampInWindow(
         IReadOnlyDictionary<string, object?> row, string column, DateTime startSecond, DateTime end)
     {
-        var stamp = Assert.IsType<DateTime>(row[column]);
-        Assert.True(stamp.Ticks % TimeSpan.TicksPerSecond == 0, $"{column} {stamp:O} has a sub-second part");
-        Assert.True(stamp.Ticks >= startSecond.Ticks && stamp.Ticks <= end.Ticks,
-            $"{column} {stamp:O} lies outside the call window [{startSecond:O}, {end:O}]");
+        var value = row[column];
+        Assert.True(value is DateTime, "The save stamp must be a datetime.");
+        var stamp = (DateTime)value;
+        AssertWholeSecond(stamp);
+        Assert.True(stamp.Ticks >= startSecond.Ticks && stamp.Ticks <= end.Ticks, "The save stamp must be in the call window.");
         return stamp;
+    }
+
+    private static void AssertWholeSecond(DateTime stamp) =>
+        Assert.True(stamp.Ticks % TimeSpan.TicksPerSecond == 0, "The save stamp must have whole-second precision.");
+
+    private static void AssertUpdateStampsOnly(
+        TableInfo table, FormRows before, FormRows after, string logonName, DateTime startSecond, DateTime end)
+    {
+        AssertLastSaveReplaced(table, before, after, logonName, startSecond, end);
+        AssertUnchangedExcept(before.Base, after.Base, table.Column(LastSaveLogonNameColumn), table.Column(LastSaveTimeColumn));
     }
 
     private static void AssertLastSaveReplaced(
@@ -487,19 +800,18 @@ public sealed class StoredDataContractTests
     {
         var nameColumn = table.Column(LastSaveLogonNameColumn);
         var timeColumn = table.Column(LastSaveTimeColumn);
-        Assert.NotEqual(before.Base[nameColumn], after.Base[nameColumn]);
-        Assert.NotEqual(before.Base[timeColumn], after.Base[timeColumn]);
-        Assert.Equal(logonName, after.Base[nameColumn]);
+        Assert.True(!Equals(before.Base[nameColumn], after.Base[nameColumn]), "The last-save logon sentinel was not replaced.");
+        Assert.True(!Equals(before.Base[timeColumn], after.Base[timeColumn]), "The last-save time sentinel was not replaced.");
+        Assert.True(Equals(logonName, after.Base[nameColumn]), "The last-save logon must be the API process identity.");
         AssertStampInWindow(after.Base, timeColumn, startSecond, end);
     }
 
     private static void AssertUnchangedExcept(
         IReadOnlyDictionary<string, object?> before,
         IReadOnlyDictionary<string, object?> after,
-        string table,
         params string[] changed)
     {
-        Assert.Equal(before.Keys.Order(StringComparer.Ordinal), after.Keys.Order(StringComparer.Ordinal));
+        Assert.True(before.Count == after.Count && before.Keys.All(after.ContainsKey), "The snapshot column sets differ.");
         foreach (var (column, value) in before)
         {
             if (changed.Contains(column, StringComparer.Ordinal))
@@ -507,8 +819,7 @@ public sealed class StoredDataContractTests
                 continue;
             }
 
-            Assert.True(Equals(value, after[column]),
-                $"{table}.{column} changed from {Describe(value)} to {Describe(after[column])}");
+            Assert.True(Equals(value, after[column]), "A column outside the expected changes did not stay unchanged.");
         }
     }
 
@@ -528,19 +839,15 @@ public sealed class StoredDataContractTests
     private static void AssertAuditEntries(
         LogCapture logs, int viewId, string id, string variantId, string marker, IReadOnlyList<SuppliedValue> supplied)
     {
-        var auditEntries = logs.AuditEntries;
-        Assert.DoesNotContain(auditEntries, entry => string.Equals(
-            entry.State.GetValueOrDefault(nameof(WriteAudit.GlobalRecordId)), variantId, StringComparison.Ordinal));
-
-        var entries = auditEntries
-            .Where(entry => string.Equals(
-                entry.State.GetValueOrDefault(nameof(WriteAudit.GlobalRecordId)), id, StringComparison.Ordinal))
-            .ToArray();
-
-        Assert.True(
-            new string?[] { WriteAudit.Create, WriteAudit.Update, WriteAudit.Delete, WriteAudit.DeleteUnchanged }
-                .SequenceEqual(entries.Select(entry => entry.State.GetValueOrDefault(nameof(WriteAudit.Operation))), StringComparer.Ordinal),
-            $"Expected create, update, delete, delete-unchanged audit operations in order; found {entries.Length} entries.");
+        var entries = logs.InCategory(AuditCategory);
+        Assert.False(entries.Any(entry => string.Equals(
+                entry.State.GetValueOrDefault("GlobalRecordId"), variantId, StringComparison.Ordinal)),
+            "No audit entry may carry the equivalent id supplied on the second DELETE.");
+        string[] operations = ["create", "update", "delete", "delete-unchanged"];
+        Assert.True(operations.SequenceEqual(entries.Select(entry => entry.State.GetValueOrDefault("Operation")), StringComparer.Ordinal),
+            "The audit category must contain exactly the four expected operations in order.");
+        var expectedKeys = new HashSet<string>(["Operation", "ViewId", "GlobalRecordId"], StringComparer.Ordinal);
+        var expectedViewId = viewId.ToString(CultureInfo.InvariantCulture);
 
         // Only the text forms of the supplied values are searched: number and checkbox values render as digits and
         // words that the form id and the record id may legitimately contain.
@@ -553,10 +860,14 @@ public sealed class StoredDataContractTests
 
         foreach (var entry in entries)
         {
-            Assert.Equal(LogLevel.Information, entry.Level);
-            Assert.True(string.Equals(viewId.ToString(CultureInfo.InvariantCulture),
-                entry.State.GetValueOrDefault(nameof(WriteAudit.ViewId)), StringComparison.Ordinal),
-                "An audit entry has the wrong view id.");
+            Assert.True(entry.Level == LogLevel.Information, "Every audit entry must be Information.");
+            // LogCapture retains the logging framework's message template alongside the payload.
+            Assert.True(expectedKeys.SetEquals(entry.State.Keys.Where(key => key != "{OriginalFormat}")),
+                "The audit payload must contain exactly Operation, ViewId and GlobalRecordId.");
+            Assert.True(string.Equals(expectedViewId, entry.State["ViewId"], StringComparison.Ordinal),
+                "Every audit entry must identify the requested form.");
+            Assert.True(string.Equals(id, entry.State["GlobalRecordId"], StringComparison.Ordinal),
+                "Every audit entry must identify the saved record.");
             foreach (var text in forbidden)
             {
                 Assert.False(entry.Message.Contains(text, StringComparison.Ordinal),
@@ -615,27 +926,122 @@ public sealed class StoredDataContractTests
         return new TableInfo(name, pageId, columns);
     }
 
+    private static async Task<List<T>> ReadSeedRowsAsync<T>(
+        SqlConnection connection, TableInfo table, string[] ids, CancellationToken ct, params string[] columns)
+    {
+        var select = string.Join(", ", columns.Select(column => QuoteColumn(table.Column(column))));
+        var sql = $"SELECT {select} FROM {QuoteTable(table.Name)} WHERE {QuoteColumn(table.Column(GlobalRecordIdColumn))} IN @ids";
+        var result = new List<T>();
+        // Dapper expands @ids into parameters; batch below SQL Server's parameter limit.
+        foreach (var batch in ids.Chunk(500))
+        {
+            result.AddRange(await connection.QueryAsync<T>(new CommandDefinition(sql, new { ids = batch }, cancellationToken: ct)));
+        }
+
+        return result;
+    }
+
+    private static async Task<FormIdentity> ReadIdentityAsync(SqlConnection connection, FormTables tables, CancellationToken ct)
+    {
+        var baseRows = (await connection.QueryAsync<(string Id, int UniqueKey)>(new CommandDefinition(
+            $"{BaseIdentityQuery(tables.Base)} ORDER BY {QuoteColumn(tables.Base.Column(UniqueKeyColumn))}",
+            cancellationToken: ct))).ToArray();
+        var pageIds = new Dictionary<string, string[]>(StringComparer.Ordinal);
+        foreach (var page in tables.Pages)
+        {
+            pageIds.Add(page.Name, await ReadPageIdsAsync(connection, page, ct));
+        }
+
+        return new FormIdentity(baseRows, pageIds);
+    }
+
+    private static string BaseIdentityQuery(TableInfo table) =>
+        $"SELECT {QuoteColumn(table.Column(GlobalRecordIdColumn))}, {QuoteColumn(table.Column(UniqueKeyColumn))} " +
+        $"FROM {QuoteTable(table.Name)}";
+
+    private static async Task<string[]> ReadPageIdsAsync(SqlConnection connection, TableInfo page, CancellationToken ct) =>
+        (await connection.QueryAsync<string>(new CommandDefinition(
+            $"SELECT {QuoteColumn(page.Column(GlobalRecordIdColumn))} FROM {QuoteTable(page.Name)}",
+            cancellationToken: ct))).Order(StringComparer.Ordinal).ToArray();
+
+    private static async Task<OwnedRecord> ProveCreatedRecordAsync(
+        SqlConnection connection, FormTables tables, FormIdentity beforePost, string id, int uniqueKey,
+        IReadOnlyList<SuppliedValue> supplied, string marker, CancellationToken ct)
+    {
+        var markerField = supplied.Single(value => string.Equals(value.Field, MarkerField, StringComparison.OrdinalIgnoreCase));
+        var owned = new OwnedRecord(id, uniqueKey, beforePost, markerField);
+        await AssertOwnsRecordAsync(connection, tables, owned, marker, ct);
+        return owned;
+    }
+
+    // The snapshots retain duplicate rows: only one occurrence of the owned identity may have been added.
+    private static bool HasOnlyOwnedRowAdded<T>(IReadOnlyList<T> before, IReadOnlyList<T> after, T owned)
+    {
+        var comparer = EqualityComparer<T>.Default;
+        return after.Count(row => comparer.Equals(row, owned)) == 1 &&
+            before.SequenceEqual(after.Where(row => !comparer.Equals(row, owned)));
+    }
+
+    private static async Task AssertOwnsRecordAsync(
+        SqlConnection connection, FormTables tables, OwnedRecord owned, string expectedMarker, CancellationToken ct,
+        string? intentionallyMissingPage = null)
+    {
+        var identity = await ReadIdentityAsync(connection, tables, ct);
+        var id = owned.Id;
+        // Also check the SQL match used by writes, which follows the column collation.
+        var baseRows = (await connection.QueryAsync<(string Id, int UniqueKey)>(new CommandDefinition(
+            $"{BaseIdentityQuery(tables.Base)} WHERE {QuoteColumn(tables.Base.Column(GlobalRecordIdColumn))} = @id",
+            new { id }, cancellationToken: ct))).ToArray();
+        var page = tables.Pages.Single(table => table.Name == owned.MarkerField.Table);
+        var markers = (await connection.QueryAsync<string?>(new CommandDefinition(
+            $"SELECT {QuoteColumn(owned.MarkerField.Column)} FROM {QuoteTable(page.Name)} " +
+            $"WHERE {QuoteColumn(page.Column(GlobalRecordIdColumn))} = @id",
+            new { id }, cancellationToken: ct))).ToArray();
+        AssertOwnedIdentity(owned, identity, baseRows, markers, expectedMarker, intentionallyMissingPage);
+    }
+
+    private static void AssertOwnedIdentity(
+        OwnedRecord owned, FormIdentity identity, IReadOnlyList<(string Id, int UniqueKey)> baseRows,
+        IReadOnlyList<string?> markers, string expectedMarker, string? intentionallyMissingPage = null)
+    {
+        var before = owned.BeforePost;
+        var pair = (owned.Id, owned.UniqueKey);
+        Assert.True(!before.Base.Any(row => string.Equals(row.Id, owned.Id, StringComparison.OrdinalIgnoreCase)) &&
+            HasOnlyOwnedRowAdded(before.Base, identity.Base, pair) &&
+            baseRows.Count == 1 && baseRows[0] == pair &&
+            (intentionallyMissingPage is null || before.PageIds.ContainsKey(intentionallyMissingPage)) &&
+            before.PageIds.Count == identity.PageIds.Count &&
+            before.PageIds.All(page => identity.PageIds.TryGetValue(page.Key, out var ids) &&
+                (page.Key == intentionallyMissingPage
+                    ? page.Value.SequenceEqual(ids)
+                    : HasOnlyOwnedRowAdded(page.Value, ids, owned.Id))) &&
+            markers.Count == 1 && string.Equals(markers[0], expectedMarker, StringComparison.Ordinal),
+            "The record is not uniquely owned by this test; no follow-up write is allowed.");
+    }
+
     // Snapshot the sentinel setup itself so only the API call is responsible for differences after this point.
     private static async Task<FormRows> SetLastSaveSentinelAsync(
-        SqlConnection connection, FormTables tables, string id, FormRows before,
+        SqlConnection connection, FormTables tables, OwnedRecord owned, string expectedMarker, FormRows before,
         (string LogonName, DateTime Time) sentinel, CancellationToken ct)
     {
         var nameColumn = tables.Base.Column(LastSaveLogonNameColumn);
         var timeColumn = tables.Base.Column(LastSaveTimeColumn);
+        await AssertOwnsRecordAsync(connection, tables, owned, expectedMarker, ct);
         var affected = await connection.ExecuteAsync(new CommandDefinition(
             $"UPDATE {QuoteTable(tables.Base.Name)} SET {QuoteColumn(nameColumn)} = @name, {QuoteColumn(timeColumn)} = @time " +
-            $"WHERE {QuoteColumn(tables.Base.Column(GlobalRecordIdColumn))} = @id",
-            new { name = sentinel.LogonName, time = sentinel.Time, id },
+            $"WHERE {QuoteColumn(tables.Base.Column(GlobalRecordIdColumn))} = @id " +
+            $"AND {QuoteColumn(tables.Base.Column(UniqueKeyColumn))} = @uniqueKey",
+            new { name = sentinel.LogonName, time = sentinel.Time, id = owned.Id, uniqueKey = owned.UniqueKey },
             cancellationToken: ct));
-        Assert.Equal(1, affected);
+        Assert.True(affected == 1, "The sentinel update must affect exactly one owned base row.");
 
-        var snapshot = await ReadRowsAsync(connection, tables, id, ct);
-        Assert.Equal(sentinel.LogonName, snapshot.Base[nameColumn]);
-        Assert.Equal(sentinel.Time, snapshot.Base[timeColumn]);
-        AssertUnchangedExcept(before.Base, snapshot.Base, tables.Base.Name, nameColumn, timeColumn);
+        var snapshot = await ReadRowsAsync(connection, tables, owned.Id, ct);
+        Assert.True(Equals(sentinel.LogonName, snapshot.Base[nameColumn]), "The sentinel logon name was not stored.");
+        Assert.True(Equals(sentinel.Time, snapshot.Base[timeColumn]), "The sentinel time was not stored.");
+        AssertUnchangedExcept(before.Base, snapshot.Base, nameColumn, timeColumn);
         foreach (var page in tables.Pages)
         {
-            AssertUnchangedExcept(before.Pages[page.Name], snapshot.Pages[page.Name], page.Name);
+            AssertUnchangedExcept(before.Pages[page.Name], snapshot.Pages[page.Name]);
         }
 
         return snapshot;
@@ -662,7 +1068,7 @@ public sealed class StoredDataContractTests
         var sql = $"SELECT {string.Join(", ", table.Columns.Select(QuoteColumn))} FROM {QuoteTable(table.Name)} " +
             $"WHERE {QuoteColumn(table.Column(GlobalRecordIdColumn))} = @id";
         var rows = (await connection.QueryAsync(new CommandDefinition(sql, new { id }, cancellationToken: ct))).ToArray();
-        Assert.True(rows.Length == 1, $"{table.Name} holds {rows.Length} row(s) with GlobalRecordId {id}");
+        Assert.True(rows.Length == 1, "The snapshot must contain exactly one row for the record id.");
 
         var row = new Dictionary<string, object?>(StringComparer.Ordinal);
         foreach (var (column, value) in (IDictionary<string, object>)rows[0])
@@ -886,6 +1292,11 @@ public sealed class StoredDataContractTests
             Base.Column(LastSaveTimeColumn),
         ];
     }
+
+    private sealed record FormIdentity(
+        IReadOnlyList<(string Id, int UniqueKey)> Base, IReadOnlyDictionary<string, string[]> PageIds);
+
+    private sealed record OwnedRecord(string Id, int UniqueKey, FormIdentity BeforePost, SuppliedValue MarkerField);
 
     private sealed record FormRows(
         IReadOnlyDictionary<string, object?> Base,

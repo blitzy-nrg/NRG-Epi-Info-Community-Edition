@@ -134,6 +134,7 @@ Notes:
 - On a Linux host without the browser's system libraries, run `npx playwright install --with-deps chromium` as root instead of the plain install.
 - `npm run e2e` starts the API itself (`dotnet run --project ../src/EpiInfo.Api/EpiInfo.Api.csproj --no-launch-profile`) with `ConnectionStrings__EpiInfo` on the port of `E2E_BASE_URL`, serves the built `web/dist` (so `npm run build` comes first), and fails if that port is already in use.
 - The tests that need no database run with `dotnet test EpiInfo.Web.sln --filter "Category!=Integration"`. Integration tests fail, never skip, when the database is unreachable, and their message names `SQL_HOST`.
+- The SQL fault-injection proxy used by `CommandTimeoutTests`, `HealthTests` and `TransactionalSaveTests` needs a TCP endpoint for the configured data source. Use `host,port` in the connection string (or in `SQL_HOST` when using the fallback); an explicit port is recommended and required behind port mapping or NAT. Without a port, the default instance uses 1433. For a named instance, the configured login reads its own connection's local TCP port over a forced TCP connection, with no additional server permissions. `(localdb)`, non-TCP data sources, and named instances whose port cannot be resolved fail with `The test proxy could not resolve a SQL Server TCP endpoint (SQL_HOST=<host label>).`
 
 ### Development loop
 

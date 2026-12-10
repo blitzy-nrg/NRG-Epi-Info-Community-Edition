@@ -2,7 +2,9 @@ using System.Data;
 using System.Diagnostics;
 using System.Globalization;
 using System.Net;
+using System.Net.Http.Json;
 using System.Net.Sockets;
+using System.Text.Json;
 using EpiInfo.Api.Tests.Infrastructure;
 using EpiInfo.Data;
 using EpiInfo.Data.Sql;
@@ -18,11 +20,12 @@ namespace EpiInfo.Api.Tests.Integration;
 /// <summary>
 /// Proves the command timeout, an intentional change from legacy's 1,500 seconds: 30 seconds unless
 /// <c>Database:CommandTimeoutSeconds</c> sets it, carried by every command, and a command that exceeds it becomes
-/// <see cref="DataStoreUnavailableException"/> (503). Native transaction operations are stalled separately.
+/// <see cref="DataStoreUnavailableException"/> (503). Native transaction operations and a real save request
+/// are stalled separately.
 /// </summary>
 /// <remarks>
-/// Read only: <c>WAITFOR</c> touches no data, and the stalled transactions run only <c>SELECT 1</c>.
-/// The proxy interrupts only the test's own connections.
+/// No data is changed: <c>WAITFOR</c> touches no rows, the stalled transactions run only <c>SELECT 1</c>, and
+/// the save stalls during form lookup, before any write. The proxy interrupts only the test's own connections.
 /// </remarks>
 [Collection(IntegrationCollection.Name)]
 [Trait("Category", "Integration")]
@@ -38,8 +41,15 @@ public sealed class CommandTimeoutTests
     private static readonly TimeSpan CommandWatchdog = TimeSpan.FromSeconds(60);
 
     private const int SuppliedConnectTimeout = 60;
-    private const int TransactionTimeoutSeconds = 2;
-    private static readonly TimeSpan TransactionWatchdog = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan StallWatchdog = TimeSpan.FromSeconds(30);
+
+    // Allow timer granularity and CI scheduling without overlapping the two native timeout windows.
+    private static readonly TimeSpan EarlyTimeoutTolerance = TimeSpan.FromMilliseconds(250);
+    private static readonly TimeSpan CiTimeoutSlack = TimeSpan.FromSeconds(1.5);
+
+    // A frozen proxy also drops the server's acknowledgement of SqlClient's cancel (attention) signal.
+    // The provider spends another five seconds waiting for that reply, even for transaction-manager requests.
+    private static readonly TimeSpan UnacknowledgedAttentionWait = TimeSpan.FromSeconds(5);
 
     private readonly IntegrationFixture _fixture;
     private readonly ITestOutputHelper _output;
@@ -92,6 +102,52 @@ public sealed class CommandTimeoutTests
         });
 
         Assert.Equal(ConfiguredSeconds, host.Services.GetRequiredService<DataStoreOptions>().CommandTimeoutSeconds);
+    }
+
+    [Fact]
+    public async Task ConfiguredTimeoutReturnsHttp503BeforeCommit()
+    {
+        await using var proxy = new SqlProxy(_fixture.Database);
+        var connectionString = _fixture.Database.ProxiedConnectionString(proxy.Port, SuppliedConnectTimeout, pooling: false);
+        await using var host = await ApiHost.StartAsync(new ApiHostOptions
+        {
+            Connection = ApiHostConnection.Explicit(connectionString),
+            Settings = new Dictionary<string, string?> { [TimeoutSettingKey] = ConfiguredSeconds.ToString(CultureInfo.InvariantCulture) },
+        });
+        using var stall = new ProxyCommandStall(proxy, new SqlConnectionStringBuilder(connectionString).DataSource);
+        using var watchdog = new CancellationTokenSource(StallWatchdog);
+
+        // The absent form still requires a database lookup, but cannot save a record even if the stall is missed.
+        using var response = await host.Client.PostAsJsonAsync("/api/forms/-1/records",
+            new { values = new { LastName = "timeout-probe" } }, watchdog.Token);
+        AssertTimeoutDuration("HTTP", ConfiguredSeconds, stall.StartedAt);
+        Assert.Equal(ConfiguredSeconds, stall.ObservedCommandTimeoutSeconds);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        Assert.True(response.Content.Headers.ContentType?.MediaType == "application/problem+json",
+            "The timeout response did not use application/problem+json.");
+        Assert.False(response.Headers.Contains("Save-Outcome"), "A pre-commit timeout carried a Save-Outcome header.");
+
+        var body = await response.Content.ReadAsStringAsync(watchdog.Token);
+        Assert.False(body.Contains(connectionString, StringComparison.Ordinal)
+            || body.Contains(_fixture.Database.ConnectionString, StringComparison.Ordinal)
+            || body.Contains("Server=", StringComparison.OrdinalIgnoreCase)
+            || body.Contains("Data Source=", StringComparison.OrdinalIgnoreCase),
+            "The timeout response contained connection information.");
+        try
+        {
+            using var document = JsonDocument.Parse(body);
+            var problem = document.RootElement;
+            Assert.True(problem.ValueKind == JsonValueKind.Object && problem.TryGetProperty("code", out var code)
+                && code.ValueKind == JsonValueKind.String && code.GetString() == "database_unavailable",
+                "The timeout response did not have the database_unavailable code.");
+            Assert.True(problem.TryGetProperty("detail", out var detail) && detail.ValueKind == JsonValueKind.String
+                && detail.GetString() == "The database is unavailable; try again later.",
+                "The timeout response did not have the fixed public detail.");
+        }
+        catch (JsonException)
+        {
+            throw new InvalidOperationException("The timeout response was not valid problem JSON.");
+        }
     }
 
     /// <summary>A missing or blank timeout setting uses the default.</summary>
@@ -330,37 +386,41 @@ public sealed class CommandTimeoutTests
         }
     }
 
-    [Fact]
-    public async Task StalledBeginTimesOutBeforeRunningWorkWithKnownOutcome()
+    [Theory]
+    [InlineData(2)]
+    [InlineData(4)]
+    public async Task StalledBeginTimesOutBeforeRunningWorkWithKnownOutcome(int timeoutSeconds)
     {
         await using var proxy = new SqlProxy(_fixture.Database);
-        var session = CreateSession(proxy);
-        var timer = new Stopwatch();
+        var session = CreateSession(proxy, timeoutSeconds);
+        long startedAt = 0;
         var workRan = false;
 
         var failure = await Record.ExceptionAsync(() => session.WithConnectionAsync(async runner =>
         {
             Assert.Equal(1, await runner.ExecuteScalarAsync<int>("SELECT 1"));
             proxy.Freeze();
-            timer.Start();
+            startedAt = Stopwatch.GetTimestamp();
             return await runner.InTransactionAsync(IsolationLevel.ReadCommitted, _ =>
             {
                 workRan = true;
                 return Task.FromResult(TransactionResult.Rollback(1));
             });
-        }, CancellationToken.None).WaitAsync(TransactionWatchdog));
+        }, CancellationToken.None).WaitAsync(StallWatchdog));
 
-        RecordDuration("Begin", timer);
+        AssertTimeoutDuration("Begin", timeoutSeconds, startedAt);
         Assert.False(workRan);
         AssertTransactionTimeout(failure, outcomeUnknown: false);
     }
 
-    [Fact]
-    public async Task StalledCommitTimesOutWithUnknownOutcome()
+    [Theory]
+    [InlineData(2)]
+    [InlineData(4)]
+    public async Task StalledCommitTimesOutWithUnknownOutcome(int timeoutSeconds)
     {
         await using var proxy = new SqlProxy(_fixture.Database);
-        var session = CreateSession(proxy);
-        var timer = new Stopwatch();
+        var session = CreateSession(proxy, timeoutSeconds);
+        long startedAt = 0;
 
         var failure = await Record.ExceptionAsync(() => session.WithConnectionAsync(
             runner => runner.InTransactionAsync(IsolationLevel.ReadCommitted, async transaction =>
@@ -368,33 +428,35 @@ public sealed class CommandTimeoutTests
                 var value = await transaction.ExecuteScalarAsync<int>("SELECT 1");
                 Assert.Equal(1, value);
                 proxy.Freeze();
-                timer.Start();
+                startedAt = Stopwatch.GetTimestamp();
                 return TransactionResult.Commit(value);
-            }), CancellationToken.None).WaitAsync(TransactionWatchdog));
+            }), CancellationToken.None).WaitAsync(StallWatchdog));
 
-        RecordDuration("Commit", timer);
+        AssertTimeoutDuration("Commit", timeoutSeconds, startedAt);
         AssertTransactionTimeout(failure, outcomeUnknown: true);
     }
 
-    [Fact]
-    public async Task StalledRollbackTimesOutWithoutReplacingThePrimaryFailure()
+    [Theory]
+    [InlineData(2)]
+    [InlineData(4)]
+    public async Task StalledRollbackTimesOutWithoutReplacingThePrimaryFailure(int timeoutSeconds)
     {
         await using var proxy = new SqlProxy(_fixture.Database);
         var suppressed = new List<string>();
-        var session = CreateSession(proxy, suppressed.Add);
+        var session = CreateSession(proxy, timeoutSeconds, suppressed.Add);
         var primary = new InvalidOperationException("The test stopped transaction work before commit.");
-        var timer = new Stopwatch();
+        long startedAt = 0;
 
         var failure = await Record.ExceptionAsync(() => session.WithConnectionAsync(
             runner => runner.InTransactionAsync<int>(IsolationLevel.ReadCommitted, async transaction =>
             {
                 Assert.Equal(1, await transaction.ExecuteScalarAsync<int>("SELECT 1"));
                 proxy.Freeze();
-                timer.Start();
+                startedAt = Stopwatch.GetTimestamp();
                 throw primary;
-            }), CancellationToken.None).WaitAsync(TransactionWatchdog));
+            }), CancellationToken.None).WaitAsync(StallWatchdog));
 
-        RecordDuration("Rollback", timer);
+        AssertTimeoutDuration("Rollback", timeoutSeconds, startedAt);
         Assert.True(ReferenceEquals(primary, failure), $"The work failure was replaced by {failure?.GetType().Name}.");
         Assert.Equal(typeof(SqlException).FullName, Assert.Single(suppressed));
     }
@@ -453,11 +515,11 @@ public sealed class CommandTimeoutTests
         }
     }
 
-    private SqlSession CreateSession(SqlProxy proxy, Action<string>? rollbackFailureSink = null) =>
+    private SqlSession CreateSession(SqlProxy proxy, int timeoutSeconds, Action<string>? rollbackFailureSink = null) =>
         new(new DataStoreOptions
         {
             ConnectionString = _fixture.Database.ProxiedConnectionString(proxy.Port, SuppliedConnectTimeout),
-            CommandTimeoutSeconds = TransactionTimeoutSeconds,
+            CommandTimeoutSeconds = timeoutSeconds,
             RollbackFailureSink = rollbackFailureSink,
         });
 
@@ -469,11 +531,84 @@ public sealed class CommandTimeoutTests
         Assert.Equal(SqlFailureClassifier.TimeoutNumber, cause.Number);
     }
 
-    private void RecordDuration(string operation, Stopwatch timer)
+    private void AssertTimeoutDuration(string operation, int timeoutSeconds, long startedAt)
     {
-        Assert.True(timer.IsRunning, $"The proxy did not reach the {operation} stall.");
-        timer.Stop();
-        _output.WriteLine($"{operation} finished in {timer.Elapsed.TotalSeconds:F2} s after freezing the proxy.");
-        Assert.True(timer.Elapsed < TransactionWatchdog, $"{operation} did not finish before the watchdog.");
+        Assert.True(startedAt != 0, $"The proxy did not reach the {operation} stall.");
+        var elapsed = Stopwatch.GetElapsedTime(startedAt);
+        var expected = TimeSpan.FromSeconds(timeoutSeconds) + UnacknowledgedAttentionWait;
+        var lower = expected - EarlyTimeoutTolerance;
+        var upper = expected + CiTimeoutSlack;
+        _output.WriteLine(FormattableString.Invariant($"{operation} ({timeoutSeconds} s) elapsed: {elapsed.TotalSeconds:F3} s."));
+        Assert.True(elapsed >= lower && elapsed < upper, FormattableString.Invariant(
+            $"{operation} finished in {elapsed.TotalSeconds:F3} s; expected [{lower.TotalSeconds:F3}, {upper.TotalSeconds:F3}) s."));
+    }
+
+    // SqlClient emits this event synchronously after opening the connection and before sending the command.
+    // Filter on the ephemeral proxy endpoint so no other SQL connection is affected.
+    private sealed class ProxyCommandStall : IObserver<DiagnosticListener>, IObserver<KeyValuePair<string, object?>>, IDisposable
+    {
+        private const string ListenerName = "SqlClientDiagnosticListener";
+        private const string CommandBefore = "Microsoft.Data.SqlClient.WriteCommandBefore";
+
+        private readonly SqlProxy _proxy;
+        private readonly string _dataSource;
+        private readonly IDisposable _allListeners;
+        private readonly List<IDisposable> _subscriptions = [];
+        private long _startedAt;
+        private int _observedCommandTimeoutSeconds;
+
+        public ProxyCommandStall(SqlProxy proxy, string dataSource)
+        {
+            _proxy = proxy;
+            _dataSource = dataSource;
+            _allListeners = DiagnosticListener.AllListeners.Subscribe(this);
+        }
+
+        public long StartedAt => Volatile.Read(ref _startedAt);
+
+        public int ObservedCommandTimeoutSeconds => Volatile.Read(ref _observedCommandTimeoutSeconds);
+
+        public void OnNext(DiagnosticListener listener)
+        {
+            if (listener.Name == ListenerName)
+            {
+                lock (_subscriptions)
+                {
+                    _subscriptions.Add(listener.Subscribe(this, name => name == CommandBefore));
+                }
+            }
+        }
+
+        public void OnNext(KeyValuePair<string, object?> diagnostic)
+        {
+            if (diagnostic.Key == CommandBefore
+                && diagnostic.Value?.GetType().GetProperty("Command")?.GetValue(diagnostic.Value) is SqlCommand command
+                && command.Connection?.DataSource == _dataSource
+                && Interlocked.CompareExchange(ref _startedAt, Stopwatch.GetTimestamp(), 0) == 0)
+            {
+                Volatile.Write(ref _observedCommandTimeoutSeconds, command.CommandTimeout);
+                _proxy.Freeze();
+            }
+        }
+
+        public void OnError(Exception error) => _proxy.Resume();
+
+        public void OnCompleted() => _proxy.Resume();
+
+        public void Dispose()
+        {
+            _allListeners.Dispose();
+            lock (_subscriptions)
+            {
+                foreach (var subscription in _subscriptions)
+                {
+                    subscription.Dispose();
+                }
+
+                _subscriptions.Clear();
+            }
+
+            _proxy.Resume();
+        }
     }
 }

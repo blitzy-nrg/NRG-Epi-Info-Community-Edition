@@ -165,11 +165,19 @@ public sealed class TestDatabase
     }
 
     /// <summary>
-    /// Returns the configured host and port for the test proxy. An explicit port takes precedence; without one,
-    /// the default instance uses 1433 and a named instance reports its port over a forced TCP connection.
-    /// The socket host for <c>.</c> and <c>(local)</c> is <c>localhost</c>.
+    /// Returns the TCP endpoint of the configured data source for the proxy used by
+    /// <c>CommandTimeoutTests</c>, <c>HealthTests</c> and <c>TransactionalSaveTests</c>.
     /// </summary>
-    /// <exception cref="InvalidOperationException">The data source does not provide a usable TCP endpoint.</exception>
+    /// <remarks>
+    /// An explicit <c>host,port</c> is recommended and is required behind port mapping or NAT. Without a port,
+    /// the default instance uses 1433; for a named instance, the configured login queries its own connection's
+    /// local TCP port over forced TCP, with no additional server permissions. The socket host for <c>.</c>
+    /// and <c>(local)</c> is <c>localhost</c>.
+    /// </remarks>
+    /// <exception cref="InvalidOperationException">
+    /// LocalDB, non-TCP data sources, or an unresolvable named instance fail with
+    /// "The test proxy could not resolve a SQL Server TCP endpoint (SQL_HOST=&lt;host label&gt;)."
+    /// </exception>
     internal (string Host, int Port) ProxyTarget()
     {
         if (!SqlEndpointPattern.IsMatch(DataSource))
@@ -206,7 +214,7 @@ public sealed class TestDatabase
             connection.Open();
 
             using var command = connection.CreateCommand();
-            command.CommandText = "SELECT local_tcp_port FROM sys.dm_exec_connections WHERE session_id = @@SPID";
+            command.CommandText = "SELECT CONVERT(int, CONNECTIONPROPERTY('local_tcp_port'))";
             if (command.ExecuteScalar() is int port && port is > 0 and <= IPEndPoint.MaxPort)
             {
                 return port;
@@ -279,6 +287,7 @@ public sealed class TestDatabase
 /// Transparently forwards one connection at a time. While frozen it drops bytes in both directions
 /// without closing either socket, so SqlClient must time out instead of discovering a disconnected peer.
 /// A one-shot hold instead keeps the next bytes read from the client until the test releases them.
+/// A one-shot fault cuts a client write or discards its server reply, then disconnects both peers.
 /// </summary>
 internal sealed class SqlProxy : IAsyncDisposable
 {
@@ -290,9 +299,12 @@ internal sealed class SqlProxy : IAsyncDisposable
     private readonly CancellationTokenSource _shutdown = new();
     private readonly TaskCompletionSource _clientWriteHeld = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TaskCompletionSource _releaseClientWrite = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource<int> _clientFaultApplied = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly Task _forwarding;
     private volatile bool _frozen;
     private int _holdState = HoldUnarmed;
+    private int _clientFault = (int)ClientFault.Unarmed;
+    private int _acceptedConnectionCount;
 
     internal SqlProxy(TestDatabase database)
     {
@@ -323,6 +335,29 @@ internal sealed class SqlProxy : IAsyncDisposable
     /// <summary>Allows the held bytes to be forwarded and normal relaying to resume.</summary>
     internal void ReleaseClientWrite() => _releaseClientWrite.TrySetResult();
 
+    /// <summary>The number of client connections the listener has accepted, including the faulted one.</summary>
+    internal int AcceptedConnectionCount => Volatile.Read(ref _acceptedConnectionCount);
+
+    /// <summary>
+    /// Forwards the next client write, then discards the first bytes SQL Server sends and closes both sockets.
+    /// Arm only when the preceding command has finished, so the next reply belongs to the intended write.
+    /// </summary>
+    internal void LoseReplyToNextClientWrite() => ArmClientFault(ClientFault.LoseReply);
+
+    /// <summary>Closes both sockets without forwarding any bytes of the next client write.</summary>
+    internal void CutNextClientWrite() => ArmClientFault(ClientFault.CutWrite);
+
+    /// <summary>Reports the accepted connection count when the write or reply is cut, before disconnecting.</summary>
+    internal Task<int> ClientFaultApplied => _clientFaultApplied.Task;
+
+    private void ArmClientFault(ClientFault fault)
+    {
+        if (Interlocked.CompareExchange(ref _clientFault, (int)fault, (int)ClientFault.Unarmed) != (int)ClientFault.Unarmed)
+        {
+            throw new InvalidOperationException("The proxy's client write fault was already armed.");
+        }
+    }
+
     public async ValueTask DisposeAsync()
     {
         try
@@ -344,11 +379,13 @@ internal sealed class SqlProxy : IAsyncDisposable
             while (true)
             {
                 using var client = await _listener.AcceptTcpClientAsync(ct);
+                Interlocked.Increment(ref _acceptedConnectionCount);
                 using var server = new TcpClient();
                 await server.ConnectAsync(host, port, ct);
                 using var relay = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                var clientToServer = ForwardAsync(client.GetStream(), server.GetStream(), relay.Token, canHold: true);
-                var serverToClient = ForwardAsync(server.GetStream(), client.GetStream(), relay.Token, canHold: false);
+                var reply = new ReplyGate();
+                var clientToServer = ForwardAsync(client.GetStream(), server.GetStream(), relay.Token, reply, fromClient: true);
+                var serverToClient = ForwardAsync(server.GetStream(), client.GetStream(), relay.Token, reply, fromClient: false);
                 await Task.WhenAny(clientToServer, serverToClient);
                 await relay.CancelAsync();
                 await Task.WhenAll(clientToServer, serverToClient);
@@ -360,7 +397,8 @@ internal sealed class SqlProxy : IAsyncDisposable
         }
     }
 
-    private async Task ForwardAsync(NetworkStream source, NetworkStream destination, CancellationToken ct, bool canHold)
+    private async Task ForwardAsync(
+        NetworkStream source, NetworkStream destination, CancellationToken ct, ReplyGate reply, bool fromClient)
     {
         var buffer = new byte[16 * 1024];
         try
@@ -370,10 +408,16 @@ internal sealed class SqlProxy : IAsyncDisposable
             {
                 if (!_frozen)
                 {
-                    if (canHold && Interlocked.CompareExchange(ref _holdState, HoldConsumed, HoldArmed) == HoldArmed)
+                    if (fromClient && Interlocked.CompareExchange(ref _holdState, HoldConsumed, HoldArmed) == HoldArmed)
                     {
                         _clientWriteHeld.SetResult();
                         await _releaseClientWrite.Task.WaitAsync(ct);
+                    }
+
+                    if (ShouldDisconnect(fromClient, reply))
+                    {
+                        _clientFaultApplied.SetResult(AcceptedConnectionCount);
+                        return;
                     }
 
                     await destination.WriteAsync(buffer.AsMemory(0, count), ct);
@@ -388,5 +432,31 @@ internal sealed class SqlProxy : IAsyncDisposable
         {
             // SqlClient may reset its socket on timeout instead of sending an orderly EOF.
         }
+    }
+
+    private bool ShouldDisconnect(bool fromClient, ReplyGate reply)
+    {
+        if (!fromClient)
+        {
+            return reply.DropServerReply;
+        }
+
+        // Only one client pump consumes a fault at a time. In reply-loss mode mark this relay
+        // before writing, so even a server reply that arrives before WriteAsync resumes is discarded.
+        var fault = (ClientFault)Volatile.Read(ref _clientFault);
+        if (fault is ClientFault.LoseReply or ClientFault.CutWrite)
+        {
+            reply.DropServerReply = fault == ClientFault.LoseReply;
+            Volatile.Write(ref _clientFault, (int)ClientFault.Consumed);
+        }
+
+        return fault == ClientFault.CutWrite;
+    }
+
+    private enum ClientFault { Unarmed, LoseReply, CutWrite, Consumed }
+
+    private sealed class ReplyGate
+    {
+        internal volatile bool DropServerReply;
     }
 }
