@@ -774,12 +774,60 @@ test('SC-2 Data Entry workflow', async ({ page, request }, testInfo) => {
 
   await p0Step('P0: open CaseReport', async () => {
     const { count } = await getJson(request, `${recordsPath}/count`);
-    await formButton(page, CASE_REPORT).click();
-    await expect(workspaceHeading(page, CASE_REPORT)).toBeVisible(WAIT);
-    await expect(pageTabs(page)).toHaveText(caseDef.pages.map((p) => p.name), WAIT);
-    await showPageOf(page, caseDef, markerField);
-    await expect(markerInput).toBeVisible(WAIT);
-    await expect(position).toHaveText(`[1] of ${count}`, WAIT);
+    expect(count, 'active CaseReport records').toBeGreaterThan(1);
+    const firstPath = `${recordsPath}/at/1`;
+    const nextPath = `${recordsPath}/at/2`;
+    const apiRequests = [];
+    const recordApiRequest = (sent) => {
+      const { pathname } = new URL(sent.url());
+      if (pathname.startsWith('/api/')) {
+        apiRequests.push({ method: sent.method(), pathname });
+      }
+    };
+    const waitForFieldEventsIdle = () => expect(editor).toHaveAttribute('data-field-events', 'idle', WAIT);
+    page.on('request', recordApiRequest);
+    try {
+      await formButton(page, CASE_REPORT).click();
+      await expect(workspaceHeading(page, CASE_REPORT)).toBeVisible(WAIT);
+      await expect(pageTabs(page)).toHaveText(caseDef.pages.map((p) => p.name), WAIT);
+      await showPageOf(page, caseDef, markerField);
+      await expect(markerInput).toBeVisible(WAIT);
+      await expect(position).toHaveText(`[1] of ${count}`, WAIT);
+      await waitForSessionIdle(page);
+      await waitForFieldEventsIdle();
+
+      const nextRecord = waitForApi(page, 'GET', nextPath, undefined, WAIT);
+      await button(page, 'Next record').click();
+      const response = await nextRecord();
+      expect(response.status(), 'GET second CaseReport record').toBe(200);
+      const { globalRecordId } = await response.json();
+      await expect(position).toHaveText(`[2] of ${count}`, WAIT);
+      await waitForSessionIdle(page);
+      await waitForFieldEventsIdle();
+      // The shown page's first single-line text field with a stored value, so the comparison is never '' to ''.
+      const stored = probeRow(markerTable, globalRecordId, budget);
+      const shownPage = pageOf(caseDef, markerField);
+      const sample = shownPage.fields.find((field) =>
+        field.fieldType === 'text' && !/[\r\n]/.test(labelOf(field)) && hasUniqueLabel(caseDef, field) &&
+        typeof columnOf(stored, field.name) === 'string' && columnOf(stored, field.name) !== '');
+      if (sample === undefined) {
+        throw new SmokeFailure(`Record 2 of ${CASE_REPORT} stores no text value on page ${shownPage.name}`);
+      }
+      await expectInputValue(
+        controlOf(editor, sample),
+        columnOf(stored, sample.name),
+        `record load displays the stored value of ${sample.name}`,
+      );
+      // Let browser request events reach the recorder after the synchronous probe.
+      await waitForFieldEventsIdle();
+
+      expect(apiRequests.every(({ method }) => method === 'GET'), 'loading records sends only GETs').toBe(true);
+      const paths = apiRequests.map(({ pathname }) => pathname);
+      expect(paths.some((path) => path.includes('/checkcode/')), 'loading records sends no check code').toBe(false);
+      expect(paths, 'the browser requested both record loads').toEqual(expect.arrayContaining([firstPath, nextPath]));
+    } finally {
+      page.off('request', recordApiRequest);
+    }
   });
 
   await p0Step('P0: open FoodHistory', async () => {
@@ -797,6 +845,12 @@ test('SC-2 Data Entry workflow', async ({ page, request }, testInfo) => {
     await expect(pageTabs(page)).toHaveText(foodDef.pages.map((p) => p.name), WAIT);
     await expect(position).toHaveText(`[1] of ${count}`, WAIT);
     await waitForSessionIdle(page);
+
+    const firstPage = foodDef.pages[0];
+    await expect(pageTab(page, firstPage.name), 'the first FoodHistory tab is selected')
+      .toHaveAttribute('aria-selected', 'true', WAIT);
+    const firstField = chooseVisibleField(foodDef, firstPage);
+    await expect(controlOf(editor, firstField), 'the first FoodHistory page shows a data control').toBeVisible(WAIT);
 
     const secondPage = foodDef.pages[1];
     const shownField = chooseVisibleField(foodDef, secondPage);
@@ -883,42 +937,69 @@ test('SC-2 Data Entry workflow', async ({ page, request }, testInfo) => {
   });
 
   await p0Step('P0: delete after confirmation', async () => {
-    await button(editor, 'Delete').click();
+    const deletePath = `${recordsPath}/${createdId}`;
+    const deleteButton = button(editor, 'Delete');
     const confirmation = page.getByRole('dialog', { name: 'Delete record' });
-    await expect(confirmation).toBeVisible(WAIT);
-    const deleted = waitForApi(page, 'DELETE', `${recordsPath}/${createdId}`, undefined, WAIT);
-    await button(confirmation, 'Delete').click();
-    expect((await deleted()).status(), 'DELETE record').toBe(204);
-    await expect(confirmation).toBeHidden(WAIT);
-    await waitForSessionIdle(page);
-    const base = probeRow(caseSummary.name, createdId, budget);
-    expect(columnOf(base, 'RecStatus') === 0, 'RecStatus after DELETE is 0').toBe(true);
+    const deleteRequests = [];
+    const recordDelete = (sent) => {
+      if (sent.method() === 'DELETE') {
+        deleteRequests.push(new URL(sent.url()).pathname);
+      }
+    };
+    page.on('request', recordDelete);
+    try {
+      await deleteButton.click();
+      await expect(confirmation).toBeVisible(WAIT);
+      await button(confirmation, 'Cancel').click();
+      await expect(confirmation).toBeHidden(WAIT);
+      await waitForSessionIdle(page);
+      const active = probeRow(caseSummary.name, createdId, budget);
+      expect(columnOf(active, 'RecStatus') === 1, 'RecStatus after Cancel is 1').toBe(true);
+      // Let browser request events reach the recorder after the synchronous probe.
+      await expect(deleteButton).toBeEnabled(WAIT);
+      expect(deleteRequests, 'opening and cancelling the dialog send no DELETE').toHaveLength(0);
 
-    await button(page, 'Records').click();
-    const hidden = await searchGrid(marker, (response) => queryOf(response).get('q') === marker);
-    expect((await hidden.json()).total, 'active records holding the marker').toBe(0);
-    const rows = gridRows(page);
-    await expect(rows).toHaveCount(0, WAIT);
+      await deleteButton.click();
+      await expect(confirmation).toBeVisible(WAIT);
+      expect(deleteRequests, 'reopening the dialog sends no DELETE before confirmation').toHaveLength(0);
+      const deleted = waitForApi(page, 'DELETE', deletePath, undefined, WAIT);
+      await button(confirmation, 'Delete').click();
+      expect((await deleted()).status(), 'DELETE record').toBe(204);
+      await expect(confirmation).toBeHidden(WAIT);
+      await waitForSessionIdle(page);
+      const base = probeRow(caseSummary.name, createdId, budget);
+      expect(columnOf(base, 'RecStatus') === 0, 'RecStatus after DELETE is 0').toBe(true);
+      expect(deleteRequests, 'confirmation sends one DELETE for the created record').toEqual([deletePath]);
 
-    const shown = waitForApi(
-      page,
-      'GET',
-      recordsPath,
-      (response) => queryOf(response).get('q') === marker && queryOf(response).get('includeDeleted') === 'true',
-      WAIT,
-    );
-    await showDeletedRecords(page).check();
-    const shownResponse = await shown();
-    expect(shownResponse.status(), 'GET records with deleted records').toBe(200);
-    expect((await shownResponse.json()).total, 'records holding the marker, deleted included').toBe(1);
-    await expect(rows).toHaveCount(1, WAIT);
-    await expectRowMarker(rows.first(), edited);
-    await expect(rows.first().getByText('Deleted', { exact: true })).toBeVisible(WAIT);
+      await button(page, 'Records').click();
+      const hidden = await searchGrid(marker, (response) => queryOf(response).get('q') === marker);
+      expect((await hidden.json()).total, 'active records holding the marker').toBe(0);
+      const rows = gridRows(page);
+      await expect(rows).toHaveCount(0, WAIT);
 
-    await openRow(button(rows.first(), 'Open'), createdId);
-    await expect(editor.getByText('Deleted', { exact: true })).toBeVisible(WAIT);
-    await expect(button(editor, 'Save')).toBeDisabled(WAIT);
-    await expect(button(editor, 'Delete')).toBeDisabled(WAIT);
+      const shown = waitForApi(
+        page,
+        'GET',
+        recordsPath,
+        (response) => queryOf(response).get('q') === marker && queryOf(response).get('includeDeleted') === 'true',
+        WAIT,
+      );
+      await showDeletedRecords(page).check();
+      const shownResponse = await shown();
+      expect(shownResponse.status(), 'GET records with deleted records').toBe(200);
+      expect((await shownResponse.json()).total, 'records holding the marker, deleted included').toBe(1);
+      await expect(rows).toHaveCount(1, WAIT);
+      await expectRowMarker(rows.first(), edited);
+      await expect(rows.first().getByText('Deleted', { exact: true })).toBeVisible(WAIT);
+
+      await openRow(button(rows.first(), 'Open'), createdId);
+      await expect(editor.getByText('Deleted', { exact: true })).toBeVisible(WAIT);
+      await expect(button(editor, 'Save')).toBeDisabled(WAIT);
+      await expect(deleteButton).toBeDisabled(WAIT);
+      expect(deleteRequests, 'no extra DELETE is sent while viewing the deleted record').toEqual([deletePath]);
+    } finally {
+      page.off('request', recordDelete);
+    }
   });
 
   await p0Step('P0: step next and previous', async () => {

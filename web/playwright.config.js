@@ -6,8 +6,10 @@
 // string.
 //
 // `npm run lint` lists tests without starting the web server or a browser, even with invalid settings.
-// With an invalid URL or a missing or invalid connection setting, no server starts and the smoke test
-// reports the configuration error when run.
+// With an invalid E2E_BASE_URL or a missing or blank SQL connection setting, Playwright starts no API
+// server and the smoke test reports the configuration error when run. A nonblank but malformed or
+// unusable connection setting is passed unchanged to the API; SqlClient rejects it, so Playwright
+// fails while waiting for /health to report ready.
 
 import { fileURLToPath, URL } from 'node:url';
 import { defineConfig, devices } from '@playwright/test';
