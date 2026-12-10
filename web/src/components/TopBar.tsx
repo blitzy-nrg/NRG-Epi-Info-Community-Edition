@@ -6,7 +6,7 @@ export type TopBarMoves = { first: boolean; previous: boolean; next: boolean; la
 
 export type TopBarProps = {
   formName: string;
-  /** The session's position display ("<p> of <N>", "New of <N>", "– of <N>"), shown as given. */
+  /** The session's position display ("[p] of N", "New of N", "– of N"), shown as given. */
   positionText: string;
   /** N, the size of the navigation set, for the go-to range message. */
   count: number;

@@ -278,7 +278,7 @@ export function parseGoTo(text: string, count: number): GoToResult {
   return { position: clampPosition(entry, count) };
 }
 
-/** The top bar's position display: "p of N", "New of N", or "– of N" (an en dash) for an unknown ordinal. */
+/** The top bar's position display: "[p] of N", "New of N", or "– of N" (an en dash) for an unknown ordinal. */
 export function positionText(state: Pick<RecordSessionState, 'position' | 'count'>): string {
   if (state.position === 'new') {
     return `New of ${state.count}`;
@@ -288,7 +288,7 @@ export function positionText(state: Pick<RecordSessionState, 'position' | 'count
     return `\u2013 of ${state.count}`;
   }
 
-  return `${state.position} of ${state.count}`;
+  return `[${state.position}] of ${state.count}`;
 }
 
 /**
@@ -1426,4 +1426,3 @@ export function createSessionController(
     },
   };
 }
-

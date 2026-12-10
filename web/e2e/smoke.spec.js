@@ -1,14 +1,14 @@
 // The one browser smoke test of the Data Entry client, "SC-2 Data Entry workflow".
 //
 // It drives the built client (web/dist) served by the API that playwright.config.js starts, against the seeded
-// EpiRehearsal database, through the workflow of the legacy EnterMainForm: open a form, step first, previous,
-// next and last, create, edit and save, find, and mark a record as deleted. The rows it writes are read back
-// through e2e/support/sql-probe.cs. Its first step is also the SC-1 evidence that the served client reaches the
-// API, and that the reserved paths never answer with the client.
+// EpiRehearsal database, through the workflow of the legacy EnterMainForm: open a form, create, edit and save,
+// find, and mark a record as deleted. For navigation, it goes to position 1, then uses Next and Previous.
+// The rows it writes are read back through e2e/support/sql-probe.cs. Its first step is also the SC-1 evidence
+// that the served client reaches the API, and that the reserved paths never answer with the client.
 //
 // Every P0 step throws on failure and fails the test. The two P1 steps (SC-10, SC-12 c) then run with their own
-// time budget; each records "passed", "failed: <reason>" or "not-delivered" as an annotation, in
-// p1-steps.json and on the console, and never fails the test or hides the P0 result.
+// time budget; each records "passed", "failed: <reason>" or "not-delivered" as an annotation, on the console
+// and in p1-steps.json when writable. It never fails the test or hides the P0 result.
 //
 // Form structure (fields, prompts, pages, grid columns and control types) is read from GET /api/forms/{viewId},
 // and the check-code scenario values from testdata/scenarios/check_code_scenarios.json, both at run time. Only
@@ -23,9 +23,11 @@ import { execFileSync } from 'node:child_process';
 import console from 'node:console';
 import { randomUUID } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
+import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { probeEnvironment, requireConnectionString, requireValidBaseURL } from './support/env.js';
 
+const specPath = fileURLToPath(import.meta.url);
 const webDir = fileURLToPath(new URL('..', import.meta.url));
 const scenarioFile = new URL('../../testdata/scenarios/check_code_scenarios.json', import.meta.url);
 
@@ -41,6 +43,8 @@ const WAIT = { timeout: 15_000 };
 /** The limit of every Playwright call inside a P1 step. */
 const P1_WAIT = { timeout: 10_000 };
 const P1_STEP_LIMIT_MS = 30_000;
+// Two step limits and two cleanup windows must fit in the 75 s P1 extension.
+const P1_CLEANUP_LIMIT_MS = 7_000;
 
 // The first probe call restores two packages and compiles the file-based app; later calls reuse that build.
 const FIRST_PROBE_TIMEOUT_MS = 180_000;
@@ -59,6 +63,49 @@ const SKELETON_MESSAGE = 'Check code evaluation is not available in this build.'
 const PASSED = 'passed';
 const NOT_DELIVERED = 'not-delivered';
 const TIMED_OUT = 'failed: timed out after 30 s';
+
+/** Only fixed reasons and metadata identifiers belong in this error's message. */
+class SmokeFailure extends Error {}
+
+function failureReason(error) {
+  if (error instanceof SmokeFailure) {
+    return error.message;
+  }
+  if (error?.name === 'TimeoutError') {
+    return 'a browser action timed out';
+  }
+  const matcher = error?.matcherResult?.name;
+  return typeof matcher === 'string' && /^to[A-Z][A-Za-z]+$/.test(matcher)
+    ? `assertion ${matcher} failed`
+    : 'unexpected error';
+}
+
+async function redactFailure(context, body) {
+  try {
+    return await body();
+  } catch (error) {
+    const failure = new SmokeFailure(`${context}: ${failureReason(error)}`);
+    // Keep only spec locations from stack frames, not arbitrary text from a message or call log.
+    const frames = [];
+    for (const line of typeof error?.stack === 'string' ? error.stack.split('\n') : []) {
+      const file = line.lastIndexOf(`${specPath}:`);
+      if (line.startsWith('    at ') && file !== -1) {
+        const position = /^(\d+:\d+)\)?$/.exec(line.slice(file + specPath.length + 1));
+        if (position !== null) {
+          frames.push(`    at ${specPath}:${position[1]}`);
+        }
+      }
+    }
+    if (frames.length > 0) {
+      failure.stack = [`${failure.name}: ${failure.message}`, ...frames].join('\n');
+    }
+    throw failure;
+  }
+}
+
+function p0Step(title, body) {
+  return test.step(title, () => redactFailure(title, body));
+}
 
 /* --------------------------------------------------------------------------------- Definitions */
 
@@ -79,7 +126,7 @@ function sameName(left, right) {
 function fieldByName(definition, name) {
   const field = allFields(definition).find((candidate) => sameName(candidate.name, name));
   if (field === undefined) {
-    throw new Error(`${definition.name} has no field named ${name}`);
+    throw new SmokeFailure(`${definition.name} has no field named ${name}`);
   }
   return field;
 }
@@ -87,7 +134,7 @@ function fieldByName(definition, name) {
 function pageOf(definition, field) {
   const owner = definition.pages.find((page) => page.pageId === field.pageId);
   if (owner === undefined) {
-    throw new Error(`${definition.name} has no page ${field.pageId} for field ${field.name}`);
+    throw new SmokeFailure(`${definition.name} has no page ${field.pageId} for field ${field.name}`);
   }
   return owner;
 }
@@ -100,7 +147,7 @@ function hasUniqueLabel(definition, field) {
 function formNamed(forms, name) {
   const summary = forms.find((form) => form.name === name);
   if (summary === undefined) {
-    throw new Error(`GET /api/forms does not list ${name}`);
+    throw new SmokeFailure(`GET /api/forms does not list ${name}`);
   }
   return summary;
 }
@@ -116,12 +163,12 @@ function chooseMarkerField(definition) {
     if (field.fieldType === 'text' && readOnly === false && pattern === null &&
         (maxLength === null || maxLength >= EDITED_MARKER_LENGTH)) {
       if (!hasUniqueLabel(definition, field)) {
-        throw new Error(`The marker field ${field.name} shares its label with another field of its page`);
+        throw new SmokeFailure(`The marker field ${field.name} shares its label with another field of its page`);
       }
       return field;
     }
   }
-  throw new Error(
+  throw new SmokeFailure(
     `No grid column of ${definition.name} is a writable text field with no pattern and a capacity of at least ` +
       `${EDITED_MARKER_LENGTH} characters`,
   );
@@ -133,7 +180,7 @@ function chooseVisibleField(definition, page) {
     DATA_FIELD_TYPES.has(candidate.fieldType) && !/[\r\n]/.test(labelOf(candidate)) &&
     hasUniqueLabel(definition, candidate));
   if (field === undefined) {
-    throw new Error(`Page ${page.name} of ${definition.name} has no uniquely labelled data field`);
+    throw new SmokeFailure(`Page ${page.name} of ${definition.name} has no uniquely labelled data field`);
   }
   return field;
 }
@@ -146,71 +193,145 @@ async function getJson(request, path) {
   return response.json();
 }
 
-function linesOf(text) {
-  return String(text ?? '').split(/\r?\n/).map((line) => line.trim()).filter((line) => line !== '');
+function probeFailure(error, timeoutMs) {
+  if (error.code === 'ETIMEDOUT') {
+    return `timed out after ${timeoutMs / 1000} s`;
+  }
+  if (error.code === 'ENOENT') {
+    return 'dotnet could not be started';
+  }
+  switch (error.status) {
+    case 1: return 'usage/configuration error';
+    case 2: return 'SQL Server at SQL_HOST unreachable or login refused';
+    case 3: return 'wrong database or rehearsal metadata not loaded';
+    case 4: return 'query failure';
+    default: return error.signal ?? 'unexpected exit';
+  }
 }
 
-function firstLine(text) {
-  return linesOf(text).at(0);
+/** Signals only the probe's POSIX process group; ESRCH means no members remain. */
+function signalProbeGroup(pid, signal) {
+  try {
+    process.kill(-pid, signal);
+    return true;
+  } catch (error) {
+    if (error.code === 'ESRCH') {
+      return false;
+    }
+    throw error;
+  }
 }
 
-function lastLine(text) {
-  return linesOf(text).at(-1);
+/** Allows up to 2 s for each signal to take effect without busy-waiting. */
+function stopProbeTree(pid) {
+  if (!signalProbeGroup(pid, 0)) {
+    return true;
+  }
+  const sleeper = new Int32Array(new SharedArrayBuffer(4));
+  for (const signal of ['SIGTERM', 'SIGKILL']) {
+    if (!signalProbeGroup(pid, signal)) {
+      return true;
+    }
+    const deadline = performance.now() + 2_000;
+    while (signalProbeGroup(pid, 0)) {
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) {
+        break;
+      }
+      Atomics.wait(sleeper, 0, 0, Math.min(100, remaining));
+    }
+    if (!signalProbeGroup(pid, 0)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
- * Runs the SQL probe from web/ with the connection the API was started with and returns its last non-empty
+ * Runs the SQL probe from web/ with the connection the API was started with and returns its last non-blank
  * stdout line, because `dotnet run` may print build output first.
  */
-function probe(args, timeoutMs = PROBE_TIMEOUT_MS) {
+function probe(args, { testInfo, startedAt, timeoutMs = PROBE_TIMEOUT_MS }) {
+  const mode = args[0];
+  // A synchronous child blocks Playwright's timer. Reserve time for tree cleanup, reporting and teardown.
+  const timeout = Math.min(timeoutMs, testInfo.timeout - (Date.now() - startedAt) - 15_000);
+  if (timeout <= 0) {
+    throw new SmokeFailure(`sql-probe ${mode}: no test time remains for the probe`);
+  }
+
   let stdout;
   try {
     stdout = execFileSync('dotnet', ['run', 'e2e/support/sql-probe.cs', '--', ...args], {
       cwd: webDir,
       env: probeEnvironment(),
       encoding: 'utf8',
-      timeout: timeoutMs,
+      timeout,
+      // Kill the launcher at the deadline, then clean up its detached group on POSIX. On Windows,
+      // TerminateProcess ends dotnet and its kill-on-close job ends the app.
+      killSignal: 'SIGKILL',
+      detached: process.platform !== 'win32',
       stdio: ['ignore', 'pipe', 'pipe'],
     });
   } catch (error) {
-    const signal = error.signal ? `, signal ${error.signal}` : '';
-    // The probe reports on stderr; a wrong database is reported only by the name --identity printed.
-    const printed = lastLine(error.stdout);
-    const diagnostic = firstLine(error.stderr) ?? (printed === undefined ? '(no diagnostic)' : `printed ${printed}`);
-    throw new Error(`sql-probe ${args.join(' ')} failed (exit ${error.status ?? 'none'}${signal}): ${diagnostic}`);
+    let reason = probeFailure(error, timeout);
+    if (process.platform !== 'win32' && Number.isInteger(error.pid) && error.pid > 0) {
+      const cleanupFailure = 'the probe process tree could not be stopped';
+      try {
+        if (!stopProbeTree(error.pid)) {
+          reason = cleanupFailure;
+        }
+      } catch {
+        reason = cleanupFailure;
+      }
+    }
+    throw new SmokeFailure(`sql-probe ${mode}: ${reason}`);
   }
-
-  const last = lastLine(stdout);
-  if (last === undefined) {
-    throw new Error(`sql-probe ${args.join(' ')} printed nothing`);
-  }
-  return last;
+  return stdout.split(/\r?\n/).filter((line) => line.trim() !== '').at(-1);
 }
 
 /** The row of `table` keyed by `globalRecordId`, as an object keyed by catalog column name, or null. */
-function probeRow(table, globalRecordId) {
-  return JSON.parse(probe([table, globalRecordId]));
+function probeRow(table, globalRecordId, budget) {
+  const line = probe([table, globalRecordId], budget);
+  let row;
+  try {
+    row = JSON.parse(line);
+  } catch {
+    throw new SmokeFailure(`sql-probe ${table}: printed no JSON row`);
+  }
+  if (row !== null && (typeof row !== 'object' || Object.getPrototypeOf(row) !== Object.prototype)) {
+    throw new SmokeFailure(`sql-probe ${table}: printed no JSON row`);
+  }
+  return row;
 }
 
 /** A probed column, found ignoring case, as the catalog spelling may differ from the metadata name. */
 function columnOf(row, column) {
-  expect(row, `probed row holding ${column}`).not.toBeNull();
+  if (row === null) {
+    throw new SmokeFailure(`The probed row holding ${column} is missing`);
+  }
   const key = Object.keys(row).find((candidate) => sameName(candidate, column));
   if (key === undefined) {
-    throw new Error(`The probed row has no column ${column}`);
+    throw new SmokeFailure(`The probed row has no column ${column}`);
   }
   return row[key];
 }
 
-/** Waits for the page's own API response; create it before the action that sends the request. */
+/** Starts waiting before the action; consume the result afterward without leaving a rejection unhandled. */
 function waitForApi(page, method, pathname, extra, options) {
-  return page.waitForResponse(
+  const pending = page.waitForResponse(
     (response) =>
       response.request().method() === method &&
       new URL(response.url()).pathname === pathname &&
       (extra === undefined || extra(response)),
     options,
-  );
+  ).then((response) => ({ response }), (error) => ({ error }));
+  return async () => {
+    const result = await pending;
+    if ('error' in result) {
+      throw result.error;
+    }
+    return result.response;
+  };
 }
 
 function queryOf(response) {
@@ -273,6 +394,17 @@ function gridRows(page) {
     .filter({ has: page.getByRole('button', { name: 'Open', exact: true }) });
 }
 
+async function expectInputValue(input, value, message, options = WAIT) {
+  await expect.poll(async () => (await input.inputValue(options)) === value, { ...options, message }).toBe(true);
+}
+
+async function expectRowMarker(row, value) {
+  await expect.poll(async () => (await row.textContent(WAIT))?.includes(value) === true, {
+    ...WAIT,
+    message: 'the grid row contains the saved marker',
+  }).toBe(true);
+}
+
 /**
  * Waits until the record session is idle. The workspace disables the go-to box while any request of the session
  * runs, so an enabled box means the last load or save has been applied; a command sent earlier would be dropped.
@@ -289,46 +421,107 @@ async function showPageOf(page, definition, field, options) {
 /* ------------------------------------------------------------------------------------- P1 steps */
 
 function describeFailure(error) {
-  const message = error instanceof Error ? error.message : String(error);
-  // Playwright colours its assertion messages for the terminal.
-  return `failed: ${firstLine(message.replace(/\u001b\[[0-9;]*m/g, '')) ?? 'no message'}`;
+  return `failed: ${failureReason(error)}`;
 }
 
-/**
- * Runs one P1 step, titled "P1 <step>": its body races a 30-second limit, and its outcome is recorded as an
- * annotation, in p1-steps.json and as the console line "P1 <step>: <outcome>". The step never throws, so no P1
- * outcome can fail the test.
- */
-async function runP1Step(testInfo, results, step, body) {
+/** Bounds APIs without a timeout option. Both contestants are observed even after the race settles. */
+async function withDeadline(promise, ms, operation) {
+  let timer;
+  try {
+    const deadline = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new SmokeFailure(`${operation} timed out after ${ms / 1000} s`)), ms);
+    });
+    return await Promise.race([promise, deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function closeP1Page(page) {
+  await withDeadline(page.close(), P1_WAIT.timeout, 'closing the P1 page');
+}
+
+/** Each P1 body races a 30 s limit and opens its own page if needed. Its outcome never fails or hides P0. */
+async function runP1Step(page, testInfo, results, step, body) {
   await test.step(`P1 ${step}`, async () => {
+    let stepPage;
+    let acceptingPage = true;
+    const openPage = async () => {
+      if (!acceptingPage) {
+        throw new SmokeFailure('the P1 step is no longer accepting a page');
+      }
+      try {
+        const opening = page.context().newPage().then(async (candidate) => {
+          if (acceptingPage) {
+            stepPage = candidate;
+            return candidate;
+          }
+          // A page returned after a deadline still belongs to this step, not the next one.
+          await closeP1Page(candidate);
+          throw new SmokeFailure('the P1 page arrived after its deadline');
+        });
+        return await withDeadline(opening, P1_WAIT.timeout, 'opening the P1 page');
+      } catch (error) {
+        acceptingPage = false;
+        throw error;
+      }
+    };
+
     let timer;
     const limit = new Promise((resolve) => {
       timer = setTimeout(() => resolve(TIMED_OUT), P1_STEP_LIMIT_MS);
     });
-    // The body's own failure is settled here, so a body still running after the limit can never reject unhandled.
-    const work = body().then(
-      (result) => (result === NOT_DELIVERED ? NOT_DELIVERED : PASSED),
-      (error) => describeFailure(error),
-    );
+    const work = (async () => {
+      try {
+        const result = await body(openPage);
+        return result === NOT_DELIVERED ? NOT_DELIVERED : PASSED;
+      } catch (error) {
+        return describeFailure(error);
+      }
+    })();
 
     let outcome;
     try {
       outcome = await Promise.race([work, limit]);
     } finally {
+      acceptingPage = false;
       clearTimeout(timer);
     }
 
-    results.push({ step, outcome });
-    testInfo.annotations.push({ type: 'P1', description: `${step}: ${outcome}` });
-    writeFileSync(testInfo.outputPath('p1-steps.json'), `${JSON.stringify(results, null, 2)}\n`);
-    console.log(`P1 ${step}: ${outcome}`);
+    if (stepPage !== undefined) {
+      // Closing interrupts pending browser work. Wait for both close and work, within the cleanup budget.
+      const closing = closeP1Page(stepPage).then(() => null, (error) => describeFailure(error));
+      try {
+        const [closeFailure] = await withDeadline(Promise.all([closing, work]), P1_CLEANUP_LIMIT_MS, 'P1 cleanup');
+        if (closeFailure !== null && outcome !== TIMED_OUT) {
+          outcome = closeFailure;
+        }
+      } catch (error) {
+        if (outcome !== TIMED_OUT) {
+          outcome = describeFailure(error);
+        }
+      }
+    }
+
+    const result = { step, outcome };
+    results.push(result);
+    try {
+      writeFileSync(testInfo.outputPath('p1-steps.json'), `${JSON.stringify(results, null, 2)}\n`);
+    } catch {
+      const writeFailure = 'p1-steps.json could not be written';
+      result.outcome = outcome.startsWith('failed: ')
+        ? `${outcome}; ${writeFailure}`
+        : `failed: ${writeFailure} (step ${outcome})`;
+    }
+    testInfo.annotations.push({ type: 'P1', description: `${step}: ${result.outcome}` });
+    console.log(`P1 ${step}: ${result.outcome}`);
   });
 }
 
 function scenarioById(scenarios, id) {
   const scenario = scenarios.find((candidate) => candidate.id === id);
   if (scenario === undefined) {
-    throw new Error(`The scenario catalog has no ${id}`);
+    throw new SmokeFailure(`The scenario catalog has no ${id}`);
   }
   return scenario;
 }
@@ -337,7 +530,7 @@ function scenarioById(scenarios, id) {
 function eventFieldOf(scenario) {
   const dot = scenario.event.indexOf('.');
   if (dot <= 0) {
-    throw new Error(`Scenario ${scenario.id} has no field event: ${scenario.event}`);
+    throw new SmokeFailure(`Scenario ${scenario.id} has no field event`);
   }
   return scenario.event.slice(0, dot);
 }
@@ -346,7 +539,7 @@ function givenValue(scenario, name) {
   const key = Object.keys(scenario.given).find((candidate) => sameName(candidate, name));
   const value = key === undefined ? undefined : scenario.given[key];
   if (typeof value !== 'string') {
-    throw new Error(`Scenario ${scenario.id} gives no text value for ${name}`);
+    throw new SmokeFailure(`Scenario ${scenario.id} gives no text value for ${name}`);
   }
   return value;
 }
@@ -355,10 +548,13 @@ function givenValue(scenario, name) {
  * SC-10: LY-01 and LY-02 in the browser, on a New CaseReport record that is never saved. The Before block of
  * LY-03's field disables the target while the trigger is empty, so both transitions start from a known state.
  */
-async function fieldEventEffect(page, definition) {
+async function fieldEventEffect(openPage, definition) {
   if (definition.unsupportedCheckCode.some((d) => d.command === SKELETON_COMMAND && d.message === SKELETON_MESSAGE)) {
     return NOT_DELIVERED;
   }
+
+  const page = await openPage();
+  await page.goto('/', P1_WAIT);
 
   const { scenarios } = JSON.parse(readFileSync(scenarioFile, 'utf8'));
   const enables = scenarioById(scenarios, 'LY-01');
@@ -367,7 +563,7 @@ async function fieldEventEffect(page, definition) {
 
   const expected = Object.keys(enables.expect);
   if (expected.length !== 1) {
-    throw new Error(`Scenario ${enables.id} expects ${expected.length} fields, not one`);
+    throw new SmokeFailure(`Scenario ${enables.id} expects ${expected.length} fields, not one`);
   }
   const triggerField = fieldByName(definition, eventFieldOf(enables));
   const targetField = fieldByName(definition, expected[0]);
@@ -379,18 +575,17 @@ async function fieldEventEffect(page, definition) {
   // Comment Legal fields take the column rule, so both are text inputs that take the scenario values as typed.
   for (const field of [triggerField, targetField]) {
     if (field.fieldType !== 'text') {
-      throw new Error(`${field.name} is ${field.fieldType}, not the text input the scenarios type into`);
+      throw new SmokeFailure(`${field.name} is ${field.fieldType}, not the text input the scenarios type into`);
     }
   }
   for (const field of [triggerField, targetField, beforeField]) {
     if (!hasUniqueLabel(definition, field)) {
-      throw new Error(`${field.name} shares its label with another field of its page`);
+      throw new SmokeFailure(`${field.name} shares its label with another field of its page`);
     }
   }
 
-  await page.goto('/', P1_WAIT);
   await formButton(page, definition.name).click(P1_WAIT);
-  await expect(recordPosition(page)).toHaveText(/^\d+ of \d+$/, P1_WAIT);
+  await expect(recordPosition(page)).toHaveText(/^\[\d+\] of \d+$/, P1_WAIT);
   await waitForSessionIdle(page, P1_WAIT);
   await button(page, 'New').click(P1_WAIT);
   await expect(recordPosition(page)).toHaveText(/^New of \d+$/, P1_WAIT);
@@ -416,58 +611,66 @@ async function fieldEventEffect(page, definition) {
   const leave = () => workspaceHeading(page, definition.name).click(P1_WAIT);
   const settled = () => expect(editor).toHaveAttribute('data-field-events', 'idle', P1_WAIT);
 
-  let response = fieldEvent('FieldBefore', beforeField);
+  const beforeResponse = fieldEvent('FieldBefore', beforeField);
   await (await control(beforeField)).click(P1_WAIT);
   await leave();
-  expect((await response).status(), `FieldBefore ${beforeField.name}`).toBe(200);
+  expect((await beforeResponse()).status(), `FieldBefore ${beforeField.name}`).toBe(200);
   await settled();
   await expect(await control(targetField)).toBeDisabled(P1_WAIT);
 
-  response = fieldEvent('FieldAfter', triggerField);
+  const firstAfterResponse = fieldEvent('FieldAfter', triggerField);
   await (await control(triggerField)).fill(firstTriggerValue, P1_WAIT);
   await leave();
-  expect((await response).status(), `FieldAfter ${triggerField.name}`).toBe(200);
+  expect((await firstAfterResponse()).status(), `FieldAfter ${triggerField.name}`).toBe(200);
   await settled();
   await expect(await control(targetField)).toBeEnabled(P1_WAIT);
 
   await (await control(targetField)).fill(targetValue, P1_WAIT);
   await leave();
   await settled();
-  await expect(await control(targetField)).toHaveValue(targetValue, P1_WAIT);
+  await expectInputValue(await control(targetField), targetValue, 'the target holds the scenario value', P1_WAIT);
 
-  response = fieldEvent('FieldAfter', triggerField);
+  const secondAfterResponse = fieldEvent('FieldAfter', triggerField);
   await (await control(triggerField)).fill(secondTriggerValue, P1_WAIT);
   await leave();
-  expect((await response).status(), `FieldAfter ${triggerField.name}`).toBe(200);
+  expect((await secondAfterResponse()).status(), `FieldAfter ${triggerField.name}`).toBe(200);
   await settled();
   const target = await control(targetField);
   await expect(target).toBeDisabled(P1_WAIT);
-  await expect(target).toHaveValue('', P1_WAIT);
+  await expectInputValue(target, '', 'the target is cleared', P1_WAIT);
   return PASSED;
 }
 
 /** SC-12 c: a loaded record at a 360 px viewport scrolls no wider than the viewport. */
-async function narrowLayout(page, definition) {
-  await page.setViewportSize({ width: 360, height: 800 });
+async function narrowLayout(openPage, definition) {
+  const page = await openPage();
   await page.goto('/', P1_WAIT);
+  await withDeadline(page.setViewportSize({ width: 360, height: 800 }), P1_WAIT.timeout, 'setting the layout viewport');
   await expect(formButton(page, definition.name)).toBeVisible(P1_WAIT);
 
   // The placeholder tokens.css of a P0-only build declares no token, whatever the overflow result.
-  const background = await page.evaluate(() =>
-    getComputedStyle(document.documentElement).getPropertyValue('--color-bg').trim());
+  const background = await withDeadline(
+    page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--color-bg').trim()),
+    P1_WAIT.timeout,
+    'reading the layout token',
+  );
   if (background === '') {
     return NOT_DELIVERED;
   }
 
   await formButton(page, definition.name).click(P1_WAIT);
-  await expect(recordPosition(page)).toHaveText(/^1 of \d+$/, P1_WAIT);
+  await expect(recordPosition(page)).toHaveText(/^\[1\] of \d+$/, P1_WAIT);
   await waitForSessionIdle(page, P1_WAIT);
-  const { scrollWidth, clientWidth } = await page.evaluate(() => ({
-    scrollWidth: document.documentElement.scrollWidth,
-    clientWidth: document.documentElement.clientWidth,
-  }));
+  const { scrollWidth, clientWidth } = await withDeadline(
+    page.evaluate(() => ({
+      scrollWidth: document.documentElement.scrollWidth,
+      clientWidth: document.documentElement.clientWidth,
+    })),
+    P1_WAIT.timeout,
+    'measuring the layout width',
+  );
   if (scrollWidth > clientWidth) {
-    throw new Error(`horizontal scroll: scrollWidth ${scrollWidth} > clientWidth ${clientWidth}`);
+    throw new SmokeFailure(`horizontal scroll: scrollWidth ${scrollWidth} > clientWidth ${clientWidth}`);
   }
   return PASSED;
 }
@@ -475,24 +678,32 @@ async function narrowLayout(page, definition) {
 /* ----------------------------------------------------------------------------------------- Test */
 
 test('SC-2 Data Entry workflow', async ({ page, request }, testInfo) => {
+  const startedAt = Date.now();
   // The P0 budget, which includes the first restore and compile of the probe.
   test.setTimeout(Math.max(testInfo.timeout, 300_000));
+  const budget = { testInfo, startedAt };
 
-  // Each throws a fixed message, so a misconfigured run fails before it writes anything.
-  requireValidBaseURL();
-  requireConnectionString();
-  const database = probe(['--identity'], FIRST_PROBE_TIMEOUT_MS);
-  expect(database, 'sql-probe --identity').toBe(EXPECTED_DATABASE);
+  const { caseSummary, foodSummary, caseDef, foodDef, markerField } = await redactFailure('P0: setup', async () => {
+    try {
+      requireValidBaseURL();
+      requireConnectionString();
+    } catch {
+      throw new SmokeFailure('invalid browser URL or missing SQL connection settings');
+    }
+    if (probe(['--identity'], { ...budget, timeoutMs: FIRST_PROBE_TIMEOUT_MS }) !== EXPECTED_DATABASE) {
+      throw new SmokeFailure('sql-probe --identity: did not print the expected database name');
+    }
 
-  const forms = await getJson(request, '/api/forms');
-  const caseSummary = formNamed(forms, CASE_REPORT);
-  const foodSummary = formNamed(forms, FOOD_HISTORY);
-  const caseDef = await getJson(request, `/api/forms/${caseSummary.viewId}`);
-  const foodDef = await getJson(request, `/api/forms/${foodSummary.viewId}`);
+    const forms = await getJson(request, '/api/forms');
+    const caseSummary = formNamed(forms, CASE_REPORT);
+    const foodSummary = formNamed(forms, FOOD_HISTORY);
+    const caseDef = await getJson(request, `/api/forms/${caseSummary.viewId}`);
+    const foodDef = await getJson(request, `/api/forms/${foodSummary.viewId}`);
+    return { caseSummary, foodSummary, caseDef, foodDef, markerField: chooseMarkerField(caseDef) };
+  });
 
   const caseId = caseSummary.viewId;
   const recordsPath = `/api/forms/${caseId}/records`;
-  const markerField = chooseMarkerField(caseDef);
   const markerLabel = labelOf(markerField);
   // The page table is the form name followed by the page id (CaseReport1 on the seeded database).
   const markerTable = `${caseSummary.name}${markerField.pageId}`;
@@ -508,7 +719,7 @@ test('SC-2 Data Entry workflow', async ({ page, request }, testInfo) => {
   async function openRow(openButton, globalRecordId) {
     const opened = waitForApi(page, 'GET', `${recordsPath}/${globalRecordId}`, undefined, WAIT);
     await openButton.click();
-    expect((await opened).status(), `GET record ${globalRecordId}`).toBe(200);
+    expect((await opened()).status(), 'GET record').toBe(200);
     await waitForSessionIdle(page);
   }
 
@@ -517,15 +728,15 @@ test('SC-2 Data Entry workflow', async ({ page, request }, testInfo) => {
     const listed = waitForApi(page, 'GET', recordsPath, matches, WAIT);
     await searchRecords(page).fill(text);
     await searchRecords(page).press('Enter');
-    const response = await listed;
+    const response = await listed();
     expect(response.status(), 'GET records').toBe(200);
     return response;
   }
 
-  await test.step('P0: served client and reserved paths (SC-1)', async () => {
+  await p0Step('P0: served client and reserved paths (SC-1)', async () => {
     const listed = waitForApi(page, 'GET', '/api/forms', undefined, WAIT);
     await page.goto('/');
-    const response = await listed;
+    const response = await listed();
     expect(response.status(), "the page's GET /api/forms").toBe(200);
     const names = (await response.json()).map((form) => form.name);
     expect(names).toEqual(expect.arrayContaining([CASE_REPORT, FOOD_HISTORY]));
@@ -561,26 +772,33 @@ test('SC-2 Data Entry workflow', async ({ page, request }, testInfo) => {
     }
   });
 
-  await test.step('P0: open CaseReport', async () => {
+  await p0Step('P0: open CaseReport', async () => {
     const { count } = await getJson(request, `${recordsPath}/count`);
     await formButton(page, CASE_REPORT).click();
     await expect(workspaceHeading(page, CASE_REPORT)).toBeVisible(WAIT);
     await expect(pageTabs(page)).toHaveText(caseDef.pages.map((p) => p.name), WAIT);
     await showPageOf(page, caseDef, markerField);
     await expect(markerInput).toBeVisible(WAIT);
-    await expect(position).toHaveText(`1 of ${count}`, WAIT);
+    await expect(position).toHaveText(`[1] of ${count}`, WAIT);
   });
 
-  await test.step('P0: open FoodHistory', async () => {
+  await p0Step('P0: open FoodHistory', async () => {
+    if (foodDef.pages.length !== 2) {
+      throw new SmokeFailure(`${FOOD_HISTORY} must have exactly two pages`);
+    }
+    const foodRecordsPath = `/api/forms/${foodSummary.viewId}/records`;
+    const { count } = await getJson(request, `${foodRecordsPath}/count`);
     await button(page, 'Forms').click();
+    const firstRecord = waitForApi(page, 'GET', `${foodRecordsPath}/at/1`, undefined, WAIT);
     await formButton(page, FOOD_HISTORY).click();
+    expect((await firstRecord()).status(), 'GET first FoodHistory record').toBe(200);
     await expect(workspaceHeading(page, FOOD_HISTORY)).toBeVisible(WAIT);
+    await expect(pageTabs(page)).toHaveCount(2, WAIT);
     await expect(pageTabs(page)).toHaveText(foodDef.pages.map((p) => p.name), WAIT);
+    await expect(position).toHaveText(`[1] of ${count}`, WAIT);
+    await waitForSessionIdle(page);
 
     const secondPage = foodDef.pages[1];
-    if (secondPage === undefined) {
-      throw new Error(`${FOOD_HISTORY} has ${foodDef.pages.length} page(s), not two`);
-    }
     const shownField = chooseVisibleField(foodDef, secondPage);
     const tab = pageTab(page, secondPage.name);
     await tab.click();
@@ -588,10 +806,10 @@ test('SC-2 Data Entry workflow', async ({ page, request }, testInfo) => {
     await expect(controlOf(editor, shownField)).toBeVisible(WAIT);
   });
 
-  await test.step('P0: create a CaseReport record', async () => {
+  await p0Step('P0: create a CaseReport record', async () => {
     await button(page, 'Forms').click();
     await formButton(page, CASE_REPORT).click();
-    await expect(position).toHaveText(/^\d+ of \d+$/, WAIT);
+    await expect(position).toHaveText(/^\[\d+\] of \d+$/, WAIT);
     await waitForSessionIdle(page);
     await button(page, 'New').click();
     await expect(position).toHaveText(/^New of \d+$/, WAIT);
@@ -600,41 +818,44 @@ test('SC-2 Data Entry workflow', async ({ page, request }, testInfo) => {
     await markerInput.fill(marker);
     const created = waitForApi(page, 'POST', recordsPath, undefined, WAIT);
     await button(page, 'Save').click();
-    const response = await created;
+    const response = await created();
     expect(response.status(), 'POST record').toBe(201);
     createdId = (await response.json()).globalRecordId;
-    expect(createdId).toMatch(/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
+    expect(
+      typeof createdId === 'string' && /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(createdId),
+      'the saved ID is a GUID',
+    ).toBe(true);
     await waitForSessionIdle(page);
 
-    const base = probeRow(caseSummary.name, createdId);
-    expect(columnOf(base, 'RecStatus'), 'RecStatus of the new base row').toBe(1);
-    expect(columnOf(base, 'FKEY'), 'FKEY of the new base row').toBeNull();
-    expect(columnOf(probeRow(markerTable, createdId), markerField.name), `${markerTable}.${markerField.name}`)
-      .toBe(marker);
+    const base = probeRow(caseSummary.name, createdId, budget);
+    expect(columnOf(base, 'RecStatus') === 1, 'RecStatus of the new base row is 1').toBe(true);
+    expect(columnOf(base, 'FKEY') === null, 'FKEY of the new base row is null').toBe(true);
+    const storedMarker = columnOf(probeRow(markerTable, createdId, budget), markerField.name);
+    expect(storedMarker === marker, 'the page row holds the saved marker').toBe(true);
   });
 
-  await test.step('P0: find it in the record grid', async () => {
+  await p0Step('P0: find it in the record grid', async () => {
     await button(page, 'Records').click();
     await searchGrid(marker, (response) => queryOf(response).get('q') === marker);
     const rows = gridRows(page);
     await expect(rows).toHaveCount(1, WAIT);
-    await expect(rows.first()).toContainText(marker, WAIT);
+    await expectRowMarker(rows.first(), marker);
     await openRow(button(rows.first(), 'Open'), createdId);
     await showPageOf(page, caseDef, markerField);
-    await expect(markerInput).toHaveValue(marker, WAIT);
+    await expectInputValue(markerInput, marker, 'the opened record displays the saved marker');
   });
 
-  await test.step('P0: edit and save', async () => {
+  await p0Step('P0: edit and save', async () => {
     await markerInput.fill(edited);
     const updated = waitForApi(page, 'PUT', `${recordsPath}/${createdId}`, undefined, WAIT);
     await button(page, 'Save').click();
-    expect((await updated).status(), 'PUT record').toBe(200);
+    expect((await updated()).status(), 'PUT record').toBe(200);
     await waitForSessionIdle(page);
-    expect(columnOf(probeRow(markerTable, createdId), markerField.name), `${markerTable}.${markerField.name}`)
-      .toBe(edited);
+    const storedMarker = columnOf(probeRow(markerTable, createdId, budget), markerField.name);
+    expect(storedMarker === edited, 'the page row holds the edited marker').toBe(true);
   });
 
-  await test.step('P0: Find record', async () => {
+  await p0Step('P0: Find record', async () => {
     await button(page, 'Find').click();
     const dialog = page.getByRole('dialog', { name: 'Find record' });
     await expect(dialog).toBeVisible(WAIT);
@@ -644,7 +865,7 @@ test('SC-2 Data Entry workflow', async ({ page, request }, testInfo) => {
       Array.from(select.options, (option) => ({ value: option.value, text: option.text })));
     const choice = choices.find((option) => option.value === markerField.name || option.text.trim() === markerLabel);
     if (choice === undefined) {
-      throw new Error(`Find does not offer ${markerField.name}`);
+      throw new SmokeFailure(`Find does not offer ${markerField.name}`);
     }
     await picker.selectOption(choice.value);
     await button(dialog, 'Add criterion').click();
@@ -652,25 +873,26 @@ test('SC-2 Data Entry workflow', async ({ page, request }, testInfo) => {
 
     const searched = waitForApi(page, 'POST', `${recordsPath}/search`, undefined, WAIT);
     await button(dialog, 'Search').click();
-    expect((await searched).status(), 'POST search').toBe(200);
+    expect((await searched()).status(), 'POST search').toBe(200);
     const results = button(dialog, 'Open');
     await expect(results).toHaveCount(1, WAIT);
     await openRow(results, createdId);
     await expect(dialog).toBeHidden(WAIT);
     await showPageOf(page, caseDef, markerField);
-    await expect(markerInput).toHaveValue(edited, WAIT);
+    await expectInputValue(markerInput, edited, 'the Find result displays the edited marker');
   });
 
-  await test.step('P0: delete after confirmation', async () => {
+  await p0Step('P0: delete after confirmation', async () => {
     await button(editor, 'Delete').click();
     const confirmation = page.getByRole('dialog', { name: 'Delete record' });
     await expect(confirmation).toBeVisible(WAIT);
     const deleted = waitForApi(page, 'DELETE', `${recordsPath}/${createdId}`, undefined, WAIT);
     await button(confirmation, 'Delete').click();
-    expect((await deleted).status(), 'DELETE record').toBe(204);
+    expect((await deleted()).status(), 'DELETE record').toBe(204);
     await expect(confirmation).toBeHidden(WAIT);
     await waitForSessionIdle(page);
-    expect(columnOf(probeRow(caseSummary.name, createdId), 'RecStatus'), 'RecStatus after DELETE').toBe(0);
+    const base = probeRow(caseSummary.name, createdId, budget);
+    expect(columnOf(base, 'RecStatus') === 0, 'RecStatus after DELETE is 0').toBe(true);
 
     await button(page, 'Records').click();
     const hidden = await searchGrid(marker, (response) => queryOf(response).get('q') === marker);
@@ -686,11 +908,12 @@ test('SC-2 Data Entry workflow', async ({ page, request }, testInfo) => {
       WAIT,
     );
     await showDeletedRecords(page).check();
-    const shownResponse = await shown;
+    const shownResponse = await shown();
     expect(shownResponse.status(), 'GET records with deleted records').toBe(200);
     expect((await shownResponse.json()).total, 'records holding the marker, deleted included').toBe(1);
     await expect(rows).toHaveCount(1, WAIT);
-    await expect(rows.first()).toContainText(edited, WAIT);
+    await expectRowMarker(rows.first(), edited);
+    await expect(rows.first().getByText('Deleted', { exact: true })).toBeVisible(WAIT);
 
     await openRow(button(rows.first(), 'Open'), createdId);
     await expect(editor.getByText('Deleted', { exact: true })).toBeVisible(WAIT);
@@ -698,7 +921,7 @@ test('SC-2 Data Entry workflow', async ({ page, request }, testInfo) => {
     await expect(button(editor, 'Delete')).toBeDisabled(WAIT);
   });
 
-  await test.step('P0: step next and previous', async () => {
+  await p0Step('P0: step next and previous', async () => {
     const { count } = await getJson(request, `${recordsPath}/count`);
     expect(count, 'active CaseReport records').toBeGreaterThan(1);
 
@@ -708,18 +931,18 @@ test('SC-2 Data Entry workflow', async ({ page, request }, testInfo) => {
       queryOf(response).get('includeDeleted') !== 'true' && (queryOf(response).get('q') ?? '') === '');
     await button(gridRows(page).first(), 'Open').click();
     // The first active record by UniqueKey; the deleted record shown before it had no active ordinal.
-    await expect(position).toHaveText(`1 of ${count}`, WAIT);
+    await expect(position).toHaveText(`[1] of ${count}`, WAIT);
     await waitForSessionIdle(page);
 
     await goToInput(page).fill('1');
     await button(page, 'Go').click();
-    await expect(position).toHaveText(`1 of ${count}`, WAIT);
+    await expect(position).toHaveText(`[1] of ${count}`, WAIT);
     await waitForSessionIdle(page);
     await button(page, 'Next record').click();
-    await expect(position).toHaveText(`2 of ${count}`, WAIT);
+    await expect(position).toHaveText(`[2] of ${count}`, WAIT);
     await waitForSessionIdle(page);
     await button(page, 'Previous record').click();
-    await expect(position).toHaveText(`1 of ${count}`, WAIT);
+    await expect(position).toHaveText(`[1] of ${count}`, WAIT);
   });
 
   testInfo.annotations.push({ type: 'P0', description: 'SC-2 P0 steps: passed' });
@@ -728,6 +951,6 @@ test('SC-2 Data Entry workflow', async ({ page, request }, testInfo) => {
   // The P1 steps get their own budget and never use the P0 steps' time.
   test.setTimeout(testInfo.timeout + 75_000);
   const results = [];
-  await runP1Step(testInfo, results, 'SC-10: field event effect', () => fieldEventEffect(page, caseDef));
-  await runP1Step(testInfo, results, 'SC-12c: 360 px layout', () => narrowLayout(page, caseDef));
+  await runP1Step(page, testInfo, results, 'SC-10: field event effect', (openPage) => fieldEventEffect(openPage, caseDef));
+  await runP1Step(page, testInfo, results, 'SC-12c: 360 px layout', (openPage) => narrowLayout(openPage, caseDef));
 });

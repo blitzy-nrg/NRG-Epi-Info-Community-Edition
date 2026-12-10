@@ -174,7 +174,7 @@ describe('App launch parameters', () => {
   it('loading /?view=CaseReport&record=2 shows record 2 of CaseReport', async () => {
     render(<App search="?view=CaseReport&record=2" />);
 
-    await expectCaseReportAt('2 of 5');
+    await expectCaseReportAt('[2] of 5');
     await waitFor(() => {
       expect(shownLastName()).toBe('Name 2');
     });
@@ -186,17 +186,17 @@ describe('App launch parameters', () => {
   it('matches the view name ignoring case', async () => {
     render(<App search="?view=casereport&record=2" />);
 
-    await expectCaseReportAt('2 of 5');
+    await expectCaseReportAt('[2] of 5');
     expect(requestedPaths()).toContain('GET /api/forms/1/records/at/2');
   });
 
   it('opens the first record when record is absent or not a positive integer', async () => {
     render(<App search="?view=CaseReport" />);
-    await expectCaseReportAt('1 of 5');
+    await expectCaseReportAt('[1] of 5');
     cleanup();
 
     render(<App search="?view=CaseReport&record=abc" />);
-    await expectCaseReportAt('1 of 5');
+    await expectCaseReportAt('[1] of 5');
     await waitFor(() => {
       expect(shownLastName()).toBe('Name 1');
     });
@@ -223,7 +223,7 @@ describe('App launch parameters', () => {
   it('project and title are ignored beside view and record', async () => {
     render(<App search="?project=Sample.prj&view=CaseReport&title=Office&record=2" />);
 
-    await expectCaseReportAt('2 of 5');
+    await expectCaseReportAt('[2] of 5');
     expect(requestedPaths()).toContain('GET /api/forms/1/records/at/2');
   });
 });
@@ -308,4 +308,3 @@ describe('findLaunchForm', () => {
     expect(findLaunchForm([], 'CaseReport')).toBeNull();
   });
 });
-

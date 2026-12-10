@@ -353,7 +353,7 @@ const NO_MOVES: Record<Move, boolean> = { first: false, previous: false, next: f
 
 describe('position display and toolbar moves', () => {
   it.each<[Position, number, string]>([
-    [3, 4, '3 of 4'],
+    [3, 4, '[3] of 4'],
     ['new', 4, 'New of 4'],
     [null, 4, '\u2013 of 4'],
     ['new', 0, 'New of 0'],
@@ -405,7 +405,7 @@ describe('record navigation', () => {
     await h.controller.mount();
 
     expect(h.fake.calls).toEqual([call('countRecords', VIEW_ID, false), call('getRecordAt', VIEW_ID, 1, false)]);
-    expect(positionText(h.store.state)).toBe('1 of 4');
+    expect(positionText(h.store.state)).toBe('[1] of 4');
     expect(shownRecord(h.store.state).globalRecordId).toBe('rec-0010');
     expect(h.store.state.drafts).toEqual({ Name: 'Ann', Age: 34, Visited: true, Code: 'A1' });
     expect(h.store.state.busy).toBeNull();
@@ -416,7 +416,7 @@ describe('record navigation', () => {
 
     expect(h.fake.callsOf('getRecordAt')).toEqual([call('getRecordAt', VIEW_ID, 3, false)]);
     expect(shownRecord(h.store.state).uniqueKey).toBe(40);
-    expect(positionText(h.store.state)).toBe('3 of 4');
+    expect(positionText(h.store.state)).toBe('[3] of 4');
   });
 
   it('makes no call for previous or first at the start', async () => {
@@ -437,13 +437,13 @@ describe('record navigation', () => {
     let mark = h.fake.calls.length;
     await h.controller.next();
     expect(callsSince(h.fake, mark)).toEqual([call('countRecords', VIEW_ID, false), call('getRecordAt', VIEW_ID, 3, false)]);
-    expect(positionText(h.store.state)).toBe('3 of 4');
+    expect(positionText(h.store.state)).toBe('[3] of 4');
     expect(shownRecord(h.store.state).uniqueKey).toBe(40);
 
     mark = h.fake.calls.length;
     await h.controller.previous();
     expect(callsSince(h.fake, mark)).toEqual([call('countRecords', VIEW_ID, false), call('getRecordAt', VIEW_ID, 2, false)]);
-    expect(positionText(h.store.state)).toBe('2 of 4');
+    expect(positionText(h.store.state)).toBe('[2] of 4');
     expect(shownRecord(h.store.state).uniqueKey).toBe(20);
   });
 
@@ -453,7 +453,7 @@ describe('record navigation', () => {
     let mark = h.fake.calls.length;
     await h.controller.last();
     expect(callsSince(h.fake, mark)).toEqual([call('countRecords', VIEW_ID, false), call('getRecordAt', VIEW_ID, 4, false)]);
-    expect(positionText(h.store.state)).toBe('4 of 4');
+    expect(positionText(h.store.state)).toBe('[4] of 4');
     expect(shownRecord(h.store.state).uniqueKey).toBe(50);
 
     const settled = h.store.state;
@@ -479,7 +479,7 @@ describe('record navigation', () => {
     mark = h.fake.calls.length;
     await h.controller.previous();
     expect(callsSince(h.fake, mark)).toEqual([call('countRecords', VIEW_ID, false), call('getRecordAt', VIEW_ID, 4, false)]);
-    expect(positionText(h.store.state)).toBe('4 of 4');
+    expect(positionText(h.store.state)).toBe('[4] of 4');
   });
 
   it('rejects a go-to entry that is not an integer and clamps one that is', async () => {
@@ -533,13 +533,13 @@ describe('record navigation', () => {
     await h.controller.setIncludeDeleted(true);
     expect(h.store.state.includeDeleted).toBe(true);
     expect(h.store.state.count).toBe(5);
-    expect(positionText(h.store.state)).toBe('5 of 5');
+    expect(positionText(h.store.state)).toBe('[5] of 5');
 
     await h.controller.goTo('3');
     const state = h.store.state;
     expect(h.fake.callsOf('getRecordAt').at(-1)).toEqual(call('getRecordAt', VIEW_ID, 3, true));
     expect(shownRecord(state)).toMatchObject({ uniqueKey: 30, recStatus: 0 });
-    expect(positionText(state)).toBe('3 of 5');
+    expect(positionText(state)).toBe('[3] of 5');
     expect(isRecordReadOnly(state)).toBe(true);
     expect(canSave(state)).toBe(false);
     expect(canDelete(state)).toBe(false);
@@ -651,13 +651,13 @@ describe('deleting a record', () => {
       call('countRecords', VIEW_ID, false),
       call('getRecordAt', VIEW_ID, 2, false),
     ]);
-    expect(positionText(h.store.state)).toBe('2 of 3');
+    expect(positionText(h.store.state)).toBe('[2] of 3');
     expect(shownRecord(h.store.state).uniqueKey).toBe(40);
   });
 
   it('enters New of 0 after deleting the only active record', async () => {
     const h = await mounted({ rows: [SAMPLE_ROWS[0], SAMPLE_ROWS[2]] });
-    expect(positionText(h.store.state)).toBe('1 of 1');
+    expect(positionText(h.store.state)).toBe('[1] of 1');
 
     const mark = h.fake.calls.length;
     await h.controller.remove();
@@ -669,7 +669,7 @@ describe('deleting a record', () => {
 
   it('reloads the same record at the same position with deleted records', async () => {
     const h = await mounted({ includeDeleted: true, initialPosition: 2 });
-    expect(positionText(h.store.state)).toBe('2 of 5');
+    expect(positionText(h.store.state)).toBe('[2] of 5');
 
     const mark = h.fake.calls.length;
     await h.controller.remove();
@@ -681,7 +681,7 @@ describe('deleting a record', () => {
     ]);
     const state = h.store.state;
     expect(shownRecord(state)).toMatchObject({ globalRecordId: 'rec-0020', recStatus: 0 });
-    expect(positionText(state)).toBe('2 of 5');
+    expect(positionText(state)).toBe('[2] of 5');
     expect(isRecordReadOnly(state)).toBe(true);
     expect(canSave(state)).toBe(false);
     expect(canDelete(state)).toBe(false);
@@ -707,7 +707,7 @@ describe('recovering a vanished position', () => {
       call('getRecordAt', VIEW_ID, 2, false),
     ]);
     const state = h.store.state;
-    expect(positionText(state)).toBe('2 of 2');
+    expect(positionText(state)).toBe('[2] of 2');
     expect(shownRecord(state).uniqueKey).toBe(20);
     expect(state.pendingError).toBeNull();
     expect(state.notice).toBeNull();
@@ -729,7 +729,7 @@ describe('recovering a vanished position', () => {
     ]);
     const state = h.store.state;
     expect(state.notice).toBe('This record no longer exists');
-    expect(positionText(state)).toBe('2 of 3');
+    expect(positionText(state)).toBe('[2] of 3');
     expect(shownRecord(state).uniqueKey).toBe(40);
   });
 });
@@ -762,7 +762,7 @@ describe('saving a record', () => {
     expect(state.dirty.size).toBe(0);
     expect(state.drafts).toEqual(shownRecord(state).values);
     expect(state.drafts).toEqual({ Name: 'Bea', Age: 34, Visited: true, Code: 'A1' });
-    expect(positionText(state)).toBe('1 of 4');
+    expect(positionText(state)).toBe('[1] of 4');
   });
 
   it('turns the record read-only and keeps the drafts when a PUT finds it deleted', async () => {
@@ -840,7 +840,7 @@ describe('saving a record', () => {
     const saved = h.store.state;
     expect(saved.pendingError).toBeNull();
     expect(shownRecord(saved).uniqueKey).toBe(60);
-    expect(positionText(saved)).toBe('5 of 5');
+    expect(positionText(saved)).toBe('[5] of 5');
   });
 
   it('shows an empty_record rejection in the action bar with no retry', async () => {
@@ -960,13 +960,13 @@ describe('a create whose outcome is unknown', () => {
     expect(h.fake.callsOf('createRecord')).toHaveLength(2);
     expect(h.store.state.uncertainSave).toBeNull();
     expect(shownRecord(h.store.state).uniqueKey).toBe(70);
-    expect(positionText(h.store.state)).toBe('6 of 6');
+    expect(positionText(h.store.state)).toBe('[6] of 6');
 
     // 7. The listed record opens at its place in the active set.
     await h.controller.open(candidate.record.globalRecordId, candidate.ordinal);
 
     expect(shownRecord(h.store.state).globalRecordId).toBe('rec-0060');
-    expect(positionText(h.store.state)).toBe('5 of 6');
+    expect(positionText(h.store.state)).toBe('[5] of 6');
     expect(h.fake.callsOf('createRecord')).toHaveLength(2);
   });
 });
@@ -1186,7 +1186,7 @@ describe('form permissions', () => {
     h.controller.newRecord();
 
     expect(h.store.state).toBe(settled);
-    expect(positionText(h.store.state)).toBe('1 of 4');
+    expect(positionText(h.store.state)).toBe('[1] of 4');
     expect(writesOf(h.fake)).toEqual([]);
   });
 
