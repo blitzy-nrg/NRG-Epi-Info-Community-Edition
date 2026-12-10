@@ -26,7 +26,7 @@ The Map module complements the data collection and analytical modules by allowin
 
 ## Data Entry web application
 
-The Windows Forms data entry workflow (`Epi.Windows.Enter`) is re-implemented as a web application: a React 18 + TypeScript client in `web/`, an ASP.NET Core Web API on .NET 10 in `src/EpiInfo.Api` (with `src/EpiInfo.Domain`, `src/EpiInfo.Data` and `src/EpiInfo.CheckCode`) and their tests in `tests/`, over the SQL Server 2022 database `EpiRehearsal` defined in `testdata/`. It is built only through `EpiInfo.Web.sln`; the legacy `Epi Info 7.sln` is unchanged, and none of the commands below builds it. Known gaps and deliberate deviations from the legacy application are recorded in `docs/parity-notes.md`.
+The Windows Forms data entry workflow (`Epi.Windows.Enter`) is re-implemented as a web application: a React 18 + TypeScript client in `web/`, an ASP.NET Core Web API on .NET 10 in `src/EpiInfo.Api` (with `src/EpiInfo.Domain`, `src/EpiInfo.Data` and `src/EpiInfo.CheckCode`) and their tests in `tests/`, over the SQL Server 2022 database `EpiRehearsal` defined in `testdata/`. The solution-wide .NET commands (`dotnet build` and `dotnet test`) target `EpiInfo.Web.sln`, which contains only the eight new projects. The legacy `Epi Info 7.sln` is unchanged, and none of the commands below builds it. Known gaps and deliberate deviations from the legacy application are recorded in `docs/parity-notes.md`.
 
 ### Prerequisites
 
@@ -42,20 +42,20 @@ The Windows Forms data entry workflow (`Epi.Windows.Enter`) is re-implemented as
   rm web/openapi/openapi.json web/src/api/schema.d.ts && git checkout -- web/openapi/openapi.json web/src/api/schema.d.ts
   ```
 
-Port 5000 must be free before the smoke test and the documented start.
+The smoke test needs the port selected by `E2E_BASE_URL` to be free (5000 by default). Step 5 and the documented start both need port 5000 to be free.
 
 ### Environment variables
 
 | Variable | Purpose | Default |
 |---|---|---|
-| `ConnectionStrings__EpiInfo` | Connection string read by the API and the tests (configuration key `ConnectionStrings:EpiInfo`). It is never committed; supply it through the environment. Without it the API still starts and logs a warning, and every data endpoint and `/health` return 503. | none |
-| `Database__CommandTimeoutSeconds` | SQL command timeout in seconds (configuration key `Database:CommandTimeoutSeconds`). | `30` |
+| `ConnectionStrings__EpiInfo` | Connection string for the API and tests (configuration key `ConnectionStrings:EpiInfo`). Supply it through the environment, never in a committed file. If the setting is missing or blank, the API still starts and logs a warning; data endpoints and `/health` return 503. Integration tests and the smoke test reject an empty or whitespace-only value without falling back. Unset it (`unset ConnectionStrings__EpiInfo`) to use `SQL_HOST` and `MSSQL_SA_PASSWORD` in those tests. | none |
+| `Database__CommandTimeoutSeconds` | SQL command timeout in seconds (configuration key `Database:CommandTimeoutSeconds`). Must be a positive 32-bit integer (`1`–`2147483647`); any other nonblank value prevents startup. It also caps SqlClient's `Connect Timeout` (15 seconds by default), which is used to open connections and for transaction lifecycle operations. A `Connect Timeout` of `0` is rejected before a connection is opened. | `30` when unset or blank |
 | `SQL_HOST` | SQL Server data source used by `testdata/init.sh`, and by the tests when `ConnectionStrings__EpiInfo` is unset. | `localhost,1433` (`init.sh` itself defaults to `localhost`, the same server on the default port) |
-| `MSSQL_SA_PASSWORD` | Secret of the `sa` login for the loader, and for the tests when `ConnectionStrings__EpiInfo` is unset; the tests then build the `testdata/README.md` form of the connection string from it and `SQL_HOST`. | none |
-| `E2E_BASE_URL` | Base URL of the Playwright smoke test. Its host must be `localhost` or `127.0.0.1`. | `http://localhost:5000` |
+| `MSSQL_SA_PASSWORD` | Password for the `sa` login used by `testdata/init.sh`. Integration and smoke tests use it with `SQL_HOST` to build the fixture connection string only when `ConnectionStrings__EpiInfo` is unset. | The [fixture development value](testdata/README.md#quick-start) for both Compose services (`sqlserver` and `db-init`) when unset or empty. No default for direct loading or the test fallback; set it explicitly in those cases. |
+| `E2E_BASE_URL` | Playwright smoke test origin: `http://localhost` or `http://127.0.0.1` (case-insensitive), with an optional port (1–65535, no leading zeros; omitted means 80) and an optional single trailing slash. No credentials, other paths, query, or fragment. | `http://localhost:5000` when unset or empty |
 | `Client__DistPath` | Directory of the built client that the API serves (configuration key `Client:DistPath`). | `../../web/dist`, relative to `src/EpiInfo.Api` |
 
-The API listens only on `http://127.0.0.1:5000`, set in `src/EpiInfo.Api/appsettings.json`. It refuses to start with any other binding: a URL whose host is not `127.0.0.1`, a `Kestrel:Endpoints` section, or any `HTTP_PORTS` or `HTTPS_PORTS` value (including the `ASPNETCORE_` and `DOTNET_` forms). Another loopback port is chosen with `Urls=http://127.0.0.1:<port>`.
+The API accepts exactly one plain-HTTP listen URL, `http://127.0.0.1:<port>`, with an explicit port from 0 to 65535 (`0` selects a dynamic port) and no suffix except an optional trailing `/`. The default is `http://127.0.0.1:5000` in `src/EpiInfo.Api/appsettings.json`; override it with the unprefixed `Urls=http://127.0.0.1:<port>` setting, not `ASPNETCORE_URLS`. For startup, `Kestrel:Endpoints` must be absent, and `HTTP_PORTS` and `HTTPS_PORTS` (including their `ASPNETCORE_` and `DOTNET_` forms) must be unset or exactly empty; whitespace is refused. Separately, the HTTP `Host` header must name `127.0.0.1` or `localhost`, ignoring case and port. Other host names return a 400 problem with key `Host`, or a 503 unhealthy response on `/health`. The Vite development proxy and Step 5 still target port 5000 if you choose another API port.
 
 ### Clean-checkout sequence
 
@@ -66,6 +66,11 @@ Run the blocks below in order, in one `bash` shell that starts and ends at the r
 > **Warning:** the loader drops and recreates `EpiRehearsal` on the selected server (`testdata/sql/00_create_database.sql`). Point it only at a server where that database may be destroyed.
 
 **Step 1, database (Docker Compose):**
+
+> **Warning:** This Compose recipe publishes SQL Server on host TCP port 1433 on all interfaces
+> and uses the public development `sa` password. The API's loopback binding does not protect this port.
+> Use this recipe only on an isolated, trusted host or with a firewall that blocks inbound TCP 1433.
+> Otherwise, use the existing-server option below with an appropriately secured SQL Server instance.
 
 ```bash
 set -euo pipefail
@@ -113,7 +118,7 @@ npm run e2e
 cd ..
 ```
 
-**Step 5, documented start** (same shell). The API is started as a user starts it, polled until `/health` answers, checked to report healthy, and stopped, also when the check fails:
+**Step 5, documented start** (same shell). Start the API, check that `/health` reports healthy, and stop it. If a check fails, Step 1's `set -e` exits the shell and the `EXIT` trap stops the API:
 
 ```bash
 dotnet run --project src/EpiInfo.Api/EpiInfo.Api.csproj --no-build --no-launch-profile > "${TMPDIR:-/tmp}/epiinfo-api.log" 2>&1 &
@@ -125,20 +130,59 @@ curl -fsS http://127.0.0.1:5000/health | grep -q '"healthy"'
 kill "$API_PID"; wait "$API_PID" || true
 ```
 
-To use the application afterwards, start the API with `dotnet run --project src/EpiInfo.Api/EpiInfo.Api.csproj --no-launch-profile` and open `http://127.0.0.1:5000`. `dotnet run --project` makes `src/EpiInfo.Api` the content root, so `appsettings.json` and the default `Client:DistPath` resolve, and the API serves the client that `npm run build` wrote to `web/dist`.
+Once the block succeeds, disarm the cleanup trap before using the shell again, so it cannot signal a reused PID when the shell exits:
+
+```bash
+trap - EXIT
+```
+
+To use the application, start the API with `dotnet run --project src/EpiInfo.Api/EpiInfo.Api.csproj --no-launch-profile` and open `http://127.0.0.1:5000`. `dotnet run --project` makes `src/EpiInfo.Api` the content root, so `appsettings.json` and the default `Client:DistPath` resolve, and the API serves the client that `npm run build` wrote to `web/dist`.
+
+- Open **CaseReport** or **FoodHistory** from **Forms**. Each page has a tab and renders from the form's metadata.
+- Use **First record**, **Previous record**, **Next record**, **Last record**, or enter a position in **Go to record** and select **Go**. The display shows `[n] of N`. Edit a record and select **Save**, or select **New** to start a record.
+- In **Records**, use **Search records** to filter the grid and **Open** to load a row. Deleted records are hidden by default; turn on **Show deleted records** to include them. Use **Find** to search by field values.
+- Select **Delete** and confirm in **Delete record** to soft-delete (`RecStatus = 0`). A deleted record opens read-only with a **Deleted** badge and **Save** and **Delete** disabled.
+- The API's check-code interpreter computes effects on field focus, loss of focus after successful validation, and supported clicks. The editor enables or disables fields, clears or assigns values, and shows dialogs as directed. Loading a record does not run check code.
+- If the SQL login lacks `INSERT` on the form's tables, **New** and **Save** for new records are disabled. Without `UPDATE`, **Save** for existing records and **Delete** are disabled.
+- Open `http://127.0.0.1:5000/?view=CaseReport&record=2` to open CaseReport at position 2. `view` is the form name and `record` is the 1-based position. An unknown `view` shows **Forms**; `project` and `title` are ignored. The API serves its OpenAPI document at `/openapi/v1.json`.
 
 Notes:
 
 - The `99_verify` gate fails unless all nine rows show `ok = 1`. It is valid only directly after a load, because the records the tests create raise the totals it checks, so rerunning the sequence reruns the loader first. Reset the database with `docker compose -f testdata/docker-compose.yml run --rm -T db-init`, or with `testdata/init.sh`.
 - `cs_quote` encloses the password in double quotes and doubles each embedded double quote, the form `SqlConnectionStringBuilder` writes, so `;`, `'` and `"` in the password are taken literally; `sa_pw_quoted` holds the quoted value so `Password=${sa_pw_quoted}` expands only a shell variable, with no password text in the export.
 - On a Linux host without the browser's system libraries, run `npx playwright install --with-deps chromium` as root instead of the plain install.
-- `npm run e2e` starts the API itself (`dotnet run --project ../src/EpiInfo.Api/EpiInfo.Api.csproj --no-launch-profile`) with `ConnectionStrings__EpiInfo` on the port of `E2E_BASE_URL`, serves the built `web/dist` (so `npm run build` comes first), and fails if that port is already in use.
+- `npm run e2e` starts the API itself (`dotnet run --project ../src/EpiInfo.Api/EpiInfo.Api.csproj --no-launch-profile`) only with a valid `E2E_BASE_URL` and a resolved connection string. Otherwise the smoke test reports a configuration error without starting the API. The API serves the built `web/dist` (run `npm run build` first) on `127.0.0.1` at the selected port; the run fails if that port is already in use. Playwright polls `/health` for SQL Server connectivity. HTTP 200 marks readiness; an unusable connection yields 503 instead, and the run times out waiting for readiness.
 - The tests that need no database run with `dotnet test EpiInfo.Web.sln --filter "Category!=Integration"`. Integration tests fail, never skip, when the database is unreachable, and their message names `SQL_HOST`.
 - The SQL fault-injection proxy used by `CommandTimeoutTests`, `HealthTests` and `TransactionalSaveTests` needs a TCP endpoint for the configured data source. Use `host,port` in the connection string (or in `SQL_HOST` when using the fallback); an explicit port is recommended and required behind port mapping or NAT. Without a port, the default instance uses 1433. For a named instance, the configured login reads its own connection's local TCP port over a forced TCP connection, with no additional server permissions. `(localdb)`, non-TCP data sources, and named instances whose port cannot be resolved fail with `The test proxy could not resolve a SQL Server TCP endpoint (SQL_HOST=<host label>).`
 
+### Optional reports
+
+Neither report is part of the clean-checkout sequence or gates the build.
+
+**Line coverage:** run from the repository root; neither project needs a database.
+
+```bash
+dotnet test tests/EpiInfo.Domain.Tests/EpiInfo.Domain.Tests.csproj --collect:"XPlat Code Coverage"
+dotnet test tests/EpiInfo.CheckCode.Tests/EpiInfo.CheckCode.Tests.csproj --collect:"XPlat Code Coverage"
+```
+
+`coverlet.collector` writes `TestResults/<run-id>/coverage.cobertura.xml` under each test project by default (ignored by Git). Compare the `EpiInfo.Domain` and `EpiInfo.CheckCode` line rates with the 80% target; the target is not enforced.
+
+**Latency (SC-11):** use a writable, isolated `EpiRehearsal` database, never a shared instance. After Step 1, run `node scripts/latency-report.mjs` from `web/` with no arguments. Use the connection settings from Step 1: `ConnectionStrings__EpiInfo`, or, if unset, `MSSQL_SA_PASSWORD` with optional `SQL_HOST`.
+
+The script checks the database identity with `e2e/support/sql-probe.cs`, then starts its own API on a free `127.0.0.1` port. It times 100 sequential `GET /api/forms/{viewId}/records/at/{position}` requests across active CaseReport records, then 100 sequential `POST /api/forms/{viewId}/records` saves marked `perf-<guid>`. It prints two JSON lines (p95 targets: 300 ms for reads, 500 ms for saves) or `not measured`, and exits 0 in either case.
+
+Cleanup is best-effort: it normally soft-deletes the sample records, leaving `RecStatus = 0` rows that raise the `99_verify` totals. If any deletes or saves remain unconfirmed, the script reports `cleanup incomplete` on stderr; active `perf-` records can remain. Exit 0 does not confirm cleanup. Either way, rerun the loader before the `99_verify` gate.
+
 ### Development loop
 
-This is not part of the clean-checkout sequence. With `ConnectionStrings__EpiInfo` exported, run `dotnet run --project src/EpiInfo.Api/EpiInfo.Api.csproj` at the repository root and, in a second shell, `npm run dev` in `web/`. Vite serves on its default port (5173) and proxies `/api` and the exact `/health` path to `http://127.0.0.1:5000`; the client calls relative `/api/...` URLs and `/health`. After an API contract change, run `npm run api:generate` in `web/` to regenerate the committed `web/openapi/openapi.json` and `web/src/api/schema.d.ts`; it needs no database. `npm run lint` fails when either file is stale.
+This is not part of the clean-checkout sequence. With `ConnectionStrings__EpiInfo` exported, run `dotnet run --project src/EpiInfo.Api/EpiInfo.Api.csproj` at the repository root and, in a second shell, `npm run dev` in `web/`. Vite serves on its default port (5173) and proxies `/api` and the exact `/health` path to `http://127.0.0.1:5000`; the client calls relative `/api/...` URLs and `/health`. After an API contract change, run `npm run api:generate` in `web/` to regenerate the committed `web/openapi/openapi.json` and `web/src/api/schema.d.ts`.
+
+In `web/`, `npm run lint` runs three stages in order and stops at the first failure:
+
+1. **ESLint** (`eslint .`) reports rule violations by file, line and rule. It uses typescript-eslint with `@typescript-eslint/no-explicit-any` as an error and ignores `dist/`, `openapi/`, `src/api/schema.d.ts`, `playwright-report/`, `test-results/` and `blob-report/`.
+2. **OpenAPI freshness** (`node scripts/openapi.mjs check`) uses the same process as `npm run api:generate`: the local .NET SDK builds `src/EpiInfo.Api`, then the script briefly starts it on a system-assigned `127.0.0.1` port and fetches `/openapi/v1.json`. Neither command needs SQL Server or a connection string. The check regenerates both files in a temporary directory and compares them byte for byte with the files in the current checkout. Commit regenerated files to update the copies in Git. `stale:` names each stale file; run `npm run api:generate` to update them.
+3. **Test discovery** (`node scripts/test-lists.mjs`) runs `vitest list --filesOnly` and `playwright test --list` without starting a server or browser; it needs no API or database. Vitest must list at least one test file and only files matching `src/**/*.test.ts(x)`, never files under `e2e/`. Playwright must list exactly one test in `e2e/smoke.spec.js`. The script reports violations followed by `test lists: FAILED`.
 
 ### Docker image (optional)
 
@@ -148,8 +192,10 @@ The image holds the API and the built client. It is built from the committed tre
 git archive --format=tar HEAD | docker build -t epiinfo-data-entry -
 docker run --rm --network host \
   -e TZ="$(readlink /etc/localtime | sed 's|.*/zoneinfo/*||')" \
-  -e ConnectionStrings__EpiInfo="$ConnectionStrings__EpiInfo" epiinfo-data-entry
+  -e ConnectionStrings__EpiInfo epiinfo-data-entry
 ```
+
+Passing `-e ConnectionStrings__EpiInfo` by name keeps the value off the Docker command line, but anyone who can run `docker inspect` on the container can still read it.
 
 The API uses its local time (`DateTime.Now`) for save stamps; the image defaults to UTC, so the command sets `TZ` from the host's `/etc/localtime` symlink to match stamps from `dotnet run` on that host. If `/etc/localtime` is not a symlink into a `zoneinfo` directory, pass an IANA name instead (for example, `-e TZ=Europe/Berlin`); without `TZ` the stamps are UTC, and mounting the host's `/etc/localtime` does not change the zone .NET uses in this image.
 

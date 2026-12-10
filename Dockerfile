@@ -7,10 +7,11 @@
 #   git archive --format=tar HEAD | docker build -t epiinfo-data-entry -
 #
 # Run with host networking:
+# Export ConnectionStrings__EpiInfo first; -e passes the name, not the value, on the command line.
 #
 #   docker run --rm --network host \
 #     -e TZ="$(readlink /etc/localtime | sed 's|.*/zoneinfo/*||')" \
-#     -e ConnectionStrings__EpiInfo="Server=<host>,<port>;Database=EpiRehearsal;User Id=<user>;Password=<password>;TrustServerCertificate=True" \
+#     -e ConnectionStrings__EpiInfo \
 #     epiinfo-data-entry
 #
 # Save stamps use the API's local DateTime.Now (UTC in this image without TZ). Reading the host's
