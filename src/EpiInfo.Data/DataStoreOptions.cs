@@ -38,14 +38,8 @@ public sealed class DataStoreOptions
     /// Null or blank when that setting is unset. The store is still constructed, and
     /// every call then throws <c>DataStoreUnavailableException</c> before any
     /// connection is attempted, so data endpoints and <c>/health</c> answer 503.
-    /// A zero <c>Connect Timeout</c> is rejected per call before opening. The positive
-    /// setting, or SqlClient's 15-second default, is capped at <see cref="CommandTimeoutSeconds"/>
-    /// because SqlClient also uses it for transaction lifecycle operations. The pool defaults to
-    /// <c>Pool Blocking Period=NeverBlock</c>, so cached failures do not delay recovery. The pool
-    /// attempts one new connection at a time. During an outage, queued requests wait their turn
-    /// and can wait a multiple of the effective connect timeout. Outage failures still surface as
-    /// <c>DataStoreUnavailableException</c> (503). For fast failure from the cache, explicitly set
-    /// <c>Pool Blocking Period=AlwaysBlock</c>; the store preserves explicit settings.
+    /// See <see cref="Sql.SqlSession"/> for the effective connect timeout, admission and
+    /// pool behavior.
     /// The value carries credentials: it is never logged, never placed in an exception
     /// message and never returned by <see cref="object.ToString"/>.
     /// </remarks>
@@ -55,11 +49,11 @@ public sealed class DataStoreOptions
     /// The timeout, in seconds, that every command of the store carries
     /// (<c>Database:CommandTimeoutSeconds</c>, environment variable
     /// <c>Database__CommandTimeoutSeconds</c>). Defaults to
-    /// <see cref="DefaultCommandTimeoutSeconds"/>; legacy used 1,500 seconds.
+    /// <see cref="DefaultCommandTimeoutSeconds"/>.
     /// </summary>
     /// <remarks>
     /// A command that exceeds it fails with SqlClient error -2, which the store reports
-    /// as <c>DataStoreUnavailableException</c> after rolling back. The wait for the
+    /// as <c>DataStoreUnavailableException</c> (503) after any rollback. The wait for the
     /// per-form write lock is bounded by the same value. The store constructors refuse
     /// values below <see cref="MinimumCommandTimeoutSeconds"/> through <see cref="Validate"/>.
     /// </remarks>
@@ -106,8 +100,11 @@ public sealed class DataStoreOptions
     /// <remarks>
     /// Only tests set it, through <c>InternalsVisibleTo</c>: the transactional-save test
     /// (SC-7) queries through <see cref="WriteStep.Transaction"/> and then throws to force
-    /// a failure between two statements of one save. An exception thrown by the observer
-    /// propagates unchanged and rolls the write back.
+    /// a failure between two statements of one save. The writer does not catch observer
+    /// exceptions. After rollback, <see cref="Sql.SqlSession"/> applies its normal failure
+    /// rules: a cancelled call propagates <see cref="OperationCanceledException"/> and
+    /// availability failures are reported as <c>DataStoreUnavailableException</c>. An ordinary
+    /// exception such as SC-7's <see cref="InvalidOperationException"/> propagates unchanged.
     /// </remarks>
     internal Action<WriteStep>? WriteObserver { get; init; }
 

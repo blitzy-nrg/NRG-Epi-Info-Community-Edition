@@ -84,13 +84,9 @@ internal static class SqlFailureClassifier
     /// listed error satisfies <see cref="IsUnavailable"/>; a <see cref="TimeoutException"/>. Everything
     /// else, such as a permission error, a constraint violation, truncation, a conversion overflow,
     /// <see cref="FormNotFoundException"/>, <see cref="RecordDeletedException"/>,
-    /// <see cref="OperationCanceledException"/>, an open-time configuration error such as
-    /// <see cref="InvalidOperationException"/> or an exception from a test's write observer, is returned
-    /// unchanged. <see cref="SqlSession"/> bounds acquisition in two steps: its admission gate and
-    /// SqlClient's own pool wait. Admission raises <see cref="TimeoutException"/> on expiration. For
-    /// SqlClient's wait, the session raises <see cref="TimeoutException"/> only for an exact
-    /// <see cref="InvalidOperationException"/> from the uncancelled provider open after validation and
-    /// admission, at the effective <c>Connect Timeout</c> bound. Neither step matches provider text.
+    /// <see cref="OperationCanceledException"/>, or an <see cref="InvalidOperationException"/> (for example,
+    /// an open-time configuration error or the one SC-7's observer throws), is returned unchanged. See
+    /// <see cref="SqlSession"/> for when connection acquisition raises <see cref="TimeoutException"/>.
     /// </remarks>
     /// <exception cref="ArgumentNullException"><paramref name="ex"/> is null.</exception>
     internal static Exception Classify(Exception ex, bool duringOpen)

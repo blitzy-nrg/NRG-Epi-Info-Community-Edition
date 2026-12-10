@@ -170,9 +170,9 @@ internal static class RecordReader
     /// set in <c>UniqueKey</c> order, with its own-status position and count.
     /// </summary>
     /// <remarks>
-    /// The selected set is the active records, or every record when deleted records are included; the reported
-    /// position and count follow the row's own status, so an active row reached with deleted records included
-    /// reports its active-set ordinal. A past-the-end offset returns no row.
+    /// The derived table selects the requested base row before the position and count subqueries run.
+    /// The reported position and count follow that row's own status, so an active row reached with deleted
+    /// records included reports its active-set ordinal. A past-the-end offset returns no row.
     /// </remarks>
     /// <param name="schema">The form's schema.</param>
     /// <param name="includeDeleted">True to select from every record, false from active records only.</param>
@@ -184,10 +184,7 @@ internal static class RecordReader
 
         return $"""
             SELECT {BaseRowColumns(schema)}
-            FROM {schema.BaseRef} AS {BaseAlias}
-            WHERE {schema.StatusPredicate(includeDeleted, BaseAlias)}
-            ORDER BY {FormSchema.QualifiedColumn(BaseAlias, schema.UniqueKey)}
-            OFFSET @{OffsetParameter} ROWS FETCH NEXT 1 ROWS ONLY
+            FROM {BaseRowsAtOffset(schema, includeDeleted, singleRow: true)}
             """;
     }
 
@@ -227,6 +224,10 @@ internal static class RecordReader
     /// Builds the last statement of the records list: one page of the selected set in <c>UniqueKey</c> order,
     /// <c>@take</c> rows from 0-based offset <c>@offset</c>, with the record columns and the grid columns.
     /// </summary>
+    /// <remarks>
+    /// Without <c>q</c> the derived table selects the page before joining the grid tables. With <c>q</c>
+    /// the grid tables are joined and the matches filtered before pagination.
+    /// </remarks>
     /// <param name="schema">The form's schema.</param>
     /// <param name="includeDeleted">True to list every record, false to list active records only.</param>
     /// <param name="withQuery">True to apply the <c>q</c> filter of <see cref="BuildListCount"/>.</param>
@@ -245,15 +246,24 @@ internal static class RecordReader
             columns += ", " + FormSchema.SelectList(schema.GridFields);
         }
 
-        var status = schema.StatusPredicate(includeDeleted, BaseAlias);
-        var predicate = withQuery ? $"{status} AND ({QueryFilter(schema)})" : status;
+        var joins = PageJoinsFor(schema, schema.GridFields);
+        var key = FormSchema.QualifiedColumn(BaseAlias, schema.UniqueKey);
+        if (!withQuery)
+        {
+            return $"""
+                SELECT {columns}
+                FROM {BaseRowsAtOffset(schema, includeDeleted, singleRow: false)}
+                {joins}
+                ORDER BY {key}
+                """;
+        }
 
         return $"""
             SELECT {columns}
             FROM {schema.BaseRef} AS {BaseAlias}
-            {PageJoinsFor(schema, schema.GridFields)}
-            WHERE {predicate}
-            ORDER BY {FormSchema.QualifiedColumn(BaseAlias, schema.UniqueKey)}
+            {joins}
+            WHERE {schema.StatusPredicate(includeDeleted, BaseAlias)} AND ({QueryFilter(schema)})
+            ORDER BY {key}
             OFFSET @{OffsetParameter} ROWS FETCH NEXT @{TakeParameter} ROWS ONLY
             """;
     }
@@ -320,7 +330,10 @@ internal static class RecordReader
     /// stable.
     /// </remarks>
     /// <param name="runner">The call's runner.</param>
-    /// <param name="loaded">The form's metadata, read earlier in the same call.</param>
+    /// <param name="loaded">
+    /// The form's resolved metadata, read on this call's connection or reused through <see cref="FormLoadScope"/>
+    /// from an earlier store or permission call in the same request.
+    /// </param>
     /// <param name="globalRecordId">The caller-supplied id, bound unbounded so it is never truncated.</param>
     /// <returns>
     /// The sole matching record, whose <see cref="RecordDto.GlobalRecordId"/> is the stored id, or null when
@@ -353,7 +366,10 @@ internal static class RecordReader
     /// Serializable transaction ended by a rollback.
     /// </summary>
     /// <param name="runner">The call's runner, outside any transaction.</param>
-    /// <param name="loaded">The form's metadata, read earlier in the same call.</param>
+    /// <param name="loaded">
+    /// The form's resolved metadata, read on this call's connection or reused through <see cref="FormLoadScope"/>
+    /// from an earlier store or permission call in the same request.
+    /// </param>
     /// <param name="position">The 1-based position.</param>
     /// <param name="includeDeleted">True to count positions over every record, false over active records only.</param>
     /// <returns>
@@ -398,7 +414,10 @@ internal static class RecordReader
     /// even for a page past the end, and the total and the rows come from one committed state.
     /// </remarks>
     /// <param name="runner">The call's runner, outside any transaction.</param>
-    /// <param name="loaded">The form's metadata, read earlier in the same call.</param>
+    /// <param name="loaded">
+    /// The form's resolved metadata, read on this call's connection or reused through <see cref="FormLoadScope"/>
+    /// from an earlier store or permission call in the same request.
+    /// </param>
     /// <param name="q">The contains filter; null, empty or white space applies none.</param>
     /// <param name="includeDeleted">True to list every record, false to list active records only.</param>
     /// <param name="page">The 1-based page number.</param>
@@ -525,6 +544,26 @@ internal static class RecordReader
         }
 
         return new ReadOnlyDictionary<string, object?>(values);
+    }
+
+    // Select only the requested base rows, keeping their catalog column names for the outer projection.
+    private static string BaseRowsAtOffset(FormSchema schema, bool includeDeleted, bool singleRow)
+    {
+        const string SelectionAlias = "s";
+        var key = FormSchema.QualifiedColumn(SelectionAlias, schema.UniqueKey);
+        var id = FormSchema.QualifiedColumn(SelectionAlias, schema.GlobalRecordId);
+        var status = FormSchema.QualifiedColumn(SelectionAlias, schema.RecStatus);
+        var take = singleRow ? "1" : $"@{TakeParameter}";
+
+        return $"""
+            (
+                SELECT {id}, {key}, {status}
+                FROM {schema.BaseRef} AS {SelectionAlias}
+                WHERE {schema.StatusPredicate(includeDeleted, SelectionAlias)}
+                ORDER BY {key}
+                OFFSET @{OffsetParameter} ROWS FETCH NEXT {take} ROWS ONLY
+            ) AS {BaseAlias}
+            """;
     }
 
     // The record columns of a base row: b.[<catalog>] AS [<fixed result name>].

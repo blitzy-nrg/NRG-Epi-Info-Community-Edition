@@ -24,6 +24,9 @@ namespace EpiInfo.Data.Sql;
 /// is open, the runner attempts to clear its pool so the connection is discarded on close.
 /// </para>
 /// <para>
+/// A zero <c>Connect Timeout</c> is rejected per call before opening. The configured timeout, or
+/// SqlClient's 15-second default, is capped at <see cref="DataStoreOptions.CommandTimeoutSeconds"/>
+/// because SqlClient also uses the connect timeout for transaction lifecycle operations.
 /// Pooled acquisition has two steps. Sessions using the same normalized pooled connection string share
 /// an admission gate with one slot per <c>Max Pool Size</c>. This cancellable wait raises
 /// <see cref="TimeoutException"/> at the effective <c>Connect Timeout</c>; a slot is held until disposal.
@@ -430,10 +433,12 @@ internal sealed class ConnectionAdmission
 /// </summary>
 /// <remarks>
 /// <para>
-/// Results are always buffered, so each statement's rows are read in full before the next statement is
-/// sent; the connection never needs MARS, and no data reader is open when a write observer queries
-/// through <see cref="Transaction"/>. An instance belongs to one call and must not run two commands at
-/// once.
+/// Each instance belongs to one call and must not run two commands at once. Query methods buffer the rows
+/// they return and dispose their readers before returning. No reader stays open between statements or when
+/// a write observer queries through <see cref="Transaction"/>, so the connection does not need MARS.
+/// When <see cref="QueryRowsAsync"/> reaches <c>maxRows</c>, it disposes the reader without reading any
+/// remaining rows or advancing to later result sets. Otherwise, it consumes every result set to its end
+/// before returning, retaining only the first.
 /// </para>
 /// <para>
 /// No method reads, logs or copies the provider's error text: failures propagate to

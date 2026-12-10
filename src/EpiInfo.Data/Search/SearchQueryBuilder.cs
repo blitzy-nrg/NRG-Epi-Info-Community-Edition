@@ -177,7 +177,10 @@ internal static class SearchQueryBuilder
     /// </para>
     /// </remarks>
     /// <param name="runner">The call's runner, outside any transaction, carrying its timeout and token.</param>
-    /// <param name="loaded">The form's metadata, read on the same call.</param>
+    /// <param name="loaded">
+    /// The form's resolved metadata, read on this call's connection or reused through <see cref="FormLoadScope"/>
+    /// from an earlier store or permission call in the same request.
+    /// </param>
     /// <param name="criteria">The validated criteria.</param>
     /// <param name="includeDeleted">True to search every record; false for active records only.</param>
     /// <returns>

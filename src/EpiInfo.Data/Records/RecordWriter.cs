@@ -811,8 +811,8 @@ internal static class RecordWriter
         return FormSchema.ReadRecStatus(status);
     }
 
-    // Called immediately before every insert and update statement; an exception from the observer propagates
-    // unchanged and rolls the write back.
+    // Called immediately before every insert and update statement. Observer failures enter the normal session
+    // failure path: transaction rollback, then classification.
     private static void Observe(DataStoreOptions options, string table, string globalRecordId, SqlCommandRunner transaction)
     {
         var observer = options.WriteObserver;
@@ -842,7 +842,6 @@ internal static class RecordWriter
         }
         catch (Exception)
         {
-            // Audit output is reporting only; the completed write's result stands.
         }
     }
 

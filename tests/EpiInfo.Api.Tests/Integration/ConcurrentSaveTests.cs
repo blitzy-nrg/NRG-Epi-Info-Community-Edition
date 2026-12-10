@@ -24,6 +24,7 @@ namespace EpiInfo.Api.Tests.Integration;
 /// Proves that the later FoodHistory commit wins on both pages and carries the later persisted stamp.
 /// By-id, at-position, list and search requests are witnessed waiting on in-flight writes and must return a
 /// single committed state.
+/// A create also completes promptly, well within the command timeout, while at-position reads run continuously.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -192,6 +193,86 @@ public sealed class ConcurrentSaveTests
             && StateIs(entry, "GlobalRecordId", recordId)
             && StateIs(entry, "ViewId", form.ViewId.ToString(CultureInfo.InvariantCulture)));
         Assert.Equal(2 * Rounds, updates);
+    }
+
+    [Theory]
+    [InlineData(10)]
+    [InlineData(25)]
+    public async Task CreateCompletesPromptlyUnderContinuousAtPositionReads(int readerCount)
+    {
+        const int CommandTimeoutSeconds = 10;
+        var postBudget = TimeSpan.FromSeconds(5);
+        using var budget = new CancellationTokenSource(RaceBudget);
+        var ct = budget.Token;
+        await using var host = await ApiHost.StartAsync(new ApiHostOptions
+        {
+            Connection = ApiHostConnection.TestDatabase,
+            Settings = new Dictionary<string, string?>
+            {
+                ["Database:CommandTimeoutSeconds"] = CommandTimeoutSeconds.ToString(CultureInfo.InvariantCulture),
+            },
+        }, ct);
+        var form = await ReadFormAsync(host.Client, ct);
+        var recordsPath = FormRecordsPath(form.ViewId);
+        var active = Deserialize<CountResponse>(await GetOkAsync(host.Client, recordsPath + "/count", "active count", ct)).Count;
+        Assert.True(active > 0, "At-position readers need an active record");
+
+        var marker = MarkerField(form);
+        var markerValue = $"it-{Guid.NewGuid():N}";
+        var values = new Dictionary<string, string?>(StringComparer.Ordinal) { [marker] = markerValue };
+        var readersReady = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var postFinished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var startingReaders = readerCount;
+        var readers = Enumerable.Range(0, readerCount).Select(ReadWhileCreatingAsync).ToArray();
+
+        try
+        {
+            await readersReady.Task.WaitAsync(ct);
+            var elapsed = Stopwatch.StartNew();
+            var (status, body) = await SendJsonAsync(host.Client, HttpMethod.Post, recordsPath, values, ct);
+            elapsed.Stop();
+
+            var outcome = string.Create(CultureInfo.InvariantCulture,
+                $"POST under {readerCount} at-position readers answered {Describe(status, body)} in {elapsed.ElapsedMilliseconds} ms");
+            output.WriteLine(outcome);
+            Assert.True(status == HttpStatusCode.Created, outcome + "; expected 201");
+            Assert.True(elapsed.Elapsed < postBudget, outcome + "; exceeded the 5 s save budget");
+            Assert.Equal(markerValue, Text(Deserialize<RecordDto>(body).Values, marker));
+        }
+        finally
+        {
+            postFinished.SetResult();
+            var completed = await Task.WhenAll(readers);
+            output.WriteLine(string.Create(CultureInfo.InvariantCulture, $"Completed GETs: {completed.Sum()}"));
+        }
+
+        async Task<int> ReadWhileCreatingAsync(int worker)
+        {
+            var random = new Random(worker);
+            var completed = 0;
+            try
+            {
+                do
+                {
+                    var position = random.Next(active) + 1;
+                    var record = await AtAsync(host.Client, form.ViewId, position, ct);
+                    Assert.NotNull(record);
+                    Assert.Equal(position, record.Position);
+                    if (++completed == 1 && Interlocked.Decrement(ref startingReaders) == 0)
+                    {
+                        readersReady.TrySetResult();
+                    }
+                }
+                while (!postFinished.Task.IsCompleted);
+            }
+            catch (Exception error)
+            {
+                readersReady.TrySetException(error);
+                throw;
+            }
+
+            return completed;
+        }
     }
 
     [Fact]

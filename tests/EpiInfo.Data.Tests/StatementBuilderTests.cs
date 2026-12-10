@@ -23,9 +23,10 @@ namespace EpiInfo.Data.Tests;
 /// <remarks>
 /// <para>
 /// The reserved-word round trip against SQL Server is not run (gap G-03): no seeded field name is a reserved word,
-/// and the seed database takes no schema or metadata change. These tests stand in for it: the synthetic catalog
-/// holds the columns <c>Select</c>, <c>Order</c> and <c>Weird]Name</c>, and every insert, update, read and search
-/// statement must name them bracket-quoted and hold no value. The seeded round trips use the same builders.
+/// and the seed database takes no schema or metadata change. These tests use a synthetic catalog with the columns
+/// <c>Select</c>, <c>Order</c> and <c>Weird]Name</c>. Statements bracket-quote these names wherever they are
+/// referenced, doubling <c>]</c>, and do not embed bound values in the SQL text. The seeded round trips use the
+/// same builders.
 /// </para>
 /// <para>
 /// The synthetic form <c>Synth</c> mirrors the seeded column types. Its page order (12, 11, 13) differs from its
@@ -111,10 +112,6 @@ public sealed class StatementBuilderTests
     /// <summary>The rows of <see cref="Every_statement_quotes_identifiers_from_the_resolution_and_holds_no_value"/>.</summary>
     public static TheoryData<string> Statements => new(StatementNames);
 
-    // ---------------------------------------------------------------------------------------------------------
-    // Every statement
-    // ---------------------------------------------------------------------------------------------------------
-
     [Theory]
     [MemberData(nameof(Statements))]
     public void Every_statement_quotes_identifiers_from_the_resolution_and_holds_no_value(string statement)
@@ -162,10 +159,6 @@ public sealed class StatementBuilderTests
         var resource = Assert.Single(RecordWriter.BindLockResource(pipeline.Schema).Entries);
         Assert.Equal(new DbParameterEntry("res", "EpiInfo/SYNTH", DbType.String, 255), resource);
     }
-
-    // ---------------------------------------------------------------------------------------------------------
-    // Identifiers and physical resolution
-    // ---------------------------------------------------------------------------------------------------------
 
     [Fact]
     public void An_ordinal_column_match_wins_over_a_case_insensitive_one()
@@ -486,10 +479,6 @@ public sealed class StatementBuilderTests
     private static IEnumerable<CatalogRow> OwnershipBaseCatalog(string table) =>
         Catalog().Where(row => row.TableName == FormName).Select(row => row with { TableName = table });
 
-    // ---------------------------------------------------------------------------------------------------------
-    // Legal-values code lists
-    // ---------------------------------------------------------------------------------------------------------
-
     [Theory]
     [InlineData("nvarchar", true, " ORDER BY [Weird]]Name]")]
     [InlineData("nvarchar", false, "")]
@@ -537,10 +526,6 @@ public sealed class StatementBuilderTests
         var values = MetadataReader.ReadCodeValues(["Beta", firstBlank, " beta ", secondBlank, "beta", "Beta", 12.5m, null]);
         Assert.Equal(new[] { "Beta", "", " beta ", "beta", "12.5" }, values);
     }
-
-    // ---------------------------------------------------------------------------------------------------------
-    // Request metadata scope
-    // ---------------------------------------------------------------------------------------------------------
 
     private const int ScopedViewId = 17;
 
@@ -657,10 +642,6 @@ public sealed class StatementBuilderTests
         var built = FormDefinitionBuilder.Build(resolution.Raw);
         return new LoadedForm(built.Definition, FormSchema.Create(built.Definition, resolution), built.Notes, optionsRead);
     }
-
-    // ---------------------------------------------------------------------------------------------------------
-    // RecordWriter
-    // ---------------------------------------------------------------------------------------------------------
 
     [Fact]
     public void The_application_lock_waits_for_an_exclusive_transaction_lock_named_after_the_base_table()
@@ -962,10 +943,6 @@ public sealed class StatementBuilderTests
             Normalize(RecordWriter.BuildSoftDelete(unstamped)));
     }
 
-    // ---------------------------------------------------------------------------------------------------------
-    // RecordReader
-    // ---------------------------------------------------------------------------------------------------------
-
     [Fact]
     public void The_count_restricts_to_active_records_unless_deleted_records_are_included()
     {
@@ -1035,13 +1012,20 @@ public sealed class StatementBuilderTests
     }
 
     [Theory]
-    [InlineData(false, "WHERE b.[RecStatus] = 1 ORDER BY b.[UniqueKey] OFFSET @offset ROWS FETCH NEXT 1 ROWS ONLY")]
-    [InlineData(true, "WHERE 1 = 1 ORDER BY b.[UniqueKey] OFFSET @offset ROWS FETCH NEXT 1 ROWS ONLY")]
-    public void The_read_at_a_position_offsets_the_selected_set_in_UniqueKey_order(bool includeDeleted, string tail)
+    [InlineData(false, "s.[RecStatus] = 1")]
+    [InlineData(true, "1 = 1")]
+    public void The_read_at_a_position_offsets_the_selected_set_in_UniqueKey_order(bool includeDeleted, string status)
     {
         var sql = Normalize(RecordReader.BuildAt(Synth().Schema, includeDeleted));
 
-        Assert.EndsWith("FROM [dbo].[Synth] AS b " + tail, sql, StringComparison.Ordinal);
+        Assert.EndsWith(
+            "(SELECT COUNT(*) FROM [dbo].[Synth] AS c WHERE c.[UniqueKey] <= b.[UniqueKey] "
+            + "AND (b.[RecStatus] = 0 OR c.[RecStatus] = 1)) AS [Position], "
+            + "(SELECT COUNT(*) FROM [dbo].[Synth] AS c WHERE (b.[RecStatus] = 0 OR c.[RecStatus] = 1)) AS [Count] "
+            + "FROM ( SELECT s.[GlobalRecordId], s.[UniqueKey], s.[RecStatus] FROM [dbo].[Synth] AS s "
+            + $"WHERE {status} ORDER BY s.[UniqueKey] OFFSET @offset ROWS FETCH NEXT 1 ROWS ONLY ) AS b",
+            sql,
+            StringComparison.Ordinal);
         Assert.DoesNotContain("JOIN", sql, StringComparison.Ordinal);
     }
 
@@ -1063,13 +1047,14 @@ public sealed class StatementBuilderTests
             + "p0.[Select] AS [f0], p0.[Order] AS [f1], p0.[Weird]]Name] AS [f2]",
             page,
             StringComparison.Ordinal);
-        Assert.Contains("p0.[Extra2] AS [f7] FROM [dbo].[Synth] AS b", page, StringComparison.Ordinal);
-        Assert.Contains("LEFT JOIN [dbo].[Synth12] AS p0 ON p0.[GlobalRecordId] = b.[GlobalRecordId]", page, StringComparison.Ordinal);
-        Assert.DoesNotContain("[dbo].[Synth11]", page, StringComparison.Ordinal);
+        var status = includeDeleted ? "1 = 1" : "s.[RecStatus] = 1";
         Assert.EndsWith(
-            "ORDER BY b.[UniqueKey] OFFSET @offset ROWS FETCH NEXT @take ROWS ONLY", page, StringComparison.Ordinal);
-        Assert.Contains(
-            includeDeleted ? "WHERE 1 = 1 ORDER BY" : "WHERE b.[RecStatus] = 1 ORDER BY", page, StringComparison.Ordinal);
+            "p0.[Extra2] AS [f7] FROM ( SELECT s.[GlobalRecordId], s.[UniqueKey], s.[RecStatus] FROM [dbo].[Synth] AS s "
+            + $"WHERE {status} ORDER BY s.[UniqueKey] OFFSET @offset ROWS FETCH NEXT @take ROWS ONLY ) AS b "
+            + "LEFT JOIN [dbo].[Synth12] AS p0 ON p0.[GlobalRecordId] = b.[GlobalRecordId] ORDER BY b.[UniqueKey]",
+            page,
+            StringComparison.Ordinal);
+        Assert.DoesNotContain("[dbo].[Synth11]", page, StringComparison.Ordinal);
     }
 
     [Theory]
@@ -1116,10 +1101,6 @@ public sealed class StatementBuilderTests
     {
         Assert.Equal(expected, RecordReader.TextForm(Synth().Schema.GetField(field)));
     }
-
-    // ---------------------------------------------------------------------------------------------------------
-    // SearchQueryBuilder
-    // ---------------------------------------------------------------------------------------------------------
 
     [Fact]
     public void A_search_numbers_positions_before_filtering_and_joins_only_the_pages_it_needs()
@@ -1245,10 +1226,6 @@ public sealed class StatementBuilderTests
         Assert.Contains("SUBSTRING(p0.[Notes], 1, 255) = SUBSTRING(@c0, 1, 255)", query, StringComparison.Ordinal);
         Assert.Equal(new DbParameterEntry("c0", "*x*", DbType.String, -1), Assert.Single(statement.Parameters.Entries));
     }
-
-    // ---------------------------------------------------------------------------------------------------------
-    // PermissionReader
-    // ---------------------------------------------------------------------------------------------------------
 
     private const string PermissionFormName = "Survey]Log";
     private const string PermissionCatalogBase = "SURVEY]Log";
@@ -1441,10 +1418,6 @@ public sealed class StatementBuilderTests
         FormSchema.Create(FormDefinitionBuilder.Build(resolution.Raw).Definition, resolution);
 
     private static CatalogRow PermissionTableKey(string table) => new(table, "GlobalRecordId", "nvarchar", 510);
-
-    // ---------------------------------------------------------------------------------------------------------
-    // The synthetic form and its pipeline
-    // ---------------------------------------------------------------------------------------------------------
 
     private static Pipeline Synth() => Build();
 
@@ -1675,7 +1648,7 @@ public sealed class StatementBuilderTests
 
     private sealed record Pipeline(SchemaResolution Resolution, FormBuildResult Built, FormSchema Schema)
     {
-        // The store records both lists under "Seeded schema"; a finding may come from either.
+        // Combines the resolution's and the definition builder's notes without changing their headings.
         public IReadOnlyList<MetadataNote> Notes => [.. Resolution.Notes, .. Built.Notes];
     }
 }
