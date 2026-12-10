@@ -56,7 +56,9 @@ export default defineConfig({
     url: readinessURL,
     // Override inherited settings so the server uses the selected port, database and this checkout's client.
     env: apiEnvironment(undefined, clientDistPath),
-    // Always the server started here, with this build and database; a taken port fails the run as "already used".
+    // Use only the API started here, with this build and database. If /health already answers as ready,
+    // Playwright fails with "already used". If /health isn't ready but the listen address is taken, the API
+    // fails to bind and the run fails before the test.
     reuseExistingServer: false,
     timeout: 180_000,
     stdout: 'pipe',

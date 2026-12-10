@@ -12,7 +12,7 @@ namespace EpiInfo.Domain.Contracts;
 // scalars before a record is built. Record equality compares these dictionaries and lists by reference.
 
 /// <summary>
-/// One record of a form, as returned by the single-record reads and by every write.
+/// One record of a form, returned by single-record reads (by ID or position), create, and update.
 /// </summary>
 /// <param name="GlobalRecordId">
 /// The base table's <c>GlobalRecordId</c>, a lowercase hyphenated GUID string that identifies the record.

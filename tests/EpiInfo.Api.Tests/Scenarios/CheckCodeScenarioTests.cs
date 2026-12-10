@@ -22,6 +22,16 @@ namespace EpiInfo.Api.Tests.Scenarios;
 /// through the same rules, because they assert the legacy behaviour exactly as written.
 /// </para>
 /// <para>
+/// Three scenarios flagged <c>legacyDefect</c> deliberately preserve counterintuitive legacy behaviour for parity.
+/// <c>testdata/README.md</c> finding 1: CaseReport's <c>LY-02</c> (<c>Sex.After</c>) and <c>LY-03</c>
+/// (<c>LastName.Before</c>) both send <c>Sex = "2"</c> (Female), with <c>Pregnant</c> "1" and "2", respectively.
+/// Both disable and clear <c>Pregnant</c> to null: the seeded rule enables it only for <c>Sex = "1"</c> (Male).
+/// Finding 2: FoodHistory <c>EC-AGE-03</c> (<c>DOB.After</c>) expects <c>Age</c> 11 from <c>DOB</c> 2000-02-29 to
+/// <c>DateofInterview</c> 2011-02-28. Legacy <c>YEARS</c> converts elapsed ticks to a year count from year 1 using
+/// <c>new DateTime((later - earlier).Ticks).Year - 1</c>. Counting birthdays would give 10 instead.
+/// See <c>docs/parity-notes.md</c>; do not "correct" the fixture or these assertions.
+/// </para>
+/// <para>
 /// The class writes nothing: field events only read, and its one direct SQL read is the FoodHistory program.
 /// </para>
 /// </remarks>

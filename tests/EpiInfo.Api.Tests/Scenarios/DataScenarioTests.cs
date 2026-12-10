@@ -21,11 +21,12 @@ namespace EpiInfo.Api.Tests.Scenarios;
 /// <param name="UnsupportedType">The <c>metaFieldTypes</c> name of an unsupported field; null otherwise.</param>
 internal sealed record ScenarioField(string Name, string FieldType, int PageId, string? UnsupportedType)
 {
-    // The field types that have a page-table column; label, group and unsupported fields have none.
+    // A record's values object has one entry per field of these types. Label, group and unsupported fields have none,
+    // even when an unsupported field has a page-table column, as with seeded FoodHistory Yes/No fields.
     private static readonly FrozenSet<string> DataFieldTypes = FrozenSet.ToFrozenSet(
         ["text", "multiline", "number", "date", "checkbox", "option", "legalValues"], StringComparer.Ordinal);
 
-    /// <summary>True when the field is a data field: its type has a column in its page table.</summary>
+    /// <summary>True when the field has an entry in a record's <c>values</c>.</summary>
     public bool IsData => DataFieldTypes.Contains(FieldType);
 }
 
@@ -34,8 +35,9 @@ internal sealed record ScenarioField(string Name, string FieldType, int PageId, 
 /// (<see cref="DataScenarioTests"/>, <c>CheckCodeScenarioTests</c> and <c>GeocodeScenarioTests</c>).
 /// </summary>
 /// <remarks>
-/// Responses are parsed with <see cref="JsonDocument"/> and returned as cloned elements, so a member the contract
-/// adds later (the P2 <c>canInsert</c> and <c>canUpdate</c>) never breaks a read. Direct SQL is read-only and
+/// Responses are parsed with <see cref="JsonDocument"/>. Callers read only the members they need, so unused members
+/// such as the form definition's <c>canInsert</c> and <c>canUpdate</c> do not affect them. Returned elements are
+/// cloned so they remain valid after the parsed document is disposed. Direct SQL is read-only and
 /// parameterised; the only identifiers placed in statement text are metadata names quoted by <see cref="Quote"/>.
 /// </remarks>
 internal static class ScenarioApi
@@ -43,7 +45,7 @@ internal static class ScenarioApi
     /// <summary>The media type of every successful JSON response.</summary>
     public const string JsonMediaType = "application/json";
 
-    /// <summary>The media type of every non-2xx response of the API.</summary>
+    /// <summary>The problem response media type. <c>GET /health</c> returns 503 as <c>application/json</c>.</summary>
     public const string ProblemMediaType = "application/problem+json";
 
     /// <summary>

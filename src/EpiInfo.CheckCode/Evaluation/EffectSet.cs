@@ -8,10 +8,11 @@ namespace EpiInfo.CheckCode.Evaluation;
 /// </summary>
 /// <remarks>
 /// <para>
-/// Field names are matched ignoring case, and the first casing seen is the one kept. A field is in at most one of
-/// the enabled and disabled lists, and in at most one of the cleared list and the assignments: the later statement
-/// wins. A name that is already present keeps its position, and a name added again after its removal goes to the
-/// end, so each list keeps the first-occurrence order of its remaining members.
+/// Field names are matched ignoring case; an entry keeps the casing it was added with while it remains in its list, and
+/// a name added again after removal takes the casing supplied then (the evaluator supplies the stored casing of the
+/// values key). A field is in at most one of the enabled and disabled lists, and in at most one of the cleared list and
+/// the assignments: the later statement wins. A name that is already present keeps its position, and a name added again
+/// after its removal goes to the end, so each list keeps the first-occurrence order of its remaining members.
 /// </para>
 /// <para>
 /// An instance belongs to one evaluation and is not thread-safe. The evaluator creates a new one for every run and
@@ -148,7 +149,6 @@ public sealed class EffectSet
             entries.AddLast(node);
         }
 
-        /// <summary>Removes <paramref name="name"/> when it is present.</summary>
         public void Remove(string name)
         {
             if (nodes.Remove(name, out var node))

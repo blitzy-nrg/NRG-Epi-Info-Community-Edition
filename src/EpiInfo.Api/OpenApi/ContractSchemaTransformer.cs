@@ -65,7 +65,8 @@ public sealed class ContractSchemaTransformer : IOpenApiSchemaTransformer
     internal static IReadOnlyList<string> FieldEventWireNames { get; } =
         Array.AsReadOnly(Enum.GetValues<FieldEventName>().Select(FieldEventNames.ToWireName).ToArray());
 
-    // Members that a request may omit. Every other member of a contract object is required.
+    // A request or response may omit these members, so the schema's required set excludes them.
+    // Every other member of a contract object is required. See MemberShapes for nullability.
     private static readonly FrozenSet<(Type DeclaringType, string Member)> OptionalMembers =
         new HashSet<(Type DeclaringType, string Member)>
         {

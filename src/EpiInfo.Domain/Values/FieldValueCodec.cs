@@ -55,9 +55,6 @@ public enum JsonInputKind
 /// </param>
 public readonly record struct JsonInput(JsonInputKind Kind, string? Text, double? Number, string RawText)
 {
-    // The factories Object and Array shadow System.Object and System.Array inside this body, so the code here
-    // uses only the keywords object and string.
-
     /// <summary>The JSON literal <c>null</c>.</summary>
     public static JsonInput Null { get; } = new(JsonInputKind.Null, null, null, "null");
 
@@ -376,35 +373,19 @@ public static class FieldValueCodec
     /// </summary>
     /// <remarks>
     /// <para>
-    /// The digits are <c>double.ToString("R", CultureInfo.InvariantCulture)</c>, which on .NET Core 3.0 and
-    /// later are the shortest round-trip digits, the same as JavaScript's <c>String(n)</c>; the browser's
-    /// <c>validateField.ts</c> applies this rule to <c>String(n)</c>. The two runtimes switch to exponent
-    /// notation at different magnitudes (.NET writes <c>1E+15</c>, <c>1E+21</c>, <c>1.5E-07</c> and
-    /// <c>5E-324</c>), and the expansion makes both agree. Number patterns count the digits of this text, and
-    /// range messages format their bounds with it.
+    /// The shortest round-trip digits from <c>double.ToString("R", CultureInfo.InvariantCulture)</c> match
+    /// those from JavaScript's <c>String(n)</c>, the starting point in <c>validateField.ts</c>. Expanding
+    /// exponents gives the same plain notation even though the runtimes switch to exponent notation at
+    /// different magnitudes.
     /// </para>
     /// <para>
-    /// Examples follow. The vectors shared with the client's tests are in
-    /// <c>FieldValueCodecTests.CanonicalDecimalVectors</c>.
+    /// <c>RecordValidator</c> counts the integer and fraction digits for number patterns, and
+    /// <c>ValidationMessages</c> uses this text to format numeric range bounds.
     /// </para>
-    /// <list type="table">
-    /// <listheader><term>Input literal</term><description>Canonical</description></listheader>
-    /// <item><term><c>0</c></term><description><c>0</c></description></item>
-    /// <item><term><c>-0</c></term><description><c>0</c></description></item>
-    /// <item><term><c>1e2</c></term><description><c>100</c></description></item>
-    /// <item><term><c>98.250</c></term><description><c>98.25</c></description></item>
-    /// <item><term><c>2.5e-3</c></term><description><c>0.0025</c></description></item>
-    /// <item><term><c>123.45</c></term><description><c>123.45</c></description></item>
-    /// <item><term><c>-7.5</c></term><description><c>7.5</c></description></item>
-    /// <item><term><c>1e21</c></term><description><c>1000000000000000000000</c></description></item>
-    /// <item><term><c>1.5e-7</c></term><description><c>0.00000015</c></description></item>
-    /// <item><term><c>0.1</c></term><description><c>0.1</c></description></item>
-    /// <item><term><c>120</c></term><description><c>120</c></description></item>
-    /// <item><term><c>1e15</c></term><description><c>1000000000000000</c></description></item>
-    /// <item><term><c>0.00001</c></term><description><c>0.00001</c></description></item>
-    /// <item><term><c>5e-324</c></term><description><c>0.</c> + 323 zeros + <c>5</c> (326 characters)</description></item>
-    /// <item><term><c>1.7976931348623157e308</c></term><description><c>17976931348623157</c> + 292 zeros (309 characters)</description></item>
-    /// </list>
+    /// <para>
+    /// <c>1e2</c> gives <c>100</c> and <c>2.5e-3</c> gives <c>0.0025</c>. See
+    /// <c>FieldValueCodecTests.CanonicalDecimalVectors</c> for the examples shared with the client's tests.
+    /// </para>
     /// </remarks>
     /// <param name="value">A finite number.</param>
     /// <returns>The canonical decimal text, never signed and never in exponent notation.</returns>

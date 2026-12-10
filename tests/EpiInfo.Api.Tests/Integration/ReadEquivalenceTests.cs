@@ -55,7 +55,7 @@ public sealed class ReadEquivalenceTests
         ORDER BY t.[name], c.[column_id]
         """;
 
-    // Bounds one theory case: about 2,000 record reads and two full snapshots.
+    // Bounds one theory case: API reads of one form's seeded records and two snapshots of that form.
     private static readonly TimeSpan CaseTimeout = TimeSpan.FromMinutes(10);
 
     // Field types that are not data fields and therefore have no entry in a record's values. An unsupported field
@@ -503,8 +503,8 @@ public sealed class ReadEquivalenceTests
         return new TableSnapshot(table, kept);
     }
 
-    // AssertAllPresentAsync matches ids as the collation does; the snapshot keys them ordinally, so this also proves
-    // each seeded id is stored exactly as the seed scripts write it.
+    // AssertAllPresentAsync first checks membership in an OrdinalIgnoreCase set of stored ids. This assertion uses
+    // ordinal snapshot keys to prove each seeded id is stored exactly as the seed scripts write it.
     private static void AssertSnapshotHoldsSeededSet(FormSnapshot snapshot, IReadOnlyList<SeededRow> seeded)
     {
         foreach (var row in seeded)

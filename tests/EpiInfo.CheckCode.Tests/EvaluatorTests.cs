@@ -78,10 +78,6 @@ public sealed class EvaluatorTests
         "\tEnd-Click",
         "End-Field");
 
-    // ---------------------------------------------------------------------------------------------------------
-    // The = branches, direct, in legacy order.
-    // ---------------------------------------------------------------------------------------------------------
-
     /// <summary>Branch 1 (L73-76): both operands empty, where empty is null or an empty text.</summary>
     [Theory]
     [InlineData(null, null)]
@@ -249,10 +245,6 @@ public sealed class EvaluatorTests
     public void SameTypesCompareTrimmedTextOrByComparable(object left, object right, bool expected) =>
         Assert.Equal(expected, Evaluator.CompareEquals(left, right));
 
-    // ---------------------------------------------------------------------------------------------------------
-    // Branch 5 follows the current culture; branches 7 and 8 use the invariant culture.
-    // ---------------------------------------------------------------------------------------------------------
-
     /// <summary>Branch 5 parses numeric text with the current culture, in either operand order.</summary>
     [Theory]
     [InlineData("de-DE", "1,5", 1.5, true)]
@@ -322,10 +314,6 @@ public sealed class EvaluatorTests
             Assert.Equal(new[] { "X" }, response.Enabled);
             Assert.Empty(response.Diagnostics);
         });
-
-    // ---------------------------------------------------------------------------------------------------------
-    // The = branches through programs.
-    // ---------------------------------------------------------------------------------------------------------
 
     /// <summary>One representative pair per branch, with the result the branch gives.</summary>
     public static TheoryData<object?, object?, bool> BranchRepresentatives => new()
@@ -468,10 +456,6 @@ public sealed class EvaluatorTests
         Assert.Equal(new[] { "W", "V" }, response.Enabled);
         AssertDiagnostic(Assert.Single(response.Diagnostics), DiagnosticSeverity.Error, BodyLine(1), "IF");
     }
-
-    // ---------------------------------------------------------------------------------------------------------
-    // NOT, AND and IF/ELSE.
-    // ---------------------------------------------------------------------------------------------------------
 
     [Theory]
     [InlineData(65, false)]
@@ -675,10 +659,6 @@ public sealed class EvaluatorTests
         Assert.Empty(response.Diagnostics);
     }
 
-    // ---------------------------------------------------------------------------------------------------------
-    // Effects: ENABLE, DISABLE, CLEAR, ASSIGN, DIALOG and GEOCODE.
-    // ---------------------------------------------------------------------------------------------------------
-
     /// <summary>
     /// A field is in at most one of the enabled and disabled lists and the later statement wins; each list holds
     /// distinct names in first-occurrence order, and a name added again after its removal goes to the end. The
@@ -716,7 +696,6 @@ public sealed class EvaluatorTests
         Assert.Empty(response.Assigned);
     }
 
-    /// <summary>The counterpart of <see cref="ClearAfterAssignWins"/>.</summary>
     [Fact]
     public void AssignAfterClearWins()
     {
@@ -903,10 +882,6 @@ public sealed class EvaluatorTests
         Assert.Empty(response.Cleared);
         AssertDiagnostic(Assert.Single(response.Diagnostics), DiagnosticSeverity.Info, BodyLine(2), "GEOCODE");
     }
-
-    // ---------------------------------------------------------------------------------------------------------
-    // Identifiers, functions, event selection and runtime errors.
-    // ---------------------------------------------------------------------------------------------------------
 
     /// <summary>
     /// Program identifiers resolve to the record's keys ignoring case, and every effect carries the key's stored
@@ -1214,10 +1189,6 @@ public sealed class EvaluatorTests
 
         Assert.Throws<ArgumentNullException>("formName", () => interpreter.Analyze(null!, null));
     }
-
-    // ---------------------------------------------------------------------------------------------------------
-    // Helpers.
-    // ---------------------------------------------------------------------------------------------------------
 
     /// <summary>
     /// Runs <paramref name="body"/> as the <c>After</c> section of <c>Field T</c> for <c>FieldAfter</c> on

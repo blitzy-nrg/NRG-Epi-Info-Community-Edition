@@ -68,10 +68,13 @@ public sealed class CheckCodeRuntimeException : Exception
 /// Concurrent calls therefore never share evaluation state, and the parsed program is only read.
 /// </para>
 /// <para>
-/// Every statement runs on its own. A <see cref="CheckCodeRuntimeException"/> or any other failure while it runs
-/// becomes an <see cref="DiagnosticSeverity.Error"/> diagnostic on its line, the statement leaves no effect, and the
-/// effects of earlier statements are kept. Explicit stacks track pending branch statements and function arguments
-/// without growing the call stack for nested constructs.
+/// Every statement runs on its own. A check-code runtime error (<see cref="CheckCodeRuntimeException"/>)
+/// becomes an <see cref="DiagnosticSeverity.Error"/> diagnostic on the statement's line. The failed
+/// statement leaves no effect, and earlier effects are kept. As a defensive fallback, the evaluator reports
+/// any other unexpected exception during statement evaluation as an error on that line with a fixed message,
+/// except for <see cref="NotSupportedException"/>. For an unknown syntax node, that exception marks a
+/// programmer error in the caller's tree and propagates from <see cref="Run"/>. Explicit stacks track
+/// pending branch statements and function arguments without growing the call stack for nested constructs.
 /// </para>
 /// </remarks>
 public static class Evaluator
@@ -316,7 +319,8 @@ public static class Evaluator
         /// <summary>Reports the section's parse warnings, then runs its statements in order.</summary>
         public void RunSection(EventSection section)
         {
-            // Each executed GEOCODE reports its own info, so one the parser placed among the warnings is not repeated.
+            // The parser never puts GEOCODE info in a section's warnings. For caller-constructed sections, the guard
+            // drops any such entry to avoid duplicating the info each executed GEOCODE reports.
             foreach (SourceDiagnostic warning in section.Warnings)
             {
                 if (!IsGeocodeInfo(warning))

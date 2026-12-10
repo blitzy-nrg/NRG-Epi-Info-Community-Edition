@@ -45,7 +45,11 @@ public enum ColumnStatus
     /// </summary>
     Ambiguous,
 
-    /// <summary>The field's page table does not exist in schema <c>dbo</c>.</summary>
+    /// <summary>
+    /// No usable <c>dbo</c> table resolved for the field's page. The page or table may be missing, the table
+    /// name may be ambiguous, or a matched table may be unusable because <c>GlobalRecordId</c> did not resolve,
+    /// another form claims it, or it has all the required base-table columns.
+    /// </summary>
     NoPageTable,
 
     /// <summary>

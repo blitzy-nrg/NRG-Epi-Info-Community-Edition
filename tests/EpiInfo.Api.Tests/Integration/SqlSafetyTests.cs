@@ -44,9 +44,13 @@ public sealed class SqlSafetyTests(IntegrationFixture fixture)
     private readonly IntegrationFixture _fixture = fixture;
 
     /// <summary>
-    /// A value holding <c>'</c> and <c>;--</c> is stored and returned exactly as sent, an equality search on it finds
-    /// only its own record, and a <c>*;--*</c> criterion returns exactly the records direct SQL finds with the same
-    /// pattern, the own record among them.
+    /// A value holding <c>'</c> and <c>;--</c> is stored and returned exactly as sent, and an equality search on it
+    /// finds only the record created by the test. The broad <c>*;--*</c> search returns the same IDs as direct SQL
+    /// for the pattern, up to the first 200 in ascending <c>UniqueKey</c> order. Its <c>total</c> is the full match
+    /// count, and <c>truncated</c> is true exactly when that count exceeds 200. The created record matches in SQL
+    /// and is returned when it falls within that cap. The narrowed <c>&lt;marker&gt;*;--*</c> search uses one
+    /// <c>LastName</c> criterion and always returns only the created record, with <c>total</c> of 1 and
+    /// <c>truncated</c> false.
     /// </summary>
     [Fact]
     public async Task QuoteAndCommentMarkerAreStoredVerbatimAndFoundBySearch()
@@ -73,7 +77,6 @@ public sealed class SqlSafetyTests(IntegrationFixture fixture)
 
         var physical = await ResolvePhysicalFieldAsync(viewId, storedName, ct);
 
-        // Write and read back.
         var body = SaveBody(storedName, value);
         Assert.Contains("O'Hara;--tail", body, StringComparison.Ordinal);
         var baseKeysBefore = await ReadBaseKeysAsync(physical, ct);

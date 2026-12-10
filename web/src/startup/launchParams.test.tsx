@@ -21,8 +21,6 @@ const BASE = 'http://api.test';
 const RECORD_COUNT = 5;
 const FORMS_UNAVAILABLE = 'The database is unavailable.';
 
-/* ---------------------------------------------------------------------------------------------- Fixtures */
-
 const caseReportSummary: FormSummary = { viewId: 1, name: 'CaseReport', pageCount: 1 };
 const foodHistorySummary: FormSummary = { viewId: 2, name: 'FoodHistory', pageCount: 2 };
 const forms: FormSummary[] = [caseReportSummary, foodHistorySummary];
@@ -56,8 +54,6 @@ const caseReport: FormDefinitionWithPermissions = {
   canInsert: true,
   canUpdate: true,
 };
-
-/* ------------------------------------------------------------------------------------------ Stub transport */
 
 type StoredRow = Omit<RecordDto, 'position' | 'count'>;
 type CreateFailure = 'transport loss' | '503 with unknown outcome';
@@ -262,8 +258,6 @@ function formRequests(): string[] {
   return requests.filter((line) => FORM_REQUEST.test(line));
 }
 
-/* ----------------------------------------------------------------------------------------- Screen reads */
-
 /** Waits for the open CaseReport workspace to show `expected` in its record-position display. */
 async function expectCaseReportAt(expected: string): Promise<void> {
   await screen.findByRole('heading', { level: 1, name: 'CaseReport' });
@@ -397,8 +391,6 @@ describe('Workspace route fake: write permission contract', () => {
     expect(rows).toEqual(before);
   });
 });
-
-/* ---------------------------------------------------------------------------------------------- App start */
 
 describe('App launch parameters', () => {
   it('loading /?view=CaseReport&record=2 shows record 2 of CaseReport', async () => {
@@ -971,8 +963,6 @@ describe('App workspace: Records toggle', () => {
   });
 });
 
-/* ----------------------------------------------------------------------------------- Workspace navigation */
-
 describe('FormWorkspace navigation', () => {
   it('offers Dismiss and Retry inside the navigation error notice', async () => {
     const path = '/api/forms/1/records/at/2';
@@ -1093,8 +1083,6 @@ describe('FormWorkspace Notice dismissal', () => {
   });
 });
 
-/* --------------------------------------------------------------------------------- Forms list retry */
-
 describe('FormsList Retry', () => {
   it.each([
     { outcome: 'recovery', status: 200, focus: 'body' },
@@ -1156,8 +1144,6 @@ describe('FormsList Retry', () => {
     expect(requests).toEqual(['GET /api/forms', 'GET /api/forms']);
   });
 });
-
-/* --------------------------------------------------------------------------------- Read cancellation */
 
 const formsList = <FormsList onOpen={vi.fn()} />;
 const caseReportWorkspace = <FormWorkspace form={caseReportSummary} onClose={vi.fn()} />;
@@ -1241,8 +1227,6 @@ describe('screen read cancellation', () => {
   });
 });
 
-/* ------------------------------------------------------------------------------------------- Parsing */
-
 describe('readLaunchParams', () => {
   it.each(['', '?'])('reads nothing from %j', (search) => {
     expect(readLaunchParams(search)).toEqual({ view: null, record: null });
@@ -1290,8 +1274,6 @@ describe('readLaunchParams', () => {
     expect(Object.keys(result).sort()).toEqual(['record', 'view']);
   });
 });
-
-/* ------------------------------------------------------------------------------------------- Form lookup */
 
 describe('findLaunchForm', () => {
   it('returns the listed form whose name matches', () => {
@@ -1654,8 +1636,6 @@ describe('App workspace: field events and save', () => {
     }
   });
 });
-
-/* --------------------------------------------------------------------------------------- Browser unload */
 
 describe('FormWorkspace browser unload', () => {
   function isUnloadPrevented(): boolean {

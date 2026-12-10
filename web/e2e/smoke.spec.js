@@ -14,8 +14,10 @@
 // and the check-code scenario values from testdata/scenarios/check_code_scenarios.json, both at run time. Only
 // the two form names SC-2 itself names are written here.
 //
-// Loading this module reads nothing and calls nothing: `npm run lint` lists the tests with no database and no
-// connection variables, so every file read, environment check and probe call happens inside the test body.
+// The Playwright listing in `npm run lint` needs no connection settings, does no database or network work,
+// and reads no fixtures. On import, e2e/support/env.js reads E2E_BASE_URL and SQL_HOST and validates the URL
+// without throwing. The spec's throwing URL and connection-setting checks, the scenario-file read and
+// every SQL probe call run only when the test body executes.
 // No message built here holds the connection string or any of its parts.
 
 import { test, expect } from '@playwright/test';
@@ -107,8 +109,6 @@ function p0Step(title, body) {
   return test.step(title, () => redactFailure(title, body));
 }
 
-/* --------------------------------------------------------------------------------- Definitions */
-
 /** The client's `<label>` text: the prompt, or the field name when the prompt is null or blank. */
 function labelOf(field) {
   return field.prompt !== null && field.prompt.trim() !== '' ? field.prompt : field.name;
@@ -184,8 +184,6 @@ function chooseVisibleField(definition, page) {
   }
   return field;
 }
-
-/* ------------------------------------------------------------------------------------- Requests */
 
 async function getJson(request, path) {
   const response = await request.get(path);
@@ -338,8 +336,6 @@ function queryOf(response) {
   return new URL(response.url()).searchParams;
 }
 
-/* ------------------------------------------------------------------------------------- Locators */
-
 function button(scope, name) {
   return scope.getByRole('button', { name, exact: true });
 }
@@ -417,8 +413,6 @@ async function waitForSessionIdle(page, options = WAIT) {
 async function showPageOf(page, definition, field, options) {
   await pageTab(page, pageOf(definition, field).name).click(options);
 }
-
-/* ------------------------------------------------------------------------------------- P1 steps */
 
 function describeFailure(error) {
   return `failed: ${failureReason(error)}`;
@@ -674,8 +668,6 @@ async function narrowLayout(openPage, definition) {
   }
   return PASSED;
 }
-
-/* ----------------------------------------------------------------------------------------- Test */
 
 test('SC-2 Data Entry workflow', async ({ page, request }, testInfo) => {
   const startedAt = Date.now();

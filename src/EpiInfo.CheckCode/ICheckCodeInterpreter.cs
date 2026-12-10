@@ -6,10 +6,13 @@ namespace EpiInfo.CheckCode;
 /// Analyses a form's check-code program and runs it for one field event at a time.
 /// </summary>
 /// <remarks>
-/// Every call is a pure function of its arguments. The interpreter calls back into no user interface and keeps
-/// nothing between calls: each effect (enable, disable, clear, assign, dialog) is returned in a
-/// <see cref="FieldEventResponse"/> for the client to apply. The API registers one instance as a singleton, so an
-/// implementation holds no mutable state and is safe to call concurrently.
+/// No call retains evaluation state for a later call, though an implementation may cache immutable parse results for
+/// program text. The interpreter makes no UI callbacks; every effect (enable, disable, clear, assign, dialog) is
+/// returned in a <see cref="FieldEventResponse"/> for the client to apply. Evaluation reads host settings, never state
+/// from an earlier call: as in legacy, it uses the current culture to parse numeric text in comparisons and
+/// <c>EPIWEEK</c> date text. That date parsing uses the host clock for a missing year or date and the host's local time
+/// zone for an explicit offset. The API registers one singleton instance, so implementations must hold no mutable
+/// evaluation state and be safe to call concurrently.
 /// </remarks>
 public interface ICheckCodeInterpreter
 {

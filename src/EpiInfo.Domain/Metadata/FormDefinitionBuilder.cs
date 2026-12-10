@@ -57,7 +57,9 @@ public enum PatternKind
     NumberDigits,
 
     /// <summary>
-    /// A number pattern that is exactly <c>None</c>: the typed text of the number is limited to 39 characters.
+    /// For the exact number pattern <c>None</c>, the client limits the untrimmed draft to 39 characters.
+    /// <see cref="Validation.RecordValidator"/> applies the same limit to the raw JSON number token
+    /// (<see cref="JsonInput.RawText"/>), since the server never receives the draft.
     /// </summary>
     NumberNoneLimit,
 
@@ -148,7 +150,6 @@ public static class FormDefinitionBuilder
                 continue;
             }
 
-            // A non-system field still needs a page to appear in the definition.
             if (field.PageId is not int pageId)
             {
                 leftOut.Add((

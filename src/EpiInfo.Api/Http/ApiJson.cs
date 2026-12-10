@@ -55,8 +55,6 @@ public static class ApiJson
         AllowTrailingCommas = false,
         CommentHandling = JsonCommentHandling.Disallow,
         MaxDepth = MaxBodyDepth,
-
-        // Must stay true: duplicate members have to reach the request-shape checks, which report them by key.
         AllowDuplicateProperties = true,
     };
 
@@ -68,34 +66,28 @@ public static class ApiJson
     /// <remarks>
     /// <list type="bullet">
     /// <item><description>
-    /// Member names are camelCase, as the exact wire types spell them.
+    /// The exact wire types spell members in camelCase, and request-shape checks compare member names
+    /// ordinally; a looser serializer match would suggest that other spellings are accepted.
     /// </description></item>
     /// <item><description>
-    /// Dictionary keys are written as given, because they are field names in stored casing (<c>values</c>,
-    /// <c>assigned</c>) or request member names (<c>errors</c>); a key policy would re-case them.
+    /// A key policy would re-case stored field names in <c>values</c> and <c>assigned</c>. It would also
+    /// alter <c>errors</c> keys: request member names, stored field names or, for <c>unknown_field</c>,
+    /// the unresolved name exactly as supplied.
     /// </description></item>
     /// <item><description>
-    /// Numbers are strict. The web defaults also read numbers written as strings, which would make every
-    /// number schema in the OpenAPI document <c>integer | string</c> with a pattern and so break the generated
-    /// client types.
+    /// The web defaults accept numbers written as strings, which would add a string alternative with a
+    /// pattern to every numeric schema in the OpenAPI document (for example, <c>integer | string</c>
+    /// for an integer member) and break the generated client types.
     /// </description></item>
     /// <item><description>
-    /// Member names match ordinally. Request bodies are checked member by member with ordinal names, and the
-    /// serializer must not imply a looser match.
+    /// To keep <see cref="FieldType"/> and <see cref="DiagnosticSeverity"/> within their documented string
+    /// unions, the converter uses camelCase strings, rejects integers on read and throws
+    /// <see cref="JsonException"/> instead of writing an undefined value as a number. The field-event name
+    /// is a plain string and never passes through this converter.
     /// </description></item>
     /// <item><description>
-    /// Enums are written as camelCase strings. Serialising a value that is not a defined member throws
-    /// <see cref="JsonException"/> instead of writing a number, and an integer is never read as an enum.
-    /// This keeps <see cref="FieldType"/> and <see cref="DiagnosticSeverity"/> within their documented string
-    /// unions. The field-event name is a plain string member and never passes through this converter.
-    /// </description></item>
-    /// <item><description>
-    /// No member is ignored when null, so a response carries every member with null where there is no value.
+    /// The response contract requires every listed member to be present, with null where there is no value.
     /// A member that must be omitted when null says so with its own attribute.
-    /// </description></item>
-    /// <item><description>
-    /// Output is compact, and comments and trailing commas are rejected on reading, as in
-    /// <see cref="DocumentOptions"/>.
     /// </description></item>
     /// </list>
     /// No converter for <see cref="object"/> is added: record values are already scalars (strings, numbers,

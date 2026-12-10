@@ -134,7 +134,6 @@ public static class FieldTypeMapper
                 : Unsupported(field, byColumnRule: false, demoted: true) with { IncompatibleAlias = aliased };
         }
 
-        // The fallback remains limited to character columns; a missing SQL type is not treated as a match.
         return column.SqlTypeName is { } sqlType && ColumnFamilies.IsCharacterType(sqlType)
             ? new FieldTypeMapping(false, FieldType.Text, null, true)
             : Unsupported(field, byColumnRule: true, demoted: false);

@@ -877,7 +877,7 @@ public sealed class StoredDataContractTests
             }
         }
 
-        // No entry of any category holds the record's values.
+        // No captured entry in any category contains the record's marker.
         Assert.False(logs.AllText().Contains(marker, StringComparison.Ordinal), "Captured logs expose the record marker.");
     }
 
@@ -1080,9 +1080,10 @@ public sealed class StoredDataContractTests
     }
 
     /// <summary>
-    /// Picks, from the form definition, the values written on every page: the marker in <see cref="MarkerField"/>
-    /// or another writable text field, and where the page has them the first writable number, date and checkbox
-    /// field that admits valid values, so every column family of the page is written and changed.
+    /// Chooses values from writable fields on each page. It requires the marker in <see cref="MarkerField"/> and uses
+    /// a page-specific marker on other pages that have a suitable text field. Where available, it chooses the first
+    /// number and date fields that admit distinct valid values and the first checkbox. Every page must supply at least
+    /// one value, and the update changes each chosen value.
     /// </summary>
     private static IReadOnlyList<SuppliedValue> ChooseValues(JsonElement definition, FormTables tables, string marker)
     {

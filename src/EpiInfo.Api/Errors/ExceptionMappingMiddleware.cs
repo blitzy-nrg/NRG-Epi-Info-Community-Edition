@@ -23,7 +23,7 @@ namespace EpiInfo.Api.Errors;
 /// </item>
 /// <item>
 /// <term><see cref="ApiProblemException"/></term>
-/// <description>Its own status, code and <c>errors</c>; <c>Debug</c>, code only.</description>
+/// <description>Its own status, code and <c>errors</c>; <c>Debug</c>, without its <c>errors</c>.</description>
 /// </item>
 /// <item>
 /// <term><see cref="FormNotFoundException"/></term>
@@ -74,11 +74,15 @@ namespace EpiInfo.Api.Errors;
 /// <para>
 /// Failure-path logging is best-effort and never changes the response. The middleware contains secondary
 /// failures: it writes a fixed 500 problem before the response starts, or aborts the connection if it has
-/// started or the problem cannot be written. The Development exception page never renders. No log entry or
-/// body carries an exception message, SQL text, connection-string content, a request value or the raw path
-/// (which holds record ids): entries hold exception type names, stack frames, SQL Server's error number and
-/// class, the request method and the matched route template. Provider messages can quote statement text, object
-/// names and values, which is why legacy, copying them into its own exception, leaked.
+/// started or the problem cannot be written. The Development exception page never renders. Log entries never
+/// carry an exception message, SQL text, connection-string content, a request value or the raw path (which holds
+/// record ids). They can include exception type names, stack frames, SQL Server's error number and class, the
+/// request method and the matched route template. The answered-problem entry holds only the method, route
+/// template, status and code. In problem bodies, <c>detail</c> is always fixed text; no body carries an exception
+/// message, SQL text, connection-string content or a submitted field value. The only request text a body echoes
+/// is an unresolved name in an <c>unknown_field</c> <c>errors</c> key, which the contract requires to match the
+/// name exactly as supplied. Provider messages can quote statement text, object names and values, which is why
+/// legacy, copying them into its own exception, leaked.
 /// </para>
 /// <para>
 /// The health handler and the Host guard produce the plain JSON health responses themselves. A wrong method on

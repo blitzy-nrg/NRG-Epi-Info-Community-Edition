@@ -18,7 +18,10 @@ public enum TokenKind
     /// <summary>A double-quoted string literal (grammar L24).</summary>
     String,
 
-    /// <summary>A real, decimal or hexadecimal literal (grammar L34-39); recognised only so that it can be reported.</summary>
+    /// <summary>
+    /// A real, decimal or hexadecimal literal (grammar L34-39). The parser accepts it only as the optional
+    /// second argument of <c>EPIWEEK</c>; other uses are reported as unsupported.
+    /// </summary>
     Number,
 
     /// <summary>A date literal such as <c>12-31-2012</c> (grammar L44); recognised only so that it can be reported.</summary>
@@ -114,7 +117,9 @@ public static class Keywords
     public static IReadOnlySet<string> Closers { get; } = Create(
         "ELSE", "ELSE-IF", "END-IF", "END", "END-BEFORE", "END-AFTER", "END-CLICK", "END-FIELD");
 
-    /// <summary>The terminators of a field block and its sections (L620-627); a skip never crosses one.</summary>
+    /// <summary>
+    /// The terminators of a field block and its sections (L620-627); a statement-level skip never crosses one.
+    /// </summary>
     public static IReadOnlySet<string> SectionTerminators { get; } = Create(
         "END-BEFORE", "END-AFTER", "END-CLICK", "END-FIELD");
 
@@ -142,7 +147,8 @@ public static class Keywords
 
     /// <summary>
     /// Every reserved word: the union of the sets above plus the grammar's operator, clause and option keywords.
-    /// A word in this set lexes as a <see cref="TokenKind.Keyword"/>, never as an identifier.
+    /// An unbracketed word in this set lexes as a <see cref="TokenKind.Keyword"/>; a valid bracketed name, such as
+    /// <c>[Hide]</c>, lexes as a <see cref="TokenKind.Identifier"/> instead.
     /// </summary>
     public static IReadOnlySet<string> Reserved { get; } = CreateReserved();
 

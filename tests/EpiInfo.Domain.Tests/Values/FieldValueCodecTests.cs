@@ -9,8 +9,7 @@ namespace EpiInfo.Domain.Tests.Values;
 /// <summary>
 /// Pins the contract of <see cref="FieldValueCodec"/>, the one converter between request JSON values, the CLR types
 /// of the column families and the DTO scalars, which the validator, the store readers, search and field events
-/// share. The canonical-decimal vectors are mirrored line for line by the browser's validation tests, so the server
-/// and the client judge every number by the same text.
+/// share. The delimited canonical-decimal vectors test the same examples on the server and in the browser.
 /// </summary>
 public sealed class FieldValueCodecTests
 {
@@ -35,8 +34,6 @@ public sealed class FieldValueCodecTests
         FieldType.Group,
         FieldType.Unsupported,
     };
-
-    // ---- Decode: values shared by every data type -------------------------------------------------------------
 
     [Theory]
     [MemberData(nameof(DataTypes))]
@@ -124,8 +121,6 @@ public sealed class FieldValueCodecTests
     public void TokensOfTheWrongTypeAreTypeMismatches(FieldType type, string token) =>
         AssertStatus(DecodeStatus.TypeMismatch, FieldValueCodec.Decode(type, Json(token)));
 
-    // ---- Decode: text family ----------------------------------------------------------------------------------
-
     [Theory]
     [InlineData(FieldType.Text, "abc")]
     [InlineData(FieldType.Text, " padded ")]
@@ -138,8 +133,6 @@ public sealed class FieldValueCodecTests
     [InlineData(FieldType.LegalValues, "0")]
     public void TextFamilyKeepsAStringExactlyAsSent(FieldType type, string text) =>
         AssertDecodesTo(text, FieldValueCodec.Decode(type, JsonInput.FromString(text)));
-
-    // ---- Decode: number ---------------------------------------------------------------------------------------
 
     [Theory]
     [InlineData("98.25", 98.25)]
@@ -165,8 +158,6 @@ public sealed class FieldValueCodecTests
         AssertStatus(DecodeStatus.TypeMismatch, FieldValueCodec.Decode(FieldType.Option, input));
     }
 
-    // ---- Decode: option ---------------------------------------------------------------------------------------
-
     [Theory]
     [InlineData("0", (short)0)]
     [InlineData("2", (short)2)]
@@ -186,15 +177,11 @@ public sealed class FieldValueCodecTests
     public void OptionOutsideTheSmallintRangeIsNotAnOption(string token) =>
         AssertStatus(DecodeStatus.NotAnOption, FieldValueCodec.Decode(FieldType.Option, Json(token)));
 
-    // ---- Decode: checkbox -------------------------------------------------------------------------------------
-
     [Theory]
     [InlineData("true", true)]
     [InlineData("false", false)]
     public void CheckboxDecodesTheJsonLiteralsToBool(string token, bool expected) =>
         AssertDecodesTo(expected, FieldValueCodec.Decode(FieldType.Checkbox, Json(token)));
-
-    // ---- Decode: date -----------------------------------------------------------------------------------------
 
     [Theory]
     [InlineData("2012-03-04", 2012, 3, 4)]
@@ -223,8 +210,6 @@ public sealed class FieldValueCodecTests
             DecodeStatus.TypeMismatch,
             FieldValueCodec.Decode(FieldType.Date, JsonInput.FromString("1799-12-31")));
     }
-
-    // ---- Field types and their column families ---------------------------------------------------------------
 
     [Theory]
     [InlineData(FieldType.Text, ColumnFamily.Text)]
@@ -263,8 +248,6 @@ public sealed class FieldValueCodecTests
         Assert.False(FieldValueCodec.TryToScalar(undefined, "x", out var scalar));
         Assert.Null(scalar);
     }
-
-    // ---- JsonInput and DecodeResult ---------------------------------------------------------------------------
 
     [Fact]
     public void JsonInputFactoriesRecordTheKindTheValueAndTheRawText()
@@ -328,8 +311,6 @@ public sealed class FieldValueCodecTests
         Assert.Throws<ArgumentException>(() => DecodeResult.Of(3));
     }
 
-    // ---- Decode to scalar: JSON values projected from the decoded CLR value ------------------------------------
-
     public static TheoryData<FieldType, string, DecodeStatus, object?, object?> DecodedValuesAndTheirScalars => new()
     {
         { FieldType.Text, "\" padded \"", DecodeStatus.Value, " padded ", " padded " },
@@ -387,8 +368,6 @@ public sealed class FieldValueCodecTests
             Assert.Equal(expectedScalar, scalar);
         }
     }
-
-    // ---- ToScalar: stored values read back as DTO scalars ------------------------------------------------------
 
     [Theory]
     [InlineData(FieldType.Text)]
@@ -478,8 +457,6 @@ public sealed class FieldValueCodecTests
         Assert.Contains(nameof(Int64), option.Message, StringComparison.Ordinal);
     }
 
-    // ---- TryToScalar: values the check-code interpreter assigns ------------------------------------------------
-
     public static TheoryData<FieldType, object, object> AssignedValuesThatFit => new()
     {
         { FieldType.Text, "x", "x" },
@@ -553,8 +530,6 @@ public sealed class FieldValueCodecTests
         Assert.Null(scalar);
     }
 
-    // ---- Numeric CLR conversion ------------------------------------------------------------------------------
-
     public static TheoryData<object, double> NumericValuesAndTheirDoubles => new()
     {
         { 98.25, 98.25 },
@@ -595,8 +570,6 @@ public sealed class FieldValueCodecTests
         Assert.False(FieldValueCodec.TryWidenToDouble(value, out var number));
         Assert.Equal(0.0, number);
     }
-
-    // ---- ISO dates --------------------------------------------------------------------------------------------
 
     [Theory]
     [InlineData("2012-03-04", 2012, 3, 4)]
@@ -670,8 +643,6 @@ public sealed class FieldValueCodecTests
         }
     }
 
-    // ---- Canonical decimal ------------------------------------------------------------------------------------
-
     // BEGIN canonical-decimal vectors (mirrored in web/src/validation/validateField.test.ts)
     public static TheoryData<string, string> CanonicalDecimalVectors => new()
     {
@@ -722,8 +693,8 @@ public sealed class FieldValueCodecTests
         }
     }
 
-    // The examples the codec documents beyond the shared list. .NET writes 1E+15, 1E-07 and 1E-06 for some of
-    // them, while the browser switches notation at other magnitudes; the expansion makes both agree.
+    // Server-only examples beyond the shared list. .NET writes 0.00001 and 1e-6 as 1E-05 and 1E-06, where the browser
+    // writes plain notation; the expansion makes both agree.
     [Theory]
     [InlineData("123.45", "123.45")]
     [InlineData("-7.5", "7.5")]
@@ -733,7 +704,7 @@ public sealed class FieldValueCodecTests
     [InlineData("0.00001", "0.00001")]
     [InlineData("1e-6", "0.000001")]
     [InlineData("1e-7", "0.0000001")]
-    public void CanonicalDecimalMatchesTheDocumentedExamples(string input, string expected) =>
+    public void CanonicalDecimalMatchesTheServerOnlyExamples(string input, string expected) =>
         Assert.Equal(
             expected,
             FieldValueCodec.CanonicalDecimal(double.Parse(input, NumberStyles.Float, CultureInfo.InvariantCulture)));
@@ -757,8 +728,6 @@ public sealed class FieldValueCodecTests
     [InlineData(double.NegativeInfinity)]
     public void CanonicalDecimalRejectsNonFiniteNumbers(double value) =>
         Assert.Throws<ArgumentOutOfRangeException>(() => FieldValueCodec.CanonicalDecimal(value));
-
-    // ---- Helpers ----------------------------------------------------------------------------------------------
 
     // Reduces raw JSON token text to a JsonInput as the API reduces a JsonElement: the three literals, a quoted
     // string (the test tokens hold no escapes), an object, an array, or a number whose conversion may not be

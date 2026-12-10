@@ -171,8 +171,9 @@ public sealed class EpiWeekTests
     }
 
     [Theory]
-    // Legacy int.TryParse of the argument's text fails for these, so the first day stays Sunday; EpiWeek.Compute
-    // documents the same for null, fractional, non-finite and out-of-int-range values.
+    // Null stands for an omitted argument, which legacy never parses; the other values' text fails legacy int.TryParse
+    // (L51-62). In either case, legacy retains its instance's first day (L17), which a prior call may have changed.
+    // EpiWeek.Compute starts each call from Sunday.
     [InlineData(null)]
     [InlineData(2.5)]
     [InlineData(double.NaN)]
@@ -230,8 +231,8 @@ public sealed class EpiWeekTests
     }
 
     [Theory]
-    // ar-SA defaults to Um Al-Qura on Windows and to Gregorian under ICU, so the calendar is set explicitly. Um Al-Qura
-    // covers 1900-2077 only, so the year of the 1600 timestamp is read as Gregorian.
+    // The ar-SA default calendar varies with the host's locale data, so the fixture pins the calendar.
+    // Um Al-Qura covers 1900-2077 only, so the year of the 1600 timestamp is read as Gregorian.
     [InlineData("ar-SA", nameof(UmAlQuraCalendar), "1432/06/01", 18)]
     [InlineData("ar-SA", nameof(UmAlQuraCalendar), "1600-05-04T10:30:00", 18)]
     // Outside the Hebrew calendar, legacy reads the Hebrew-numeral year 771 as written: 0771-08-30 Gregorian and

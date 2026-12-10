@@ -150,8 +150,10 @@ public static class ProblemCodes
 /// </param>
 /// <param name="Code">The stable machine value, one of the <see cref="ProblemCodes"/> constants.</param>
 /// <param name="Errors">
-/// Present only on 400 problems that name keys, shaped <c>{ [key]: string[] }</c>: stored-casing field names
-/// or request member names, each with its messages in the order the checks ran. Absent, not null, otherwise.
+/// Present only on 400 problems that name keys, shaped <c>{ [key]: string[] }</c>. Keys are stored-casing field
+/// names or request member names, except that an <c>unknown_field</c> key is the unresolved name exactly as
+/// supplied in <c>values</c>, <c>criteria[].field</c> or <c>fieldName</c>. Each key carries its messages in the
+/// order the checks ran. Absent, not null, otherwise.
 /// </param>
 public sealed record ApiProblem(
     string Type,

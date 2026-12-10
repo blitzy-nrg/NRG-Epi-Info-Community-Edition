@@ -74,23 +74,27 @@ public sealed class RecordDeletedException : Exception
 }
 
 /// <summary>
-/// Thrown, after rolling back, when SQL Server cannot serve a call. The API maps it to 503
-/// <c>database_unavailable</c> with no <c>Retry-After</c> header.
+/// Thrown when SQL Server cannot serve a store call or a commit attempt is not confirmed. The API maps
+/// it to 503 <c>database_unavailable</c> with no <c>Retry-After</c> header.
 /// </summary>
 /// <remarks>
 /// <para>
-/// The store's failure classifier raises it, keeping the original exception as
-/// <see cref="Exception.InnerException"/>, for: an unreachable server, including any <c>SqlException</c>
-/// raised while opening the connection; a failed login (error 18456) or a database that
-/// cannot be opened (4060); a deadlock (1205); a command timeout (error -2, or a
-/// <see cref="TimeoutException"/>); an error of class 20 or above; a missing connection string; and a
-/// negative <c>sp_getapplock</c> result.
+/// A missing connection string raises this exception before any connection attempt. The failure classifier
+/// wraps any <c>SqlException</c> raised while opening the connection (including when the server is
+/// unreachable) or a connection-acquisition <see cref="TimeoutException"/>. No transaction exists in these
+/// cases. For pre-commit failures after opening, the classifier wraps a failed login (error 18456),
+/// a database that cannot be opened (4060), a deadlock (1205), a command timeout (error -2),
+/// a <see cref="TimeoutException"/>, or an error of class 20 or above. The store raises this exception directly
+/// for a negative <c>sp_getapplock</c> result. On failure before a commit attempt, the store attempts to
+/// roll back any still-open transaction and suppresses rollback failures. If the provider's commit call
+/// throws, the SQL session raises this exception without classifying the failure or explicitly rolling
+/// back. The underlying provider, timeout or commit exception is kept as <see cref="Exception.InnerException"/>;
+/// there is none for a missing connection string or a refused application lock.
 /// </para>
 /// <para>
-/// <see cref="OutcomeUnknown"/> is true only when committing the transaction threw, because the
-/// server may have applied the commit. The API then answers with the detail
-/// <see cref="OutcomeUnknownMessage"/> and the header <c>Save-Outcome: unknown</c>; every other case
-/// is a plain 503. The API never retries.
+/// When <see cref="OutcomeUnknown"/> is <c>true</c>, the server may have applied the commit. The API then
+/// answers with the detail <see cref="OutcomeUnknownMessage"/> and the header <c>Save-Outcome: unknown</c>.
+/// Otherwise it returns the ordinary 503 without a <c>Save-Outcome</c> header. The API never retries.
 /// </para>
 /// </remarks>
 public sealed class DataStoreUnavailableException : Exception
@@ -111,14 +115,14 @@ public sealed class DataStoreUnavailableException : Exception
     }
 
     /// <summary>Creates the exception for an unavailable database, with nothing committed.</summary>
-    /// <param name="innerException">The classified provider or timeout exception, or null.</param>
+    /// <param name="innerException">The underlying provider or timeout exception, or null.</param>
     public DataStoreUnavailableException(Exception? innerException)
         : base(DefaultMessage, innerException)
     {
     }
 
     /// <summary>Creates the exception, stating whether a commit may have been applied.</summary>
-    /// <param name="innerException">The classified provider or timeout exception, or null.</param>
+    /// <param name="innerException">The underlying provider, timeout or commit exception, or null.</param>
     /// <param name="outcomeUnknown">
     /// True when committing the transaction threw; the message is then <see cref="OutcomeUnknownMessage"/>
     /// instead of <see cref="DefaultMessage"/>.
@@ -130,8 +134,10 @@ public sealed class DataStoreUnavailableException : Exception
     }
 
     /// <summary>
-    /// True when the commit was not confirmed, so the write may or may not have been applied;
-    /// false when the call failed and was rolled back with nothing written.
+    /// <c>true</c> when a commit was attempted but not confirmed, so the write may or may not have been applied.
+    /// <c>false</c> for store failures before any commit was attempted, so the call committed nothing.
+    /// If the connection never opened, there was no transaction. On a pre-commit failure inside a transaction,
+    /// the store attempts rollback unless the server has already ended it.
     /// </summary>
     public bool OutcomeUnknown { get; }
 }

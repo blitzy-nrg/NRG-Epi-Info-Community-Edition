@@ -21,8 +21,9 @@ public enum FieldClass
     NonData,
 
     /// <summary>
-    /// One of <see cref="FormIndex.SystemNames"/>. A caller never supplies these: writes ignore them in
-    /// <c>values</c>, and search criteria and field events reject them.
+    /// One of <see cref="FormIndex.SystemNames"/>. Save and field-event requests ignore these keys in
+    /// <c>values</c>. A system name in a search criterion's <c>field</c> or a field event's <c>fieldName</c>
+    /// is rejected as <c>unsupported_field</c>.
     /// </summary>
     System,
 

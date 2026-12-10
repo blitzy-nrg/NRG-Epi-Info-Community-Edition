@@ -31,9 +31,11 @@ namespace EpiInfo.Api.Http;
 /// </list>
 /// <para>
 /// The member and type rules of each body, including whether the root is an object, belong to
-/// <c>RequestShape</c>. Every failure is thrown as an <see cref="ApiProblemException"/> for the exception
-/// middleware to write; this class never touches the response. Its messages are fixed sentences that never
-/// quote the body, a parser message or a byte position, because a parser message can echo submitted text.
+/// <c>RequestShape</c>. For the client-input rejections above, the reader throws an
+/// <see cref="ApiProblemException"/> so the exception middleware can write the problem response.
+/// Cancellation and unexpected failures propagate unchanged; the middleware decides how to respond.
+/// This class never touches the response. Its messages are fixed sentences that never quote the body,
+/// a parser message or a byte position, because a parser message can echo submitted text.
 /// </para>
 /// </remarks>
 public static class JsonBodyReader

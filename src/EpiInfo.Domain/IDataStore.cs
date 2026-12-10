@@ -20,13 +20,18 @@ namespace EpiInfo.Domain;
 /// (404 <c>form_not_found</c>).
 /// </description></item>
 /// <item><description>
-/// <b>Unavailable.</b> Every member throws <see cref="EpiInfo.Domain.Exceptions.DataStoreUnavailableException"/>
-/// for an unreachable server, a login failure, a deadlock (error 1205), a command timeout or a missing
-/// connection string, after rolling back any open transaction (503 <c>database_unavailable</c>). Its
-/// <see cref="EpiInfo.Domain.Exceptions.DataStoreUnavailableException.OutcomeUnknown"/> is true only when
-/// committing a write threw, because the server may have applied it. Any other exception propagates
-/// unchanged (500). A cancelled <c>ct</c> also rolls back, and its <see cref="OperationCanceledException"/>
-/// propagates.
+/// <b>Unavailable.</b> The store throws <see cref="EpiInfo.Domain.Exceptions.DataStoreUnavailableException"/>
+/// for availability failures such as an unreachable server, a login failure, a deadlock (error 1205),
+/// a timeout, a missing connection string or a refused application lock (503 <c>database_unavailable</c>).
+/// A failure before commit starts leaves nothing committed. If the connection did not open, there is no
+/// transaction; otherwise the store rolls back any still-open transaction and suppresses rollback failures.
+/// Cancellation of <c>ct</c> before commit starts follows the same cleanup and propagates
+/// <see cref="OperationCanceledException"/>. Any other exception propagates unchanged (500).
+/// Once commit starts, it is awaited without cancellation; a confirmed commit returns its result even
+/// if <c>ct</c> was cancelled meanwhile. If the commit is not confirmed, the store does not roll back and
+/// throws the unavailable exception with
+/// <see cref="EpiInfo.Domain.Exceptions.DataStoreUnavailableException.OutcomeUnknown"/> set to <c>true</c>,
+/// because the server may have applied the write.
 /// </description></item>
 /// <item><description>
 /// <b>Order and sets.</b> Records are ordered by <c>UniqueKey</c> ascending. With <c>includeDeleted</c>
@@ -148,7 +153,9 @@ public interface IDataStore
     /// The base row gets a new lowercase hyphenated GUID as <c>GlobalRecordId</c>, <c>RecStatus</c> 1, a NULL
     /// <c>FKEY</c>, and every first-save and last-save stamp column that exists, all set from one save stamp.
     /// Then one row per page table is written, keyed by that <c>GlobalRecordId</c>. A data field absent from
-    /// <paramref name="values"/> is stored as NULL. Any failure rolls back, leaving no base or page row.
+    /// <paramref name="values"/> is stored as NULL. A failure before commit starts leaves no committed base
+    /// or page row. If <see cref="EpiInfo.Domain.Exceptions.DataStoreUnavailableException.OutcomeUnknown"/>
+    /// is <c>true</c>, the record may already exist; check for it before resending the create.
     /// </remarks>
     /// <param name="viewId">The <c>metaViews.ViewId</c> of the form.</param>
     /// <param name="values">
@@ -161,8 +168,9 @@ public interface IDataStore
     /// <returns>The created record, read inside the transaction and returned only after the commit.</returns>
     /// <exception cref="EpiInfo.Domain.Exceptions.FormNotFoundException"><paramref name="viewId"/> is not in <c>metaViews</c>.</exception>
     /// <exception cref="EpiInfo.Domain.Exceptions.DataStoreUnavailableException">
-    /// The database cannot serve the call, after a rollback; or the commit was not confirmed, with
-    /// <see cref="EpiInfo.Domain.Exceptions.DataStoreUnavailableException.OutcomeUnknown"/> true.
+    /// The database cannot serve the call and nothing was committed
+    /// (<see cref="EpiInfo.Domain.Exceptions.DataStoreUnavailableException.OutcomeUnknown"/> is <c>false</c>);
+    /// or the commit was not confirmed and the write may have been applied (<c>true</c>).
     /// </exception>
     Task<RecordDto> CreateRecordAsync(int viewId, IReadOnlyDictionary<string, object?> values, CancellationToken ct);
 
@@ -189,8 +197,9 @@ public interface IDataStore
     /// The record has <c>RecStatus</c> 0; nothing is written (409 <c>record_deleted</c>).
     /// </exception>
     /// <exception cref="EpiInfo.Domain.Exceptions.DataStoreUnavailableException">
-    /// The database cannot serve the call, after a rollback; or the commit was not confirmed, with
-    /// <see cref="EpiInfo.Domain.Exceptions.DataStoreUnavailableException.OutcomeUnknown"/> true.
+    /// The database cannot serve the call and nothing was committed
+    /// (<see cref="EpiInfo.Domain.Exceptions.DataStoreUnavailableException.OutcomeUnknown"/> is <c>false</c>);
+    /// or the commit was not confirmed and the write may have been applied (<c>true</c>).
     /// </exception>
     Task<RecordDto?> UpdateRecordAsync(int viewId, string globalRecordId, IReadOnlyDictionary<string, object?> values, CancellationToken ct);
 
@@ -208,8 +217,9 @@ public interface IDataStore
     /// </returns>
     /// <exception cref="EpiInfo.Domain.Exceptions.FormNotFoundException"><paramref name="viewId"/> is not in <c>metaViews</c>.</exception>
     /// <exception cref="EpiInfo.Domain.Exceptions.DataStoreUnavailableException">
-    /// The database cannot serve the call, after a rollback; or the commit was not confirmed, with
-    /// <see cref="EpiInfo.Domain.Exceptions.DataStoreUnavailableException.OutcomeUnknown"/> true.
+    /// The database cannot serve the call and nothing was committed
+    /// (<see cref="EpiInfo.Domain.Exceptions.DataStoreUnavailableException.OutcomeUnknown"/> is <c>false</c>);
+    /// or the commit was not confirmed and the write may have been applied (<c>true</c>).
     /// </exception>
     Task<bool> SoftDeleteRecordAsync(int viewId, string globalRecordId, CancellationToken ct);
 

@@ -35,9 +35,12 @@ internal sealed record ReferenceViolation(ReferenceViolationKind Kind, string Na
 }
 
 /// <summary>
-/// Reads the metadata of a compiled assembly and reports every referenced assembly that does not ship in the
-/// <c>Microsoft.NETCore.App</c> runtime, and every referenced type whose namespace is outside the allowlist.
-/// Database, web, UI, file-system and <c>Microsoft.*</c> namespaces therefore always fail.
+/// Reads compiled assembly metadata and reports assembly references outside the <c>Microsoft.NETCore.App</c>
+/// runtime unless their names are passed to <see cref="Scan"/> in <c>extraAllowedAssemblies</c> (compared ignoring case).
+/// It also reports type references whose namespaces are outside <see cref="AllowedNamespaces"/> unless
+/// <c>extraAllowedNamespacePrefixes</c> includes their namespace or one of its parents.
+/// The <see cref="BarredNamespaceFamilies"/> (database, web, UI, XML, file-system and <c>Microsoft.*</c>) are always
+/// rejected, even if an extra prefix matches.
 /// </summary>
 internal static class ReferenceScanner
 {

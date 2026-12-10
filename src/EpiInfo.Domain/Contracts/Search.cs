@@ -23,8 +23,10 @@ public sealed record SearchCriterion(string Field, string? Value);
 // required flag. The C# default stays so that new SearchRequest(criteria) searches active records only.
 /// <summary>The body of <c>POST /api/forms/{viewId}/records/search</c>.</summary>
 /// <remarks>
-/// It describes the request body in the OpenAPI document only. The API reads bodies itself, checking their
-/// shape before any value is converted, and never model-binds this record.
+/// The search endpoint explicitly declares this type for the OpenAPI request-body schema.
+/// After checking the JSON body's shape, <c>RequestShape.ReadSearch</c> constructs the record with criterion field
+/// names as supplied and <c>includeDeleted</c> set to <c>false</c> when absent. The endpoint passes the record to
+/// the search service. Framework model binding never creates it.
 /// </remarks>
 /// <param name="Criteria">The criteria, combined with AND; each field appears at most once.</param>
 /// <param name="IncludeDeleted">

@@ -13,8 +13,9 @@ namespace EpiInfo.Api.Tests.Integration;
 /// query, and 503 <c>{"status":"unhealthy"}</c> otherwise, both as plain <c>application/json</c>.
 /// </summary>
 /// <remarks>
-/// <c>/health</c> is the one route whose non-2xx response is not <c>application/problem+json</c>, so the bodies are
-/// checked member by member here rather than through any problem-body helper.
+/// Only the endpoint routing selects for <c>GET /health</c> answers a non-2xx response without
+/// <c>application/problem+json</c>, so its bodies are checked member by member here rather than through any
+/// problem-body helper. A wrong method on <c>/health</c> still gets a 405 <c>method_not_allowed</c> problem.
 /// </remarks>
 [Collection(IntegrationCollection.Name)]
 [Trait("Category", "Integration")]
@@ -76,7 +77,7 @@ public sealed class HealthTests
 
         Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
 
-        // Exact equality also rules out application/problem+json, which every other non-2xx response carries.
+        // Exact equality rules out application/problem+json, the media type of a wrong-method 405 on /health.
         AssertJsonMediaType(response);
         AssertStatusBody("unhealthy", body);
 
