@@ -1,10 +1,10 @@
 using System.Diagnostics;
 using System.Net;
 using System.Text.Json;
-using EpiInfo.Api.Endpoints;
 using EpiInfo.Api.Tests.Infrastructure;
 using Xunit;
 using Xunit.Abstractions;
+using Xunit.Sdk;
 
 namespace EpiInfo.Api.Tests.Integration;
 
@@ -53,11 +53,11 @@ public sealed class HealthTests
             new ApiHostOptions { Connection = ApiHostConnection.TestDatabase }, timeout.Token);
 
         using var response = await host.Client.GetAsync(HealthPath, timeout.Token);
-        var body = await response.Content.ReadAsStringAsync(timeout.Token);
+        var body = await ReadBodyAsync(response, timeout.Token);
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-        Assert.Equal(JsonMediaType, response.Content.Headers.ContentType?.MediaType);
-        AssertStatusBody(HealthEndpoint.Healthy, body);
+        AssertJsonMediaType(response);
+        AssertStatusBody("healthy", body);
     }
 
     [Fact]
@@ -72,17 +72,21 @@ public sealed class HealthTests
             new ApiHostOptions { Connection = ApiHostConnection.ClosedPort(marker) }, timeout.Token);
 
         using var response = await host.Client.GetAsync(HealthPath, timeout.Token);
-        var body = await response.Content.ReadAsStringAsync(timeout.Token);
+        var body = await ReadBodyAsync(response, timeout.Token);
 
         Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
 
         // Exact equality also rules out application/problem+json, which every other non-2xx response carries.
-        Assert.Equal(JsonMediaType, response.Content.Headers.ContentType?.MediaType);
-        AssertStatusBody(HealthEndpoint.Unhealthy, body);
+        AssertJsonMediaType(response);
+        AssertStatusBody("unhealthy", body);
 
         Assert.False(response.Headers.Contains("Retry-After"), "A 503 must not set Retry-After.");
-        Assert.DoesNotContain(marker, body, StringComparison.Ordinal);
-        Assert.DoesNotContain("Server=", body, StringComparison.OrdinalIgnoreCase);
+        Assert.False(
+            body.Contains(marker, StringComparison.Ordinal),
+            "The health response exposes the connection marker.");
+        Assert.False(
+            body.Contains("Server=", StringComparison.OrdinalIgnoreCase),
+            "The health response exposes connection string syntax.");
     }
 
     [Fact]
@@ -124,19 +128,51 @@ public sealed class HealthTests
 
         using var response = await api.Client.GetAsync(HealthPath, watchdog.Token);
         Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
-        Assert.Equal(JsonMediaType, response.Content.Headers.ContentType?.MediaType);
-        Assert.Equal("{\"status\":\"unhealthy\"}", await response.Content.ReadAsStringAsync(watchdog.Token));
+        AssertJsonMediaType(response);
+        var body = await ReadBodyAsync(response, watchdog.Token);
+        Assert.True(
+            string.Equals("{\"status\":\"unhealthy\"}", body, StringComparison.Ordinal),
+            "The health body must be exactly {\"status\":\"unhealthy\"}.");
+    }
+
+    private static async Task<string> ReadBodyAsync(HttpResponseMessage response, CancellationToken ct)
+    {
+        try
+        {
+            return await response.Content.ReadAsStringAsync(ct);
+        }
+        catch (InvalidOperationException)
+        {
+            throw new XunitException("The health response body could not be read as text.");
+        }
+    }
+
+    private static void AssertJsonMediaType(HttpResponseMessage response)
+    {
+        var mediaType = response.Content.Headers.ContentType?.MediaType;
+        Assert.True(string.Equals(JsonMediaType, mediaType, StringComparison.Ordinal),
+            $"GET {HealthPath} must return {JsonMediaType}; got {ApiHost.DescribeMediaType(mediaType)}.");
     }
 
     private static void AssertStatusBody(string expectedStatus, string body)
     {
-        using var document = JsonDocument.Parse(body);
-        var root = document.RootElement;
+        try
+        {
+            using var document = JsonDocument.Parse(body);
+            var root = document.RootElement;
 
-        Assert.Equal(JsonValueKind.Object, root.ValueKind);
-        var member = Assert.Single(root.EnumerateObject());
-        Assert.Equal(StatusMember, member.Name);
-        Assert.Equal(JsonValueKind.String, member.Value.ValueKind);
-        Assert.Equal(expectedStatus, member.Value.GetString());
+            Assert.Equal(JsonValueKind.Object, root.ValueKind);
+            var members = root.EnumerateObject();
+            Assert.True(members.MoveNext(), "The health object is missing its status member.");
+            var member = members.Current;
+            Assert.False(members.MoveNext(), "The health object has more than one member.");
+            Assert.True(member.NameEquals(StatusMember), "The health object's only member must be named status.");
+            Assert.Equal(JsonValueKind.String, member.Value.ValueKind);
+            Assert.True(member.Value.ValueEquals(expectedStatus), $"The health status must be {expectedStatus}.");
+        }
+        catch (Exception e) when (e is JsonException or InvalidOperationException)
+        {
+            Assert.Fail("The health response body could not be read as JSON.");
+        }
     }
 }

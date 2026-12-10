@@ -6,6 +6,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using Dapper;
+using EpiInfo.Api.Errors;
 using EpiInfo.Api.Tests.Infrastructure;
 using Microsoft.Data.SqlClient;
 using Xunit;
@@ -117,8 +118,8 @@ internal static class ScenarioApi
 
             foreach (var field in pageFields.EnumerateArray())
             {
-                var name = RequiredString(field, "name", "a definition field");
-                var context = $"definition field {name}";
+                var context = $"definition field {fields.Count + 1}";
+                var name = RequiredString(field, "name", context);
                 var unsupportedType = field.TryGetProperty("unsupportedType", out var type) && type.ValueKind == JsonValueKind.String
                     ? type.GetString()
                     : null;
@@ -162,7 +163,7 @@ internal static class ScenarioApi
 
     /// <summary>
     /// Asserts that <paramref name="response"/> has the status <paramref name="expected"/> and the media type
-    /// <paramref name="mediaType"/>, and returns its JSON body. A failure message quotes the status and the body.
+    /// <paramref name="mediaType"/>, and returns its JSON body. Failures report HTTP metadata, not the body.
     /// </summary>
     public static async Task<JsonElement> ReadJsonAsync(
         HttpResponseMessage response, HttpStatusCode expected, string mediaType, CancellationToken ct)
@@ -170,25 +171,44 @@ internal static class ScenarioApi
         ArgumentNullException.ThrowIfNull(response);
         ArgumentNullException.ThrowIfNull(mediaType);
 
-        var request = response.RequestMessage is { } sent ? $"{sent.Method} {sent.RequestUri?.PathAndQuery}" : "The request";
-        var text = await response.Content.ReadAsStringAsync(ct);
         var actualMediaType = response.Content.Headers.ContentType?.MediaType;
-
-        Assert.True(
-            response.StatusCode == expected,
-            $"{request} answered {(int)response.StatusCode} ({actualMediaType ?? "no content type"}), expected {(int)expected}: {text}");
-        Assert.True(
-            string.Equals(actualMediaType, mediaType, StringComparison.OrdinalIgnoreCase),
-            $"{request} answered {(int)response.StatusCode} as {actualMediaType ?? "no content type"}, expected {mediaType}: {text}");
+        var diagnostic = $"{ApiHost.DescribeRequest(response.RequestMessage)} answered {(int)response.StatusCode} "
+            + $"({ApiHost.DescribeMediaType(actualMediaType)}), expected {(int)expected} ({ApiHost.DescribeMediaType(mediaType)})";
 
         try
         {
+            var text = await response.Content.ReadAsStringAsync(ct);
+            if (response.StatusCode != expected || !string.Equals(actualMediaType, mediaType, StringComparison.OrdinalIgnoreCase))
+            {
+                var code = string.Equals(actualMediaType, ProblemMediaType, StringComparison.OrdinalIgnoreCase)
+                    ? ReadProblemCode(text)
+                    : null;
+                throw new XunitException(code is null ? diagnostic : $"{diagnostic}; problem code: {code}");
+            }
+
             using var document = JsonDocument.Parse(text);
             return document.RootElement.Clone();
         }
-        catch (JsonException e)
+        catch (Exception e) when (e is JsonException or InvalidOperationException)
         {
-            throw new XunitException($"{request} answered {(int)response.StatusCode} with a body that is not JSON: {text}", e);
+            throw new XunitException($"{diagnostic}; response body could not be read as JSON");
+        }
+    }
+
+    private static string? ReadProblemCode(string text)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(text);
+            var root = document.RootElement;
+            return root.ValueKind == JsonValueKind.Object && root.TryGetProperty("code", out var member)
+                && member.ValueKind == JsonValueKind.String && member.GetString() is { } code && ProblemCodes.IsKnown(code)
+                ? code
+                : null;
+        }
+        catch (Exception e) when (e is JsonException or InvalidOperationException)
+        {
+            return null;
         }
     }
 
@@ -237,9 +257,31 @@ internal static class ScenarioApi
         };
     }
 
-    /// <summary>The JSON text of <paramref name="element"/> for a message; <c>(absent)</c> for an absent element.</summary>
-    public static string Describe(JsonElement element) =>
-        element.ValueKind == JsonValueKind.Undefined ? "(absent)" : element.GetRawText();
+    /// <summary>The JSON shape of <paramref name="element"/>, without values or unknown member names.</summary>
+    public static string Describe(JsonElement element) => element.ValueKind switch
+    {
+        JsonValueKind.Undefined => "(absent)",
+        JsonValueKind.Object => DescribeObject(element),
+        JsonValueKind.Array => $"Array ({element.GetArrayLength()} items)",
+        JsonValueKind.True or JsonValueKind.False => "Boolean",
+        _ => element.ValueKind.ToString(),
+    };
+
+    // Unexpected property names may themselves carry values. Report only known wire member names.
+    private static readonly string[] KnownMembers =
+    [
+        "assigned", "cleared", "code", "command", "count", "detail", "diagnostics", "dialogs", "disabled",
+        "enabled", "errors", "fields", "form", "globalRecordId", "items", "line", "message", "name",
+        "pages", "position", "recStatus", "severity", "status", "title", "type", "uniqueKey",
+        "unsupportedCheckCode", "values", "viewId",
+    ];
+
+    private static string DescribeObject(JsonElement element)
+    {
+        var count = element.EnumerateObject().Count();
+        var names = string.Join(", ", KnownMembers.Where(name => element.TryGetProperty(name, out _)));
+        return names.Length == 0 ? $"Object ({count} members)" : $"Object ({count} members; known: {names})";
+    }
 
     /// <summary>
     /// Brackets one identifier and doubles each <c>]</c> in it. Callers pass only names read from metadata
@@ -522,8 +564,8 @@ public sealed class DataScenarioTests : IAsyncLifetime
 
     /// <summary>
     /// SC-9 accounting: the data and field-event scenario sets are disjoint, hold 5 and 19 ids, and together equal
-    /// the file's 24 in-scope ids; every known gap is a field-event scenario documented in the Gaps table of
-    /// <c>docs/parity-notes.md</c>.
+    /// the file's 24 in-scope ids. Each mapped field-event gap has exactly one skipped row with the documented gap id
+    /// from the Gaps table of <c>docs/parity-notes.md</c>.
     /// </summary>
     [Fact]
     public void ScenarioAccountingIsComplete()
@@ -559,8 +601,15 @@ public sealed class DataScenarioTests : IAsyncLifetime
         }
 
         var gapRows = ReadGapRows(out var itemColumn);
-        foreach (var (scenarioId, gapId) in ScenarioCatalog.KnownGaps)
+        var remainingGaps = ScenarioCatalog.KnownGaps.ToDictionary(StringComparer.Ordinal);
+        foreach (var (scenarioId, gapId) in ScenarioCatalog.KnownGapIds)
         {
+            Assert.True(
+                remainingGaps.Remove(scenarioId, out var expectedGapId),
+                $"KnownGapIds has an unexpected or duplicate row for {scenarioId}");
+            Assert.True(
+                string.Equals(gapId, expectedGapId, StringComparison.Ordinal),
+                $"KnownGapIds reports {gapId} for {scenarioId}; the map names {expectedGapId}");
             Assert.True(GapIdPattern.IsMatch(gapId), $"KnownGaps maps {scenarioId} to {gapId}, which is not a G-<nn> id");
 
             var mentionsScenario = new Regex(
@@ -571,6 +620,8 @@ public sealed class DataScenarioTests : IAsyncLifetime
                     && mentionsScenario.IsMatch(cells[itemColumn])),
                 $"The Gaps table of docs/parity-notes.md has no {gapId} row whose {ItemColumnHeader} cell names {scenarioId}");
         }
+
+        Assert.Empty(remainingGaps);
     }
 
 
@@ -615,10 +666,10 @@ public sealed class DataScenarioTests : IAsyncLifetime
             problem.TryGetProperty("errors", out var errors) && errors.ValueKind == JsonValueKind.Object,
             $"{label}: the problem body has no errors object: {ScenarioApi.Describe(problem)}");
 
-        var keys = errors.EnumerateObject().Select(member => member.Name).ToList();
+        var keys = errors.EnumerateObject();
         Assert.True(
-            keys.Count == 1 && string.Equals(keys[0], storedField, StringComparison.Ordinal),
-            $"{label}: errors names [{string.Join(", ", keys)}]; expected exactly [{storedField}]");
+            keys.MoveNext() && keys.Current.NameEquals(storedField) && !keys.MoveNext(),
+            $"{label}: errors must name exactly [{storedField}]");
 
         var messages = errors.GetProperty(storedField);
         Assert.True(
@@ -760,7 +811,7 @@ public sealed class DataScenarioTests : IAsyncLifetime
         var keys = values.EnumerateObject().Select(member => member.Name).ToList();
         Assert.True(
             keys.Count == dataFields.Count && keys.ToHashSet(StringComparer.Ordinal).SetEquals(dataFields.Select(field => field.Name)),
-            $"{label}: values names [{string.Join(", ", keys)}], not exactly the {dataFields.Count} data fields of the definition");
+            $"{label}: values has {keys.Count} members and must name exactly the {dataFields.Count} data fields of the definition");
 
         var pageRows = new Dictionary<string, IReadOnlyDictionary<string, object?>?>(StringComparer.Ordinal);
         foreach (var field in dataFields)
@@ -787,7 +838,7 @@ public sealed class DataScenarioTests : IAsyncLifetime
             var actual = values.GetProperty(field.Name);
             Assert.True(
                 ScenarioApi.ScalarEquals(expected, actual),
-                $"{label}: field {field.Name} ({field.FieldType}) reads {ScenarioApi.Describe(actual)}; stored {ScenarioApi.Describe(expected)}");
+                $"{label}: field {field.Name} reads as {ScenarioApi.Describe(actual)} and does not match the stored {ScenarioApi.Describe(expected)} value");
         }
 
         // Counted only with deleted records: each count is read by direct SQL here, beside the API count it checks.
@@ -846,7 +897,7 @@ public sealed class DataScenarioTests : IAsyncLifetime
         DateTime date when string.Equals(field.FieldType, "date", StringComparison.Ordinal) =>
             JsonSerializer.SerializeToElement(date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)),
         _ => throw new XunitException(
-            $"{label}: data field {field.Name} ({field.FieldType}) is stored as {stored.GetType().Name}, which this test does not convert"),
+            $"{label}: data field {field.Name} is stored as {stored.GetType().Name}, which this test does not convert for its declared field type"),
     };
 
     private static void AssertRecordIdentity(JsonElement record, string globalRecordId, int uniqueKey, string label)

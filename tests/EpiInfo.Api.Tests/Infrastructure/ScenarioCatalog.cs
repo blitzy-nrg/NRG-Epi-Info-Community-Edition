@@ -150,16 +150,20 @@ public static class ScenarioCatalog
     public static TheoryData<string> FieldEventIds =>
         ToTheoryData(FieldEventScenarios.Where(s => !KnownGaps.ContainsKey(s.Id)).Select(s => s.Id));
 
-    /// <summary>A new row set holding the keys of <see cref="KnownGaps"/>, in <see cref="FieldEventScenarios"/> order.</summary>
-    /// <remarks>
-    /// In xUnit 2.9.3 a theory fails with "No data found for &lt;Class&gt;.&lt;Method&gt;" only when all of its data
-    /// sources together yield no row, and a <c>MemberData</c> that sets <c>Skip</c> reports each of its rows as skipped
-    /// by id. <c>CheckCodeScenarioTests.FieldEventScenario</c> therefore binds this set, with <c>Skip</c>, beside
-    /// <see cref="FieldEventIds"/> on one theory, so this set may be empty. Never bind it alone on a theory of its own:
-    /// while <see cref="KnownGaps"/> is empty that theory would fail.
-    /// </remarks>
-    public static TheoryData<string> KnownGapIds =>
-        ToTheoryData(FieldEventScenarios.Where(s => KnownGaps.ContainsKey(s.Id)).Select(s => s.Id));
+    /// <summary>Scenario and gap IDs from <see cref="KnownGaps"/>, in <see cref="FieldEventScenarios"/> order.</summary>
+    public static IEnumerable<(string ScenarioId, string GapId)> KnownGapIds
+    {
+        get
+        {
+            foreach (var scenario in FieldEventScenarios)
+            {
+                if (KnownGaps.TryGetValue(scenario.Id, out var gapId))
+                {
+                    yield return (scenario.Id, gapId);
+                }
+            }
+        }
+    }
 
     /// <summary>The scenario with <paramref name="id"/>, compared ordinally; out-of-scope scenarios included.</summary>
     /// <exception cref="ArgumentNullException"><paramref name="id"/> is null.</exception>

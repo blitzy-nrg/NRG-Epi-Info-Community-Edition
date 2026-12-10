@@ -179,7 +179,7 @@ public sealed class ApiHost : IAsyncDisposable
         Logs = logs;
         Addresses = addresses;
         BaseAddress = new Uri(addresses[0].EndsWith('/') ? addresses[0] : addresses[0] + "/", UriKind.Absolute);
-        Client = new HttpClient { BaseAddress = BaseAddress };
+        Client = new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false }) { BaseAddress = BaseAddress };
     }
 
     /// <summary>Every address the server reports listening on, each <c>http://127.0.0.1:&lt;port&gt;</c>.</summary>
@@ -188,8 +188,45 @@ public sealed class ApiHost : IAsyncDisposable
     /// <summary>The first listening address with a trailing slash, <c>http://127.0.0.1:&lt;port&gt;/</c>.</summary>
     public Uri BaseAddress { get; }
 
-    /// <summary>A client with the default handler and <see cref="BaseAddress"/>, disposed with the host.</summary>
+    /// <summary>A client that returns redirects unchanged, with <see cref="BaseAddress"/> and disposed with the host.</summary>
     public HttpClient Client { get; }
+
+    /// <summary>Describes an HTTP response media type without quoting arbitrary header text.</summary>
+    internal static string DescribeMediaType(string? mediaType) => mediaType?.ToLowerInvariant() switch
+    {
+        "application/json" => "application/json",
+        "application/problem+json" => "application/problem+json",
+        "text/plain" => "text/plain",
+        "text/html" => "text/html",
+        null => "no content type",
+        _ => "another media type",
+    };
+
+    /// <summary>Labels a test request without disclosing query strings or dynamic path segments.</summary>
+    internal static string DescribeRequest(HttpRequestMessage? request)
+    {
+        if (request is null)
+        {
+            return "The request";
+        }
+
+        var route = request.RequestUri is { IsAbsoluteUri: true } uri
+            ? uri.AbsolutePath.Split('/') switch
+            {
+                ["", "health"] => "/health",
+                ["", "api", "forms"] => "/api/forms",
+                ["", "api", "forms", _] => "/api/forms/{viewId}",
+                ["", "api", "forms", _, "records"] => "/api/forms/{viewId}/records",
+                ["", "api", "forms", _, "records", "count"] => "/api/forms/{viewId}/records/count",
+                ["", "api", "forms", _, "records", "search"] => "/api/forms/{viewId}/records/search",
+                ["", "api", "forms", _, "records", "at", _] => "/api/forms/{viewId}/records/at/{position}",
+                ["", "api", "forms", _, "records", _] => "/api/forms/{viewId}/records/{globalRecordId}",
+                ["", "api", "forms", _, "checkcode", "field-event"] => "/api/forms/{viewId}/checkcode/field-event",
+                _ => "(unknown route)",
+            }
+            : "(unknown route)";
+        return $"{request.Method} {route}";
+    }
 
     /// <summary>The application's services, for example its <c>DataStoreOptions</c>.</summary>
     public IServiceProvider Services => app.Services;

@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Net;
 using System.Text.Json;
 using Dapper;
+using EpiInfo.Api.Errors;
 using EpiInfo.Api.Tests.Infrastructure;
 using EpiInfo.Data;
 using EpiInfo.Data.Metadata;
@@ -169,7 +170,8 @@ public sealed class MetadataReaderTests : IDisposable
         var viewId = summary.ViewId;
 
         var viewName = Assert.Single(await QueryAsync<string>(ViewNameSql, new { viewId }));
-        Assert.Equal(viewName, definition.Name);
+        Assert.True(string.Equals(viewName, definition.Name, StringComparison.Ordinal),
+            $"The {form} definition name must match metaViews.");
         Assert.Equal(viewId, definition.ViewId);
 
         var pages = await QueryAsync<PageRow>(PagesSql, new { viewId });
@@ -179,7 +181,8 @@ public sealed class MetadataReaderTests : IDisposable
         {
             var page = definition.Pages[i];
             Assert.Equal(pages[i].PageId, page.PageId);
-            Assert.Equal(pages[i].Name, page.Name);
+            Assert.True(string.Equals(pages[i].Name, page.Name, StringComparison.Ordinal),
+                $"{form} page {page.PageId}: the name must match metaPages.");
             Assert.Equal((int)pages[i].Position, page.Position);
         }
 
@@ -204,9 +207,12 @@ public sealed class MetadataReaderTests : IDisposable
         {
             var expectedNames = await QueryAsync<string>(PageFieldNamesSql, new { viewId, pageId = page.PageId });
             pageFieldCount += expectedNames.Count;
-            Assert.Equal(expectedNames.ToArray(), page.Fields.Select(field => field.Name).ToArray());
-            Assert.All(page.Fields, field => Assert.Equal(page.PageId, field.PageId));
-            Assert.DoesNotContain(page.Fields, field => pagelessNames.Contains(field.Name));
+            Assert.True(expectedNames.SequenceEqual(page.Fields.Select(field => field.Name), StringComparer.Ordinal),
+                $"{form} page {page.PageId}: field names and order must match metaFields.");
+            Assert.True(page.Fields.All(field => field.PageId == page.PageId),
+                $"{form} page {page.PageId}: each field must name its containing page.");
+            Assert.False(page.Fields.Any(field => pagelessNames.Contains(field.Name)),
+                $"{form} page {page.PageId}: pageless fields must not appear on a page.");
             output.WriteLine($"{form} page {page.PageId} \"{page.Name}\" (position {page.Position}): {page.Fields.Count} field(s)");
         }
 
@@ -262,15 +268,15 @@ public sealed class MetadataReaderTests : IDisposable
 
             Assert.True(
                 string.Equals(expectedType, field.FieldType, StringComparison.Ordinal),
-                $"{form}.{row.Name} ({row.TypeName}, {rule}): expected fieldType {expectedType}, got {field.FieldType}");
+                $"{form}.{row.Name} ({row.TypeName}, {rule}): fieldType must be {expectedType}");
             Assert.True(
                 field.Unsupported == (expectedType == UnsupportedType),
-                $"{form}.{row.Name}: unsupported is {field.Unsupported} for fieldType {field.FieldType}");
+                $"{form}.{row.Name}: unsupported is {field.Unsupported} for fieldType {expectedType}");
             Assert.True(
                 string.Equals(expectedType == UnsupportedType ? row.TypeName : null, field.UnsupportedType, StringComparison.Ordinal),
-                $"{form}.{row.Name}: unsupportedType is {field.UnsupportedType ?? "null"} for {row.TypeName}");
+                $"{form}.{row.Name}: unsupportedType must be {(expectedType == UnsupportedType ? row.TypeName : "null")}");
 
-            pairs.Add($"{form} {row.TypeName} -> {field.FieldType} ({rule})");
+            pairs.Add($"{form} {row.TypeName} -> {expectedType} ({rule})");
         }
 
         // Each live type name of the form reached a rule of the oracle and a definition field.
@@ -300,14 +306,14 @@ public sealed class MetadataReaderTests : IDisposable
             .ToArray();
         Assert.Contains("Sex", commentLegal);
         Assert.Contains("Pregnant", commentLegal);
-        Assert.All(commentLegal, name =>
+        foreach (var name in commentLegal)
         {
             var field = caseReport[name];
-            Assert.Equal(TextType, field.FieldType);
+            Assert.True(string.Equals(TextType, field.FieldType, StringComparison.Ordinal), $"{name} must be a text field.");
             Assert.False(field.Unsupported);
-            Assert.Null(field.UnsupportedType);
-            Assert.Null(field.Options);
-        });
+            Assert.True(field.UnsupportedType is null, $"{name} must have no unsupported type.");
+            Assert.True(field.Options is null, $"{name} must have no option list.");
+        }
 
         var foodHistory = FieldsByName(await ReadDefinitionAsync(host, summaries[FoodHistory].ViewId));
         var yesNo = (await ReadFormMetadataAsync(summaries[FoodHistory].ViewId)).Fields
@@ -317,7 +323,9 @@ public sealed class MetadataReaderTests : IDisposable
         Assert.Contains("ILL", yesNo);
         Assert.All(yesNo, name => AssertUnsupported(foodHistory[name], "Yes/No"));
 
-        AssertUnsupported(Assert.Contains("GetCoordinates", foodHistory), "Command Button");
+        Assert.True(foodHistory.TryGetValue("GetCoordinates", out var commandButton),
+            $"{FoodHistory} must list GetCoordinates.");
+        AssertUnsupported(commandButton, "Command Button");
 
         output.WriteLine($"Field types: {CaseReport} Comment Legal -> text, no option list: {string.Join(", ", commentLegal)}");
         output.WriteLine($"Field types: {FoodHistory} Yes/No -> unsupported: {string.Join(", ", yesNo)}");
@@ -348,7 +356,8 @@ public sealed class MetadataReaderTests : IDisposable
             switch (field.FieldType)
             {
                 case LegalValuesType:
-                    await AssertLegalValuesAsync(form, field, rows[field.Name], metadata.Catalog);
+                    Assert.True(rows.TryGetValue(field.Name, out var row), $"{form}: a legal-values field has no metadata row");
+                    await AssertLegalValuesAsync(form, field, row, metadata.Catalog);
                     break;
 
                 case OptionType:
@@ -356,7 +365,7 @@ public sealed class MetadataReaderTests : IDisposable
                     break;
 
                 default:
-                    Assert.True(field.Options is null, $"{form}.{field.Name} ({field.FieldType}) has an option list");
+                    Assert.True(field.Options is null, $"{form} lists options for a field that is neither legal-values nor option type");
                     break;
             }
         }
@@ -417,11 +426,10 @@ public sealed class MetadataReaderTests : IDisposable
         var expected = await ReadCodeTextsAsync(table.Name, column.ColumnName);
         var options = Require(field.Options, $"{form}.{field.Name}: a legal-values field has no options");
 
-        Assert.All(options, option =>
-        {
-            Assert.Equal(JsonValueKind.String, option.ValueKind);
-            Assert.Equal(option.Value, option.Label);
-        });
+        Assert.True(options.All(option => option.ValueKind == JsonValueKind.String),
+            $"{form}.{row.Name}: option values must be strings.");
+        Assert.True(options.All(option => string.Equals(option.Value, option.Label, StringComparison.Ordinal)),
+            $"{form}.{row.Name}: each option's label and value must match.");
         Assert.Equal(expected.Count, options.Count);
         Assert.True(
             expected.SetEquals(options.Select(option => option.Value)),
@@ -435,11 +443,13 @@ public sealed class MetadataReaderTests : IDisposable
     // An option field stores the 0-based index of the chosen option, so its values are 0 to n - 1 in order.
     private static void AssertOptionIndexes(string form, FieldView field)
     {
-        var options = Require(field.Options, $"{form}.{field.Name}: an option field has no options");
-        Assert.All(options, option => Assert.Equal(JsonValueKind.Number, option.ValueKind));
-        Assert.Equal(
-            Enumerable.Range(0, options.Count).Select(index => index.ToString(CultureInfo.InvariantCulture)).ToArray(),
-            options.Select(option => option.Value).ToArray());
+        var options = Require(field.Options, $"{form}: an option field has no options");
+        Assert.True(options.All(option => option.ValueKind == JsonValueKind.Number),
+            $"{form}: option values must be numbers.");
+        Assert.True(
+            Enumerable.Range(0, options.Count).Select(index => index.ToString(CultureInfo.InvariantCulture))
+                .SequenceEqual(options.Select(option => option.Value), StringComparer.Ordinal),
+            $"{form}: option values must match their zero-based indexes.");
     }
 
 
@@ -460,13 +470,13 @@ public sealed class MetadataReaderTests : IDisposable
         var checkedFields = 0;
         foreach (var field in AllFields(definition).Where(field => !NonDataTypes.Contains(field.FieldType)))
         {
-            var row = rows[field.Name];
-            var column = Require(metadata.ColumnOf(row), $"{form}.{field.Name} is a data field without a column");
+            Assert.True(rows.TryGetValue(field.Name, out var row), $"{form}: a data field has no metadata row");
+            var column = Require(metadata.ColumnOf(row), $"{form}.{row.Name} is a data field without a column");
             var expected = TextFamilyTypes.Contains(field.FieldType) ? ExpectedMaxLength(row, column) : null;
 
             Assert.True(
                 expected == field.MaxLength,
-                $"{form}.{field.Name} ({field.FieldType}, {column.TypeName} {column.MaxLength}, metadata {row.MaxLength?.ToString(CultureInfo.InvariantCulture) ?? "null"}): "
+                $"{form}.{row.Name} ({column.TypeName} {column.MaxLength}, metadata {row.MaxLength?.ToString(CultureInfo.InvariantCulture) ?? "null"}): "
                 + $"expected maxLength {expected?.ToString(CultureInfo.InvariantCulture) ?? "null"}, got {field.MaxLength?.ToString(CultureInfo.InvariantCulture) ?? "null"}");
             checkedFields++;
         }
@@ -490,8 +500,7 @@ public sealed class MetadataReaderTests : IDisposable
     }
 
     /// <summary>
-    /// The plan's assumption that seeded <c>FKEY</c> values are NULL, as legacy writes them for a form with no
-    /// parent: no row of either base table holds a non-null <c>FKEY</c>.
+    /// Every seed-script record is present and its <c>FKEY</c> is NULL, as legacy writes it for a form with no parent.
     /// </summary>
     [Theory]
     [InlineData(CaseReport)]
@@ -503,12 +512,20 @@ public sealed class MetadataReaderTests : IDisposable
         var key = Require(baseTable.FindColumn("GlobalRecordId"), $"{baseTable.Name} has no GlobalRecordId column");
         var foreignKey = Require(baseTable.FindColumn("FKEY"), $"{baseTable.Name} has no FKEY column");
 
-        var sql = $"SELECT {Quote(key.ColumnName)} FROM {Quote(Schema)}.{Quote(baseTable.Name)} "
-                  + $"WHERE {Quote(foreignKey.ColumnName)} IS NOT NULL";
-        var withForeignKey = await QueryAsync<string>(sql);
+        var sql = $"SELECT {Quote(key.ColumnName)}, CAST(CASE WHEN {Quote(foreignKey.ColumnName)} IS NULL THEN 0 ELSE 1 END AS bit) "
+                  + $"FROM {Quote(Schema)}.{Quote(baseTable.Name)}";
+        var stored = (await QueryAsync<(string GlobalRecordId, bool HasForeignKey)>(sql))
+            .ToLookup(row => row.GlobalRecordId, StringComparer.Ordinal);
+        var seeded = SeededRows.For(form);
+        foreach (var row in seeded)
+        {
+            Assert.True(stored.Contains(row.GlobalRecordId),
+                $"Seeded {form} record {row.GlobalRecordId} is missing from the database; reload with testdata/init.sh");
+        }
 
-        output.WriteLine($"Assumptions: {form} rows with a non-null FKEY: {withForeignKey.Count}");
-        Assert.Empty(withForeignKey);
+        var withForeignKey = seeded.Count(row => stored[row.GlobalRecordId].Any(storedRow => storedRow.HasForeignKey));
+        output.WriteLine($"Assumptions: {form} seeded rows with a non-null FKEY: {withForeignKey}");
+        Assert.Equal(0, withForeignKey);
     }
 
     /// <summary>
@@ -624,10 +641,12 @@ public sealed class MetadataReaderTests : IDisposable
 
     private static void AssertUnsupported(FieldView field, string expectedType)
     {
-        Assert.Equal(UnsupportedType, field.FieldType);
+        Assert.True(string.Equals(UnsupportedType, field.FieldType, StringComparison.Ordinal),
+            $"{field.Name} must have fieldType {UnsupportedType}");
         Assert.True(field.Unsupported, $"{field.Name} is not flagged unsupported");
-        Assert.Equal(expectedType, field.UnsupportedType);
-        Assert.Null(field.Options);
+        Assert.True(string.Equals(expectedType, field.UnsupportedType, StringComparison.Ordinal),
+            $"{field.Name} must have unsupportedType {expectedType}");
+        Assert.True(field.Options is null, $"{field.Name} must have no option list");
     }
 
     private static T Require<T>(T? value, string message)
@@ -642,7 +661,7 @@ public sealed class MetadataReaderTests : IDisposable
         var fields = new Dictionary<string, FieldView>(StringComparer.Ordinal);
         foreach (var field in AllFields(definition))
         {
-            Assert.True(fields.TryAdd(field.Name, field), $"{definition.Name} lists {field.Name} twice");
+            Assert.True(fields.TryAdd(field.Name, field), $"Definition field {fields.Count + 1} repeats an earlier name");
         }
 
         return fields;
@@ -673,7 +692,9 @@ public sealed class MetadataReaderTests : IDisposable
         var byName = new Dictionary<string, FormSummaryView>(StringComparer.Ordinal);
         foreach (var form in SeededForms)
         {
-            var summary = Assert.Single(summaries, item => string.Equals(item.Name, form, StringComparison.Ordinal));
+            var matches = summaries.Where(item => string.Equals(item.Name, form, StringComparison.Ordinal)).ToArray();
+            Assert.True(matches.Length == 1, $"GET /api/forms must return exactly one summary for {form}.");
+            var summary = matches[0];
             Assert.Equal(fixture.ViewIds[form], summary.ViewId);
             byName.Add(form, summary);
         }
@@ -706,7 +727,7 @@ public sealed class MetadataReaderTests : IDisposable
         IReadOnlyList<OptionView>? parsedOptions = null;
         if (options.ValueKind != JsonValueKind.Null)
         {
-            Assert.True(options.ValueKind == JsonValueKind.Array, $"{name}: options is neither null nor an array");
+            Assert.True(options.ValueKind == JsonValueKind.Array, "A definition field's options must be null or an array.");
             parsedOptions = options.EnumerateArray()
                 .Select(option =>
                 {
@@ -730,9 +751,44 @@ public sealed class MetadataReaderTests : IDisposable
     private async Task<JsonDocument> GetJsonAsync(ApiHost host, string path)
     {
         using var response = await host.Client.GetAsync(path, Ct);
-        var body = await response.Content.ReadAsStringAsync(Ct);
-        Assert.True(response.StatusCode == HttpStatusCode.OK, $"GET /{path} answered {(int)response.StatusCode}: {body}");
-        return JsonDocument.Parse(body);
+        var mediaType = response.Content.Headers.ContentType?.MediaType;
+        var diagnostic = $"{ApiHost.DescribeRequest(response.RequestMessage)} answered {(int)response.StatusCode} "
+            + $"({ApiHost.DescribeMediaType(mediaType)}), expected 200 (application/json)";
+
+        try
+        {
+            var body = await response.Content.ReadAsStringAsync(Ct);
+            if (response.StatusCode != HttpStatusCode.OK)
+            {
+                var code = string.Equals(mediaType, "application/problem+json", StringComparison.OrdinalIgnoreCase)
+                    ? ReadProblemCode(body)
+                    : null;
+                throw new XunitException(code is null ? diagnostic : $"{diagnostic}; problem code: {code}");
+            }
+
+            return JsonDocument.Parse(body);
+        }
+        catch (Exception e) when (e is JsonException or InvalidOperationException)
+        {
+            throw new XunitException($"{diagnostic}; response body could not be read as JSON");
+        }
+    }
+
+    private static string? ReadProblemCode(string body)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(body);
+            var root = document.RootElement;
+            return root.ValueKind == JsonValueKind.Object && root.TryGetProperty("code", out var member)
+                && member.ValueKind == JsonValueKind.String && member.GetString() is { } code && ProblemCodes.IsKnown(code)
+                ? code
+                : null;
+        }
+        catch (Exception e) when (e is JsonException or InvalidOperationException)
+        {
+            return null;
+        }
     }
 
     private static JsonElement Member(JsonElement element, string name)
@@ -774,7 +830,7 @@ public sealed class MetadataReaderTests : IDisposable
 
         Assert.True(
             value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out _),
-            $"{name} is {value.GetRawText()}, not a 32-bit integer");
+            $"{name} must be a 32-bit integer; got JSON kind {value.ValueKind}");
         return value.GetInt32();
     }
 

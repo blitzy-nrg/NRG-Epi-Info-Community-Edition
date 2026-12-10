@@ -26,11 +26,11 @@ namespace EpiInfo.Api.Tests.Integration;
 /// Record order is <c>UniqueKey</c> ascending, the order the legacy "[n] of N" display counts in
 /// (<c>RunTimeView.UpdateCurrentRecordNumber</c>: <c>COUNT(*) WHERE UniqueKey &lt;= id</c>). Every expectation is
 /// read by direct, parameterised SQL in the same test and never compared with a literal total, so records that
-/// earlier tests and runs leave behind change only the expected sets. Operands are taken from the stored data, so
-/// the column collation decides case and trailing-space rules alike for the API and the expected query.
+/// earlier tests and runs leave behind change only the expected sets. The column collation decides case and
+/// trailing-space rules alike for the API and the expected query.
 /// </para>
 /// <para>
-/// The only write is the <c>q</c> test's API create of its own <c>it-</c> record; seeded rows are only read.
+/// Tests create their own <c>it-</c> records through the API; seeded rows are only read.
 /// Table and column names come from the form definition (metadata) resolved to their catalog spelling and are
 /// bracket-quoted.
 /// </para>
@@ -46,6 +46,7 @@ public sealed class NavigationAndSearchTests
     private const string LastName = "LastName";
     private const string Age = "Age";
     private const string DateOfInterview = "DateofInterview";
+    private const string PatientAddress = "PatientAddress";
     private const string StoolCollectionDate = "StoolCollectionDate";
 
     private const int SearchCap = 200;
@@ -270,14 +271,15 @@ public sealed class NavigationAndSearchTests
     /// no items but still reports the set's total.
     /// </summary>
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task ListPagesWalkTheChosenSetInUniqueKeyOrder(bool includeDeleted)
+    [MemberData(nameof(FormsAndSets))]
+    public async Task ListPagesWalkTheChosenSetInUniqueKeyOrder(string formName, bool includeDeleted)
     {
         await using var host = await StartHostAsync();
-        var form = await LoadFormAsync(host.Client, CaseReport);
+        var form = await LoadFormAsync(host.Client, formName);
         var keys = await ReadOrderedKeysAsync(form);
         var set = keys.Set(includeDeleted);
+        var projected = await QueryExpectedAsync(form, "1 = 1", new DynamicParameters(), includeDeleted, form.GridColumns);
+        Assert.Equal(set.Count, projected.Count);
         var toggle = includeDeleted ? "&includeDeleted=true" : string.Empty;
 
         var walked = new List<string>(set.Count);
@@ -298,14 +300,17 @@ public sealed class NavigationAndSearchTests
                 Assert.Equal(expected.GlobalRecordId, id);
                 Assert.Equal(expected.UniqueKey, item.GetProperty("uniqueKey").GetInt32());
                 Assert.Equal(expected.RecStatus, item.GetProperty("recStatus").GetInt32());
+                var expectedProjection = projected[walked.Count];
+                Assert.Equal(expectedProjection.Id, id);
                 AssertGridKeys(item, form);
+                AssertGridValues(item, form, expectedProjection);
                 walked.Add(id);
             }
         }
 
         Assert.Equal(set.Select(row => row.GlobalRecordId), walked);
 
-        var seededDeleted = SeededRows.Deleted(CaseReport);
+        var seededDeleted = SeededRows.Deleted(formName);
         Assert.NotEmpty(seededDeleted);
         Assert.Equal(includeDeleted, walked.Contains(seededDeleted[0].GlobalRecordId, StringComparer.Ordinal));
 
@@ -401,6 +406,146 @@ public sealed class NavigationAndSearchTests
 
         AssertSearchMatches(response, expected, keys, includeDeleted: false, form);
     }
+
+    /// <summary>Multiline search compares characters 1 through 255, ignoring any text that follows.</summary>
+    [Fact]
+    public async Task MultilineSearchMatchesExactlyTheFirst255Characters()
+    {
+        await using var host = await StartHostAsync();
+        var form = await LoadFormAsync(host.Client, FoodHistory);
+        Assert.Equal("multiline", form.Field(PatientAddress).FieldType);
+
+        var prefix = $"it-{Guid.NewGuid():N}".PadRight(253, 'x') + "\na";
+        var first = await CreateRecordAsync(host.Client, form, PatientAddress, prefix + " first tail");
+        var second = await CreateRecordAsync(host.Client, form, PatientAddress, prefix + " second tail");
+        var different = await CreateRecordAsync(host.Client, form, PatientAddress, prefix[..^1] + "b first tail");
+        var value = prefix + " search tail";
+
+        var expected = await ExpectedIdsAsync(
+            form,
+            $"SUBSTRING({form.Column(PatientAddress)}, 1, 255) = SUBSTRING(@p, 1, 255)",
+            Parameters(("p", value, DbType.String)),
+            includeDeleted: false);
+        Assert.NotEmpty(expected);
+        Assert.Contains(first, expected);
+        Assert.Contains(second, expected);
+        Assert.DoesNotContain(different, expected);
+
+        var keys = await ReadOrderedKeysAsync(form);
+        var response = await SearchAsync(host.Client, form, null, new SearchCriterion(PatientAddress, value));
+        AssertSearchMatches(response, expected, keys, includeDeleted: false, form);
+    }
+
+    /// <summary>Both empty criterion spellings match SQL NULL for multiline and date fields.</summary>
+    [Theory]
+    [InlineData(PatientAddress, "multiline", null)]
+    [InlineData(PatientAddress, "multiline", "")]
+    [InlineData(DateOfInterview, DateType, null)]
+    [InlineData(DateOfInterview, DateType, "")]
+    public async Task EmptyMultilineOrDateValueMatchesNull(string field, string fieldType, string? value)
+    {
+        await using var host = await StartHostAsync();
+        var form = await LoadFormAsync(host.Client, FoodHistory);
+        Assert.Equal(fieldType, form.Field(field).FieldType);
+        var unset = await CreateRecordAsync(host.Client, form, LastName, $"it-{Guid.NewGuid():N}");
+
+        var expected = await ExpectedIdsAsync(
+            form, $"{form.Column(field)} IS NULL", new DynamicParameters(), includeDeleted: false);
+        Assert.NotEmpty(expected);
+        Assert.Contains(unset, expected);
+
+        var keys = await ReadOrderedKeysAsync(form);
+        var response = await SearchAsync(host.Client, form, null, new SearchCriterion(field, value));
+        AssertSearchMatches(response, expected, keys, includeDeleted: false, form);
+    }
+
+    /// <summary>The checkbox token ignores case, but the bit comparison never treats NULL as false.</summary>
+    [Theory]
+    [InlineData("true", true)]
+    [InlineData("TRUE", true)]
+    [InlineData("False", false)]
+    public async Task CheckboxSearchMatchesTheExactStoredBit(string value, bool operand)
+    {
+        await using var host = await StartHostAsync();
+        var form = await LoadFormAsync(host.Client, FoodHistory);
+        const string field = "White";
+        Assert.Equal("checkbox", form.Field(field).FieldType);
+        var unset = await CreateRecordAsync(host.Client, form, LastName, $"it-{Guid.NewGuid():N}");
+        var column = form.Column(field);
+
+        var nulls = await ExpectedIdsAsync(form, $"{column} IS NULL", new DynamicParameters(), includeDeleted: false);
+        Assert.Contains(unset, nulls);
+        var expected = await ExpectedIdsAsync(
+            form, $"{column} = @p", Parameters(("p", operand, DbType.Boolean)), includeDeleted: false);
+        Assert.NotEmpty(expected);
+        Assert.DoesNotContain(unset, expected);
+
+        var keys = await ReadOrderedKeysAsync(form);
+        var response = await SearchAsync(host.Client, form, null, new SearchCriterion(field, value));
+        AssertSearchMatches(response, expected, keys, includeDeleted: false, form);
+    }
+
+    /// <summary>List q binds a full 4,000-code-unit LIKE pattern and rejects one code unit more after escaping.</summary>
+    [Fact]
+    public async Task ListFilterAppliesTheFullEscapedPatternAtTheLimit()
+    {
+        await using var host = await StartHostAsync();
+        var form = await LoadFormAsync(host.Client, CaseReport);
+        const int maxPatternLength = 4_000;
+        var marker = $@"it-{Guid.NewGuid():N}-%_[\";
+        var prefix = marker + new string('x', maxPatternLength - ExpectedContainsPattern(marker).Length - 1);
+        var q = prefix + "a";
+        var tooLong = q + "b";
+        var pattern = ExpectedContainsPattern(q);
+        Assert.Equal(maxPatternLength, pattern.Length);
+        Assert.Equal(maxPatternLength + 1, ExpectedContainsPattern(tooLong).Length);
+
+        // Keep the distinguishing character at the far end of q; a prefix-only contains pattern matches both.
+        var matchingValue = q + "z";
+        var otherValue = prefix + "bz";
+        AssertWritableTextGridColumn(form, LastName, matchingValue.Length);
+        var matching = await CreateRecordAsync(host.Client, form, LastName, matchingValue);
+        var other = await CreateRecordAsync(host.Client, form, LastName, otherValue);
+
+        var predicate = $"{form.Column(LastName)} LIKE @p ESCAPE '\\'";
+        var prefixMatches = await ExpectedIdsAsync(
+            form, predicate, Parameters(("p", ExpectedContainsPattern(prefix), DbType.String)), includeDeleted: false);
+        Assert.Contains(matching, prefixMatches);
+        Assert.Contains(other, prefixMatches);
+        var expected = await QueryExpectedAsync(
+            form, predicate, Parameters(("p", pattern, DbType.String)), includeDeleted: false, [LastName]);
+        var match = Assert.Single(expected);
+        Assert.Equal(matching, match.Id);
+
+        var list = await ListAsync(host.Client, form, "q=" + Uri.EscapeDataString(q));
+        Assert.Equal(expected.Count, list.GetProperty("total").GetInt32());
+        Assert.Equal(1, list.GetProperty("page").GetInt32());
+        Assert.Equal(DefaultPageSize, list.GetProperty("pageSize").GetInt32());
+        var item = Assert.Single(Items(list));
+        Assert.Equal(match.Id, RequiredString(item, "globalRecordId"));
+        AssertStoredValue(match.Values[0], item.GetProperty("values").GetProperty(LastName), "list q at the LIKE limit");
+
+        using var rejected = await host.Client.GetAsync(form.Records("?q=" + Uri.EscapeDataString(tooLong)));
+        Assert.Equal(HttpStatusCode.BadRequest, rejected.StatusCode);
+        Assert.Equal(ProblemMediaType, rejected.Content.Headers.ContentType?.MediaType);
+        using var document = JsonDocument.Parse(await rejected.Content.ReadAsStringAsync());
+        var problem = document.RootElement;
+        Assert.True(problem.GetProperty("type").ValueEquals("about:blank"));
+        Assert.True(problem.GetProperty("title").ValueEquals("Bad Request"));
+        Assert.Equal(400, problem.GetProperty("status").GetInt32());
+        Assert.Equal(JsonValueKind.String, problem.GetProperty("detail").ValueKind);
+        Assert.True(problem.GetProperty("code").ValueEquals("bad_request"), "Expected the bad_request problem code.");
+        var errors = problem.GetProperty("errors");
+        Assert.Equal(1, errors.GetPropertyCount());
+        var message = Assert.Single(errors.GetProperty("q").EnumerateArray());
+        Assert.True(message.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(message.GetString()));
+    }
+
+    private static string ExpectedContainsPattern(string value) => "%" + value
+        .Replace(@"\", @"\\", StringComparison.Ordinal)
+        .Replace("%", @"\%", StringComparison.Ordinal)
+        .Replace("_", @"\_", StringComparison.Ordinal)
+        .Replace("[", @"\[", StringComparison.Ordinal) + "%";
 
     /// <summary>
     /// Each operator prefix (none for <c>=</c>) on a number or date operand matches what the same comparison matches
@@ -566,7 +711,7 @@ public sealed class NavigationAndSearchTests
 
         var criterionField = form.Field(StoolCollectionDate);
         Assert.Equal(DateType, criterionField.FieldType);
-        var gridPage = Assert.Single(form.GridColumns.Select(name => form.Field(name).PageId).Distinct());
+        var gridPage = Assert.Single(form.GridFields.Select(field => field.PageId).Distinct());
         Assert.NotEqual(gridPage, criterionField.PageId);
 
         var operand = Median(await OrderedValuesAsync<DateTime>(form, StoolCollectionDate)).Date;
@@ -587,12 +732,7 @@ public sealed class NavigationAndSearchTests
         var items = Items(response);
         for (var i = 0; i < items.Length; i++)
         {
-            var values = items[i].GetProperty("values");
-            for (var c = 0; c < form.GridColumns.Count; c++)
-            {
-                var name = form.GridColumns[c];
-                AssertStoredValue(expected[i].Values[c], values.GetProperty(name), $"{form.Name} record {expected[i].Id}, field {name}");
-            }
+            AssertGridValues(items[i], form, expected[i]);
         }
     }
 
@@ -623,33 +763,100 @@ public sealed class NavigationAndSearchTests
     private static Task<ApiHost> StartHostAsync() =>
         ApiHost.StartAsync(new ApiHostOptions { Connection = ApiHostConnection.TestDatabase });
 
-    // The form as the API defines it, with its base and page tables resolved to their catalog spelling the way the
-    // store resolves them: an exact match first, otherwise exactly one match ignoring case.
+    // Read the grid from SQL metadata and the physical catalog, independently of the served definition.
     private async Task<Form> LoadFormAsync(HttpClient client, string formName)
     {
         var forms = await GetJsonAsync(client, "/api/forms");
         var summary = Assert.Single(
             forms.EnumerateArray(),
             candidate => string.Equals(candidate.GetProperty("name").GetString(), formName, StringComparison.Ordinal));
-        var viewId = summary.GetProperty("viewId").GetInt32();
-        Assert.Equal(fixture.ViewIds[formName], viewId);
+        var viewId = fixture.ViewIds[formName];
+        Assert.Equal(viewId, summary.GetProperty("viewId").GetInt32());
 
         var definition = await GetJsonAsync(client, Invariant($"/api/forms/{viewId}"));
-        var name = RequiredString(definition, "name");
-        Assert.Equal(formName, name);
+        Assert.Equal(formName, RequiredString(definition, "name"));
 
         var catalog = await ReadCatalogAsync();
         var tables = catalog.Keys.ToArray();
-        var baseTable = CatalogSpelling(tables, name, "Table");
+        var baseTable = CatalogSpelling(tables, formName, "Table");
+
+        await using var connection = await fixture.Database.OpenAsync();
+        using var metadata = await connection.QueryMultipleAsync(new CommandDefinition(
+            """
+            SELECT [PageId]
+            FROM [dbo].[metaPages]
+            WHERE [ViewId] = @viewId
+            ORDER BY [Position], [PageId];
+
+            SELECT f.[Name], f.[PageId], ft.[Name], f.[IsEncrypted]
+            FROM [dbo].[metaPages] AS p
+            JOIN [dbo].[metaFields] AS f ON f.[PageId] = p.[PageId] AND f.[ViewId] = p.[ViewId]
+            JOIN [dbo].[metaFieldTypes] AS ft ON ft.[FieldTypeId] = f.[FieldTypeId]
+            WHERE p.[ViewId] = @viewId
+            ORDER BY p.[Position], p.[PageId], CASE WHEN f.[TabIndex] IS NULL THEN 1 ELSE 0 END, f.[TabIndex], f.[FieldId];
+
+            SELECT t.[name], c.[name]
+            FROM sys.tables AS t
+            JOIN sys.columns AS c ON c.[object_id] = t.[object_id]
+            JOIN sys.types AS ty ON ty.[user_type_id] = c.[user_type_id]
+            WHERE t.[schema_id] = SCHEMA_ID(N'dbo') AND ty.[name] IN (N'char', N'nchar', N'varchar', N'nvarchar');
+            """,
+            new { viewId }));
+        var pageIds = await metadata.ReadAsync<int>();
+        var fieldRows = await metadata.ReadAsync<(string Name, int PageId, string TypeName, bool? IsEncrypted)>();
+        var characterColumns = (await metadata.ReadAsync<(string Table, string Column)>()).ToHashSet();
 
         var pages = new List<PageTable>();
+        foreach (var pageId in pageIds)
+        {
+            var table = FindCatalogName(tables, formName + pageId.ToString(CultureInfo.InvariantCulture));
+            if (table is not null)
+            {
+                pages.Add(new PageTable(pageId, table, Invariant($"p{pages.Count}"), catalog[table]));
+            }
+        }
+
+        var pageTables = pages.ToDictionary(page => page.PageId);
+        var pageFields = fieldRows.Select(row => (
+                row.Name, row.PageId, Type: row.TypeName.Replace(" ", string.Empty, StringComparison.Ordinal).ToUpperInvariant(),
+                row.IsEncrypted))
+            .Where(row => row.Type is not ("RECSTATUS" or "UNIQUEKEY" or "FOREIGNKEY" or "GLOBALRECORDID"))
+            .ToArray();
+        var sharedNames = pageFields.GroupBy(row => row.Name, StringComparer.OrdinalIgnoreCase)
+            .Where(group => group.Skip(1).Any())
+            .Select(group => group.Key)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        string[] systemNames = ["UniqueKey", "RecStatus", "GlobalRecordId", "FKEY"];
+        var gridFields = new List<Form.GridField>();
+        foreach (var row in pageFields)
+        {
+            if (string.IsNullOrWhiteSpace(row.Name) || sharedNames.Contains(row.Name) ||
+                systemNames.Contains(row.Name, StringComparer.OrdinalIgnoreCase) ||
+                !pageTables.TryGetValue(row.PageId, out var page))
+            {
+                continue;
+            }
+
+            var column = FindCatalogName(page.Columns, row.Name);
+            if (column is not null && row.IsEncrypted != true &&
+                IsGridDataType(row.Type, characterColumns.Contains((page.Table, column))))
+            {
+                gridFields.Add(new Form.GridField(row.Name, page.PageId, QuoteName(page.Alias) + "." + QuoteName(column)));
+                if (gridFields.Count == 8)
+                {
+                    break;
+                }
+            }
+        }
+
+        Assert.NotEmpty(gridFields);
+        Assert.Equal(
+            gridFields.Select(field => field.Name),
+            definition.GetProperty("gridColumns").EnumerateArray().Select(column => column.GetString()));
+
         var fields = new List<FieldInfo>();
         foreach (var page in definition.GetProperty("pages").EnumerateArray())
         {
-            var pageId = page.GetProperty("pageId").GetInt32();
-            var table = CatalogSpelling(tables, name + pageId.ToString(CultureInfo.InvariantCulture), "Table");
-            pages.Add(new PageTable(pageId, table, Invariant($"p{pages.Count}"), catalog[table]));
-
             foreach (var field in page.GetProperty("fields").EnumerateArray())
             {
                 var validation = field.GetProperty("validation");
@@ -664,12 +871,29 @@ public sealed class NavigationAndSearchTests
             }
         }
 
-        var gridColumns = definition.GetProperty("gridColumns").EnumerateArray()
-            .Select(column => column.GetString() ?? throw new XunitException("A grid column name is null"))
-            .ToArray();
-        Assert.NotEmpty(gridColumns);
+        return new Form(formName, viewId, baseTable, pages, fields, gridFields);
 
-        return new Form(name, viewId, baseTable, pages, fields, gridColumns);
+        static string? FindCatalogName(IReadOnlyList<string> names, string name)
+        {
+            if (names.Contains(name, StringComparer.Ordinal))
+            {
+                return name;
+            }
+
+            var matches = names.Where(candidate => string.Equals(candidate, name, StringComparison.OrdinalIgnoreCase))
+                .Take(2).ToArray();
+            return matches.Length == 1 ? matches[0] : null;
+        }
+
+        static bool IsGridDataType(string type, bool characterColumn) => type switch
+        {
+            "GRID" or "IMAGE" or "MIRROR" or "GUID" or "COMMANDBUTTON" or "RELATE" or "YES/NO" or "DATE/TIME" or "TIME"
+                or "LABEL/TITLE" or "GROUP" => false,
+            _ when type.Contains("GPS", StringComparison.Ordinal) || type.Contains("GEOCODE", StringComparison.Ordinal)
+                => false,
+            "TEXT" or "PHONENUMBER" or "MULTILINE" or "NUMBER" or "DATE" or "CHECKBOX" or "OPTION" or "LEGALVALUES" => true,
+            _ => characterColumn,
+        };
     }
 
     // Every dbo table with its columns. Names are compared in C#, never in SQL, so the database collation cannot
@@ -975,11 +1199,24 @@ public sealed class NavigationAndSearchTests
         }
     }
 
-    // A list or search item's values hold exactly the grid columns, in stored casing.
-    private static void AssertGridKeys(JsonElement item, Form form) =>
-        Assert.Equal(
-            form.GridColumns.Order(StringComparer.Ordinal),
-            item.GetProperty("values").EnumerateObject().Select(member => member.Name).Order(StringComparer.Ordinal));
+    // List and search values are keyed by stored field name; JSON object member order is not significant.
+    private static void AssertGridKeys(JsonElement item, Form form)
+    {
+        var values = item.GetProperty("values");
+        var names = values.EnumerateObject().Select(member => member.Name).ToHashSet(StringComparer.Ordinal);
+        Assert.True(names.Count == values.GetPropertyCount(), "Grid values contain duplicate member names.");
+        Assert.True(names.SetEquals(form.GridColumns), "Grid values must contain exactly the grid column names in stored casing.");
+    }
+
+    private static void AssertGridValues(JsonElement item, Form form, ExpectedRow expected)
+    {
+        var values = item.GetProperty("values");
+        for (var i = 0; i < form.GridColumns.Count; i++)
+        {
+            var name = form.GridColumns[i];
+            AssertStoredValue(expected.Values[i], values.GetProperty(name), $"{form.Name} record {expected.Id}, field {name}");
+        }
+    }
 
     // The field is a writable, unpatterned text grid column that holds a value of the given length, so a saved
     // marker passes validation and reaches the records list.
@@ -1081,20 +1318,23 @@ public sealed class NavigationAndSearchTests
     // [p<index>], LEFT JOINed on GlobalRecordId as the store joins them.
     private sealed class Form
     {
+        public sealed record GridField(string Name, int PageId, string SqlColumn);
+
         public Form(
             string name,
             int viewId,
             string baseTable,
             IReadOnlyList<PageTable> pages,
             IReadOnlyList<FieldInfo> fields,
-            IReadOnlyList<string> gridColumns)
+            IReadOnlyList<GridField> gridFields)
         {
             Name = name;
             ViewId = viewId;
             BaseTable = baseTable;
             Pages = pages;
             Fields = fields;
-            GridColumns = gridColumns;
+            GridFields = gridFields;
+            GridColumns = [.. gridFields.Select(field => field.Name)];
 
             var from = new StringBuilder(QualifiedTable(baseTable)).Append(" AS [b]");
             foreach (var page in pages)
@@ -1117,6 +1357,8 @@ public sealed class NavigationAndSearchTests
         /// <summary>Every field of the definition, in page position, then tab, order.</summary>
         public IReadOnlyList<FieldInfo> Fields { get; }
 
+        public IReadOnlyList<GridField> GridFields { get; }
+
         public IReadOnlyList<string> GridColumns { get; }
 
         public string From { get; }
@@ -1134,6 +1376,12 @@ public sealed class NavigationAndSearchTests
         // The field's column on its page table, in catalog spelling, qualified by the page alias.
         public string Column(string fieldName)
         {
+            var gridField = GridFields.FirstOrDefault(field => string.Equals(field.Name, fieldName, StringComparison.Ordinal));
+            if (gridField is not null)
+            {
+                return gridField.SqlColumn;
+            }
+
             var field = Field(fieldName);
             var page = Assert.Single(Pages, candidate => candidate.PageId == field.PageId);
             var column = CatalogSpelling(page.Columns, field.Name, $"Column of {page.Table}");

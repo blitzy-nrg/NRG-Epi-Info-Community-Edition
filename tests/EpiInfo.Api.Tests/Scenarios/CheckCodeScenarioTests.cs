@@ -64,8 +64,20 @@ public sealed class CheckCodeScenarioTests : IAsyncLifetime
     /// <summary>The ids of the field-event scenarios expected to pass: every one that is not a known gap, in file order.</summary>
     public static TheoryData<string> InScope => ScenarioCatalog.FieldEventIds;
 
-    /// <summary>The ids of the field-event scenarios recorded as known gaps, bound to the theory as skipped rows.</summary>
-    public static TheoryData<string> KnownGaps => ScenarioCatalog.KnownGapIds;
+    /// <summary>Display labels for skipped rows, with both IDs in the theory's single argument.</summary>
+    public static TheoryData<string> KnownGaps
+    {
+        get
+        {
+            var rows = new TheoryData<string>();
+            foreach (var (scenarioId, gapId) in ScenarioCatalog.KnownGapIds)
+            {
+                rows.Add($"{scenarioId} ({gapId})");
+            }
+
+            return rows;
+        }
+    }
 
     private ApiHost Host => host ?? throw new InvalidOperationException("The API host has not been started");
 
@@ -93,16 +105,14 @@ public sealed class CheckCodeScenarioTests : IAsyncLifetime
     /// One field-event scenario: the event is raised on its field with every data field of the form as
     /// <c>values</c>, and each <c>expect</c> member holds for the response.
     /// </summary>
-    /// <remarks>
-    /// Both sources bind this one theory, so it always has rows: xUnit 2.9.3 reports "No data found" only when a
-    /// theory's sources yield no row at all, and it reports each skipped known-gap row by id.
-    /// </remarks>
-    /// <param name="scenarioId">The scenario id, compared ordinally.</param>
+    /// <param name="scenarioId">The scenario id, compared ordinally. Known-gap labels are never executed.</param>
     [Theory]
     [MemberData(nameof(InScope))]
+    // MemberData bindings are static. This source stays bound beside InScope even when it yields no rows.
     [MemberData(nameof(KnownGaps), Skip = KnownGapSkipReason)]
     public async Task FieldEventScenario(string scenarioId)
     {
+        Assert.False(ScenarioCatalog.KnownGaps.ContainsKey(scenarioId), $"Known gap {scenarioId} must be skipped");
         var scenario = ScenarioCatalog.Get(scenarioId);
         var label = $"Scenario {scenario.Id} ({scenario.Form} {scenario.Event}{(scenario.LegacyDefect ? ", legacy defect" : "")})";
         Assert.True(
@@ -122,12 +132,12 @@ public sealed class CheckCodeScenarioTests : IAsyncLifetime
             $"{label}: GET /api/forms gives {form} the viewId {viewId}, which metaViews does not hold for it");
 
         var definition = await ScenarioApi.GetDefinitionAsync(client, viewId, ct);
-        var dataFields = ScenarioApi.DataFields(definition);
+        var fields = ScenarioApi.Fields(definition);
+        var dataFields = fields.Where(field => field.IsData).ToList();
+        var knownFields = fields.Select(field => field.Name).ToHashSet(StringComparer.Ordinal);
         string Explain(string detail) => $"{label}: {detail}";
-        var eventField = ResolveField(ScenarioApi.Fields(definition), fieldName, Explain, "The event field", "field of the definition");
-        Assert.True(
-            eventField.IsData,
-            $"{label}: the event field {eventField.Name} is a {eventField.FieldType} field, which raises no event");
+        var eventField = ResolveField(fields, fieldName, Explain, "The event field", "field of the definition");
+        Assert.True(eventField.IsData, $"{label}: the event field {fieldName} does not support field events");
 
         // Every given key must be one data field, so the fixture is never silently narrowed to the fields that exist.
         var given = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
@@ -142,7 +152,8 @@ public sealed class CheckCodeScenarioTests : IAsyncLifetime
         var sent = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
         foreach (var field in dataFields)
         {
-            sent.Add(field.Name, given.TryGetValue(field.Name, out var value) ? value : JsonNull);
+            Assert.True(sent.TryAdd(field.Name, given.TryGetValue(field.Name, out var value) ? value : JsonNull),
+                $"{label}: data field {sent.Count + 1} repeats a name in the definition");
         }
 
         // WinForms toggles a checkbox before it raises Click. The post-click value changes what is sent, not
@@ -169,7 +180,6 @@ public sealed class CheckCodeScenarioTests : IAsyncLifetime
         }
 
         var body = new JsonObject { ["event"] = eventName, ["fieldName"] = fieldName, ["values"] = values };
-        var requestText = body.ToJsonString();
 
         JsonElement response;
         using (var content = ScenarioApi.JsonBody(body))
@@ -181,12 +191,12 @@ public sealed class CheckCodeScenarioTests : IAsyncLifetime
             }
             catch (XunitException e)
             {
-                throw new XunitException($"{label}\n  request: {requestText}\n  {e.Message}", e);
+                throw new XunitException($"{label}: {e.Message}");
             }
         }
 
-        var exchange = new Exchange(label, requestText, response.GetRawText());
-        var effects = Effects.Read(response, exchange);
+        var exchange = new Exchange(label);
+        var effects = Effects.Read(response, exchange, knownFields);
 
         foreach (var (key, expected) in scenario.Expect)
         {
@@ -245,9 +255,9 @@ public sealed class CheckCodeScenarioTests : IAsyncLifetime
             "field of the definition");
         Assert.True(
             string.Equals(button.FieldType, UnsupportedFieldType, StringComparison.Ordinal),
-            $"{FoodHistoryForm} field {button.Name} has fieldType {button.FieldType}; expected {UnsupportedFieldType}");
+            $"{FoodHistoryForm} field {CommandButtonField} must have fieldType {UnsupportedFieldType}");
         var buttonType = button.UnsupportedType
-            ?? throw new XunitException($"{FoodHistoryForm} field {button.Name} is unsupported but names no unsupportedType");
+            ?? throw new XunitException($"{FoodHistoryForm} field {CommandButtonField} is unsupported but names no unsupportedType");
 
         var listed = ListedDiagnostics(foodHistory);
         var diagnostics = ReadDiagnostics(foodHistory, FoodHistoryForm);
@@ -272,7 +282,7 @@ public sealed class CheckCodeScenarioTests : IAsyncLifetime
         Assert.True(
             warning.Message.Contains(CommandButtonField, StringComparison.Ordinal)
                 && warning.Message.Contains(buttonType, StringComparison.Ordinal),
-            $"{FoodHistoryForm}: the warning message should name {CommandButtonField} and its type {buttonType}: {listed}");
+            $"{FoodHistoryForm}: the warning message should name {CommandButtonField} and its declared type: {listed}");
     }
 
     // dialog: "text" is exactly one dialog with that message; dialog: null is no dialog at all.
@@ -465,7 +475,7 @@ public sealed class CheckCodeScenarioTests : IAsyncLifetime
     }
 
     private static string ListedDiagnostics(JsonElement definition) =>
-        definition.TryGetProperty("unsupportedCheckCode", out var entries) ? entries.GetRawText() : "(absent)";
+        ScenarioApi.Describe(definition.TryGetProperty("unsupportedCheckCode", out var entries) ? entries : default);
 
     private static string StringMember(JsonElement element, string member, string message)
     {
@@ -496,10 +506,10 @@ public sealed class CheckCodeScenarioTests : IAsyncLifetime
                 string.Equals(storedName, eventFieldName, StringComparison.Ordinal));
     }
 
-    /// <summary>The scenario label and the exchanged JSON that every assertion message of a field event quotes.</summary>
-    private sealed record Exchange(string Label, string Request, string Response)
+    /// <summary>Adds the scenario label to failure details without keeping the exchanged JSON.</summary>
+    private sealed record Exchange(string Label)
     {
-        public string Explain(string detail) => $"{Label}: {detail}\n  request: {Request}\n  response: {Response}";
+        public string Explain(string detail) => $"{Label}: {detail}";
     }
 
     /// <summary>The effects of one field-event response, read with its shape checked.</summary>
@@ -510,18 +520,23 @@ public sealed class CheckCodeScenarioTests : IAsyncLifetime
         IReadOnlyDictionary<string, JsonElement> Assigned,
         IReadOnlyList<DialogEntry> Dialogs)
     {
-        public static Effects Read(JsonElement response, Exchange exchange)
+        public static Effects Read(JsonElement response, Exchange exchange, IReadOnlySet<string> knownFields)
         {
             Assert.True(response.ValueKind == JsonValueKind.Object, exchange.Explain("the response is not an object"));
 
             var assigned = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
             foreach (var member in Member(response, "assigned", JsonValueKind.Object, exchange).EnumerateObject())
             {
+                var name = member.Name;
+                var index = assigned.Count + 1;
+                var entry = knownFields.Contains(name)
+                    ? $"assigned member {index} ({name})"
+                    : $"assigned member {index} (names no field of the form)";
                 Assert.True(
                     member.Value.ValueKind is JsonValueKind.String or JsonValueKind.Number or JsonValueKind.True
                         or JsonValueKind.False or JsonValueKind.Null,
-                    exchange.Explain($"assigned.{member.Name} is not a scalar"));
-                Assert.True(assigned.TryAdd(member.Name, member.Value), exchange.Explain($"assigned names {member.Name} twice"));
+                    exchange.Explain($"{entry} is not a scalar"));
+                Assert.True(assigned.TryAdd(name, member.Value), exchange.Explain($"{entry} repeats an earlier member"));
             }
 
             var dialogs = new List<DialogEntry>();
@@ -531,7 +546,7 @@ public sealed class CheckCodeScenarioTests : IAsyncLifetime
                     dialog.ValueKind == JsonValueKind.Object
                         && dialog.TryGetProperty("message", out var message) && message.ValueKind == JsonValueKind.String
                         && dialog.TryGetProperty("title", out var title) && title.ValueKind is JsonValueKind.String or JsonValueKind.Null,
-                    exchange.Explain($"the dialog {ScenarioApi.Describe(dialog)} is not {{message: string, title: string | null}}"));
+                    exchange.Explain($"dialog {dialogs.Count + 1} is not {{message: string, title: string | null}}"));
                 dialogs.Add(new DialogEntry(dialog.GetProperty("message").GetString()!, dialog.GetProperty("title").GetString()));
             }
 
@@ -551,7 +566,8 @@ public sealed class CheckCodeScenarioTests : IAsyncLifetime
             var names = new List<string>();
             foreach (var name in Member(response, member, JsonValueKind.Array, exchange).EnumerateArray())
             {
-                Assert.True(name.ValueKind == JsonValueKind.String, exchange.Explain($"{member} holds {ScenarioApi.Describe(name)}, not a field name"));
+                Assert.True(name.ValueKind == JsonValueKind.String,
+                    exchange.Explain($"{member} item {names.Count + 1} is {ScenarioApi.Describe(name)}, not a field name"));
                 names.Add(name.GetString()!);
             }
 
@@ -576,10 +592,10 @@ public sealed class CheckCodeScenarioScalarTests
 {
     [Theory]
     [InlineData(false, true, false, null)]
-    [InlineData(false, null, false, "SyntheticToggle should be assigned true")]
+    [InlineData(false, null, false, "SyntheticToggle should be assigned Boolean")]
     [InlineData(true, null, false, null)]
     [InlineData(true, true, false, "SyntheticToggle, the event's own field, should be in neither assigned nor cleared")]
-    [InlineData(true, null, true, "SyntheticToggle ends as null (sent true); expected true")]
+    [InlineData(true, null, true, "SyntheticToggle ends as Null (sent Boolean); expected Boolean")]
     public void OwnCheckboxUsesLiteralGivenMembership(bool isGiven, bool? assigned, bool isCleared, string? expectedMismatch)
     {
         const string fieldName = "SyntheticToggle";
@@ -642,12 +658,18 @@ public sealed class CheckCodeScenarioAssignmentTests
         using var response = await host.Client.PostAsync($"/api/forms/{form.Definition.ViewId}/checkcode/field-event", content);
 
         var root = await ScenarioApi.ReadJsonAsync(response, HttpStatusCode.OK, ScenarioApi.JsonMediaType, CancellationToken.None);
-        var assignment = Assert.Single(root.GetProperty("assigned").EnumerateObject());
-        Assert.Equal(target, assignment.Name);
-        Assert.Equal(SourceValue, assignment.Value.GetInt32());
-        Assert.Equal(dependent, Assert.Single(root.GetProperty("enabled").EnumerateArray()).GetString());
-        Assert.Empty(root.GetProperty("disabled").EnumerateArray());
-        Assert.Empty(root.GetProperty("cleared").EnumerateArray());
+        var assignments = root.GetProperty("assigned").EnumerateObject();
+        Assert.True(assignments.MoveNext() && assignments.Current.NameEquals(target),
+            $"The first assignment must name {target}.");
+        Assert.True(assignments.Current.Value.ValueKind == JsonValueKind.Number
+            && assignments.Current.Value.TryGetInt32(out var assignedValue) && assignedValue == SourceValue,
+            $"The assignment to {target} must preserve the supplied number.");
+        Assert.False(assignments.MoveNext(), "There must be exactly one assignment.");
+        var enabled = root.GetProperty("enabled").EnumerateArray();
+        Assert.True(enabled.MoveNext() && enabled.Current.ValueEquals(dependent) && !enabled.MoveNext(),
+            $"The only enabled field must be {dependent}.");
+        Assert.True(root.GetProperty("disabled").GetArrayLength() == 0, "There must be no disabled fields.");
+        Assert.True(root.GetProperty("cleared").GetArrayLength() == 0, "There must be no cleared fields.");
         FieldEventContractTests.AssertAssignmentRejection(root, host.Logs, form.Definition.Name, target, 4, RejectedOperand);
     }
 }

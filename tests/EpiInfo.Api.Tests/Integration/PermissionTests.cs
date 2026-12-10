@@ -5,11 +5,15 @@ using System.Text.Json;
 using Dapper;
 using EpiInfo.Api.Tests.Infrastructure;
 using EpiInfo.Data;
+using EpiInfo.Data.Metadata;
 using EpiInfo.Data.Permissions;
+using EpiInfo.Data.Sql;
+using EpiInfo.Domain.Metadata;
 using EpiInfo.Domain.Permissions;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.DependencyInjection;
 using Xunit;
+using Xunit.Abstractions;
 
 namespace EpiInfo.Api.Tests.Integration;
 
@@ -19,33 +23,37 @@ namespace EpiInfo.Api.Tests.Integration;
 /// </summary>
 /// <remarks>
 /// <para>
-/// Denied writes are proved through a fake in <c>Contract/PermissionContractTests.cs</c>. Here nothing grants or
-/// revokes a permission and no login is created, because a permission change on the database is outside the work,
-/// so the only state observed is the configured login's own.
+/// The reader's statements run against SQL Server and are checked against the catalog and separate INSERT and UPDATE
+/// queries. In-memory schemas exercise a missing table and an unresolved page without changing database metadata.
+/// </para>
+/// <para>
+/// Denied API writes are proved through a fake in <c>Contract/PermissionContractTests.cs</c>. The seed does not
+/// provision a restricted login, and these tests neither provision logins nor change grants.
 /// </para>
 /// <para>
 /// The only record written is the test's own <c>it-</c> record; no seeded row is touched. Every value is bound as a
-/// parameter, and every table and column name comes from the metadata tables and the catalog.
+/// parameter, and the identifiers in the write test's SQL come from the metadata tables and the catalog.
 /// </para>
 /// </remarks>
 [Collection(IntegrationCollection.Name)]
 [Trait("Category", "Integration")]
-public sealed class PermissionTests(IntegrationFixture fixture)
+public sealed class PermissionTests(IntegrationFixture fixture, ITestOutputHelper output)
 {
     private const string WrittenForm = "CaseReport";
     private const string MarkerField = "LastName";
     private const string JsonMediaType = "application/json";
 
-    private const string PermissionSql =
-        "SELECT HAS_PERMS_BY_NAME(@object, 'OBJECT', 'INSERT') AS [CanInsert], " +
-        "HAS_PERMS_BY_NAME(@object, 'OBJECT', 'UPDATE') AS [CanUpdate]";
+    private const string PermissionSql = "SELECT HAS_PERMS_BY_NAME(@object, 'OBJECT', @permission)";
+    private const int MissingPageId = int.MaxValue;
 
-    // HAS_PERMS_BY_NAME answers 1 for granted, 0 for denied and NULL for a securable the login cannot see.
+    // Only a result of 1 from HAS_PERMS_BY_NAME grants permission; 0 and NULL both deny.
     private const int Granted = 1;
 
     private static readonly TimeSpan TestTimeout = TimeSpan.FromMinutes(2);
+    private static readonly string MissingPageTable = PageTableName(WrittenForm, MissingPageId);
 
     private readonly IntegrationFixture _fixture = fixture ?? throw new ArgumentNullException(nameof(fixture));
+    private readonly ITestOutputHelper _output = output ?? throw new ArgumentNullException(nameof(output));
 
     /// <summary>
     /// <c>GET /api/forms/{viewId}</c> carries boolean <c>canInsert</c> and <c>canUpdate</c> beside the definition's
@@ -98,6 +106,148 @@ public sealed class PermissionTests(IntegrationFixture fixture)
     }
 
     /// <summary>
+    /// The live statement returns one ordinal per catalog data table, with the same INSERT and UPDATE results as
+    /// separately querying each operation on each table.
+    /// </summary>
+    /// <param name="formName">The <c>metaViews.Name</c> of a seeded form.</param>
+    [Theory]
+    [InlineData("CaseReport")]
+    [InlineData("FoodHistory")]
+    public async Task PermissionStatementsCheckEveryDataTableOnSqlServer(string formName)
+    {
+        using var timeout = new CancellationTokenSource(TestTimeout);
+        var ct = timeout.Token;
+        var viewId = _fixture.ViewIds[formName];
+
+        await using var connection = await _fixture.Database.OpenAsync(ct);
+        var tables = await ReadFormTablesAsync(connection, formName, viewId, ct);
+        var expectedTables = tables.All.ToArray();
+
+        var runner = new SqlCommandRunner(connection, transaction: null, new DataStoreOptions(), ct);
+        var loaded = await MetadataReader.LoadStructureAsync(runner, viewId);
+        var statement = Assert.Single(PermissionReader.BuildStatements(loaded.Schema));
+        var results = await runner.QueryAsync<PermissionReader.PermissionRow>(statement.Sql, statement.Parameters);
+        var rows = results.OrderBy(row => row.Ordinal).ToArray();
+
+        Assert.Equal(Enumerable.Range(0, expectedTables.Length), rows.Select(row => row.Ordinal));
+        Assert.Equal(expectedTables.Length, statement.TableCount);
+        Assert.Equal(expectedTables.Length, statement.Parameters.Entries.Count);
+        Assert.False(statement.ChecksCatalog);
+
+        foreach (var row in rows)
+        {
+            var table = expectedTables[row.Ordinal];
+            var name = "object" + row.Ordinal.ToString(CultureInfo.InvariantCulture);
+            var binding = Assert.Single(statement.Parameters.Entries, entry => entry.Name == name);
+            Assert.Equal(QuoteTable(table), binding.Value);
+            Assert.Equal(await ReadTablePermissionAsync(connection, table, "INSERT", ct), row.CanInsert);
+            Assert.Equal(await ReadTablePermissionAsync(connection, table, "UPDATE", ct), row.CanUpdate);
+            Assert.Null(row.CatalogComplete);
+
+            // With all grants, swapped SQL bindings would return the same permissions. Supply a NULL securable
+            // for this binding only and require SQL Server to return NULL at exactly the corresponding ordinal.
+            var probeParameters = new DbParameters();
+            foreach (var entry in statement.Parameters.Entries)
+            {
+                probeParameters.Add(entry.Name, entry.Name == name ? null : entry.Value, entry.DbType, entry.Size);
+            }
+
+            var probed = await runner.QueryAsync<PermissionReader.PermissionRow>(statement.Sql, probeParameters);
+            var expected = rows.Select(result => result.Ordinal == row.Ordinal
+                ? result with { CanInsert = null, CanUpdate = null }
+                : result);
+            Assert.Equal(expected, probed.OrderBy(result => result.Ordinal));
+            Assert.Equal(new FormPermissions(false, false),
+                PermissionReader.Aggregate(statement.TableCount, statement.ChecksCatalog, probed));
+        }
+
+        _output.WriteLine($"{formName}: verified live permission rows for {rows.Length} data tables.");
+    }
+
+    /// <summary>
+    /// A named but absent table denies both operations. An unresolved page exercises the live catalog check
+    /// instead; the base table grants suffice only if the catalog is complete.
+    /// </summary>
+    /// <param name="resolvePage">Whether to supply an in-memory catalog entry for the absent table.</param>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task PermissionStatementsHandleMissingPagesOnSqlServer(bool resolvePage)
+    {
+        using var timeout = new CancellationTokenSource(TestTimeout);
+        var ct = timeout.Token;
+        var viewId = _fixture.ViewIds[WrittenForm];
+
+        await using var connection = await _fixture.Database.OpenAsync(ct);
+        Assert.Null(await connection.ExecuteScalarAsync<int?>(new CommandDefinition(
+            "SELECT OBJECT_ID(@object)", new { @object = QuoteTable(MissingPageTable) }, cancellationToken: ct)));
+
+        var runner = new SqlCommandRunner(connection, transaction: null, new DataStoreOptions(), ct);
+        var catalog = await PhysicalSchema.ReadCatalogAsync(runner);
+        var raw = new RawFormMetadata(new RawView(viewId, WrittenForm), [new RawPage(MissingPageId, "Missing page", 0)], []);
+        var otherFormRows = await connection.QueryAsync<(int ViewId, string Name, int? PageId)>(new CommandDefinition(
+            """
+            SELECT v.[ViewId], v.[Name], p.[PageId]
+            FROM [dbo].[metaViews] AS v
+            LEFT JOIN [dbo].[metaPages] AS p ON p.[ViewId] = v.[ViewId]
+            WHERE v.[ViewId] <> @viewId
+            """,
+            new { viewId },
+            cancellationToken: ct));
+        var otherForms = otherFormRows.GroupBy(row => (row.ViewId, row.Name))
+            .Select(group => new FormTableNames(
+                group.Key.ViewId,
+                group.Key.Name,
+                group.Where(row => row.PageId.HasValue).Select(row => row.PageId.GetValueOrDefault()).ToArray()))
+            .ToArray();
+        var resolution = PhysicalSchema.Resolve(
+            resolvePage ? [.. catalog, new CatalogRow(MissingPageTable, "GlobalRecordId", "nvarchar", 510)] : catalog,
+            raw,
+            otherForms);
+        var schema = FormSchema.Create(FormDefinitionBuilder.Build(resolution.Raw).Definition, resolution);
+        var statement = Assert.Single(PermissionReader.BuildStatements(schema));
+        var rows = await runner.QueryAsync<PermissionReader.PermissionRow>(statement.Sql, statement.Parameters);
+
+        Assert.Equal(resolvePage ? 2 : 1, statement.TableCount);
+        Assert.Equal(!resolvePage, statement.ChecksCatalog);
+        Assert.Equal(2, rows.Count);
+        var baseRow = Assert.Single(rows, row => row.Ordinal == 0);
+        Assert.Equal(Granted, baseRow.CanInsert);
+        Assert.Equal(Granted, baseRow.CanUpdate);
+        Assert.Null(baseRow.CatalogComplete);
+
+        var pageCheck = Assert.Single(rows, row => row.Ordinal != 0);
+        var actual = PermissionReader.Aggregate(statement.TableCount, statement.ChecksCatalog, rows);
+        if (resolvePage)
+        {
+            Assert.Equal(1, pageCheck.Ordinal);
+            Assert.Null(pageCheck.CatalogComplete);
+            Assert.Equal(await ReadTablePermissionAsync(connection, MissingPageTable, "INSERT", ct), pageCheck.CanInsert);
+            Assert.Equal(await ReadTablePermissionAsync(connection, MissingPageTable, "UPDATE", ct), pageCheck.CanUpdate);
+            Assert.True(pageCheck.CanInsert is 0 or null);
+            Assert.True(pageCheck.CanUpdate is 0 or null);
+            Assert.Equal(new FormPermissions(false, false), actual);
+            var insert = pageCheck.CanInsert?.ToString(CultureInfo.InvariantCulture) ?? "NULL";
+            var update = pageCheck.CanUpdate?.ToString(CultureInfo.InvariantCulture) ?? "NULL";
+            _output.WriteLine($"Absent table: CanInsert={insert}, CanUpdate={update}; both aggregate flags are false.");
+        }
+        else
+        {
+            Assert.Null(pageCheck.CanInsert);
+            Assert.Null(pageCheck.CanUpdate);
+            var (isSysadmin, principalId) = await connection.QuerySingleAsync<(int? IsSysadmin, int PrincipalId)>(
+                new CommandDefinition("SELECT IS_SRVROLEMEMBER(N'sysadmin'), DATABASE_PRINCIPAL_ID()",
+                    cancellationToken: ct));
+            var catalogComplete = isSysadmin == 1 || principalId == 1;
+            Assert.Equal(-1, pageCheck.Ordinal);
+            Assert.Equal(catalogComplete ? 1 : 0, pageCheck.CatalogComplete);
+            Assert.Equal(new FormPermissions(catalogComplete, catalogComplete), actual);
+            _output.WriteLine($"Unresolved page: CatalogComplete={pageCheck.CatalogComplete}; " +
+                $"aggregate CanInsert={actual.CanInsert}, CanUpdate={actual.CanUpdate}.");
+        }
+    }
+
+    /// <summary>
     /// The configured login creates, updates and soft-deletes its own CaseReport record through the API, with no
     /// 403 on any call, and each write reaches the database.
     /// </summary>
@@ -143,13 +293,18 @@ public sealed class PermissionTests(IntegrationFixture fixture)
         var rows = new List<TablePermission>();
         foreach (var table in tables.All)
         {
-            var (canInsert, canUpdate) = await connection.QuerySingleAsync<(int? CanInsert, int? CanUpdate)>(
-                new CommandDefinition(PermissionSql, new { @object = QuoteTable(table) }, cancellationToken: ct));
+            var canInsert = await ReadTablePermissionAsync(connection, table, "INSERT", ct);
+            var canUpdate = await ReadTablePermissionAsync(connection, table, "UPDATE", ct);
             rows.Add(new TablePermission(table, canInsert == Granted, canUpdate == Granted));
         }
 
         return new PermissionOracle(tables.PageTables, rows);
     }
+
+    private static Task<int?> ReadTablePermissionAsync(
+        SqlConnection connection, string table, string permission, CancellationToken ct) =>
+        connection.QuerySingleAsync<int?>(new CommandDefinition(
+            PermissionSql, new { @object = QuoteTable(table), permission }, cancellationToken: ct));
 
     private static async Task<FormTables> ReadFormTablesAsync(
         SqlConnection connection, string formName, int viewId, CancellationToken ct)

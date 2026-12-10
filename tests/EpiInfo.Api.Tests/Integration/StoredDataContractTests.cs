@@ -6,6 +6,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Dapper;
+using EpiInfo.Api.Errors;
 using EpiInfo.Api.Tests.Infrastructure;
 using EpiInfo.Data;
 using EpiInfo.Data.Sql;
@@ -15,6 +16,7 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Logging;
 using Xunit;
 using Xunit.Abstractions;
+using Xunit.Sdk;
 
 namespace EpiInfo.Api.Tests.Integration;
 
@@ -137,8 +139,9 @@ public sealed class StoredDataContractTests
             using var record = await ReadJsonAsync(created, HttpStatusCode.Created, "POST", ct);
             var root = record.RootElement;
             id = root.GetProperty("globalRecordId").GetString() ?? string.Empty;
-            Assert.Matches(GlobalRecordIdPattern, id);
-            Assert.Equal($"/api/forms/{viewId}/records/{id}", created.Headers.Location?.OriginalString);
+            Assert.True(Regex.IsMatch(id, GlobalRecordIdPattern), "The created record id must have the expected GUID format.");
+            Assert.True(string.Equals($"/api/forms/{viewId}/records/{id}", created.Headers.Location?.OriginalString, StringComparison.Ordinal),
+                "The create Location must point to the newly created record.");
             Assert.Equal(1, root.GetProperty("recStatus").GetInt32());
             uniqueKey = root.GetProperty("uniqueKey").GetInt32();
             AssertResponseValues(root, supplied, updated: false);
@@ -197,7 +200,8 @@ public sealed class StoredDataContractTests
         using (put)
         {
             using var record = await ReadJsonAsync(put, HttpStatusCode.OK, "PUT", ct);
-            Assert.Equal(id, record.RootElement.GetProperty("globalRecordId").GetString());
+            Assert.True(record.RootElement.GetProperty("globalRecordId").ValueEquals(id),
+                "The update must return the updated record id.");
             Assert.Equal(1, record.RootElement.GetProperty("recStatus").GetInt32());
             AssertResponseValues(record.RootElement, supplied, updated: true);
         }
@@ -248,7 +252,8 @@ public sealed class StoredDataContractTests
         // A deleted record is still readable by id, with its stored values.
         using (var read = await GetJsonAsync(host.Client, $"/api/forms/{viewId}/records/{id}", HttpStatusCode.OK, "GET deleted", ct))
         {
-            Assert.Equal(id, read.RootElement.GetProperty("globalRecordId").GetString());
+            Assert.True(read.RootElement.GetProperty("globalRecordId").ValueEquals(id),
+                "The read must return the deleted record id.");
             Assert.Equal(0, read.RootElement.GetProperty("recStatus").GetInt32());
             AssertResponseValues(read.RootElement, supplied, updated: true);
         }
@@ -327,9 +332,11 @@ public sealed class StoredDataContractTests
     private static async Task<int> ResolveViewIdAsync(HttpClient client, string form, CancellationToken ct)
     {
         using var forms = await GetJsonAsync(client, "/api/forms", HttpStatusCode.OK, "GET forms", ct);
-        var summary = Assert.Single(forms.RootElement.EnumerateArray(),
-            item => string.Equals(item.GetProperty("name").GetString(), form, StringComparison.Ordinal));
-        return summary.GetProperty("viewId").GetInt32();
+        var summaries = forms.RootElement.EnumerateArray()
+            .Where(item => item.GetProperty("name").ValueEquals(form))
+            .ToArray();
+        Assert.True(summaries.Length == 1, $"GET /api/forms must return exactly one summary for {form}.");
+        return summaries[0].GetProperty("viewId").GetInt32();
     }
 
     private static async Task<JsonDocument> GetJsonAsync(
@@ -339,23 +346,67 @@ public sealed class StoredDataContractTests
         return await ReadJsonAsync(response, expected, step, ct);
     }
 
-    // The body is part of the failure message: a problem body names the failing check and never carries a secret.
+    // Do not assume that the response body is redacted when a contract check fails.
     private static async Task<JsonDocument> ReadJsonAsync(
         HttpResponseMessage response, HttpStatusCode expected, string step, CancellationToken ct)
     {
-        var body = await response.Content.ReadAsStringAsync(ct);
-        Assert.True(response.StatusCode == expected,
-            $"{step}: expected {(int)expected}, got {(int)response.StatusCode} {body}");
-        Assert.Equal("application/json", response.Content.Headers.ContentType?.MediaType);
-        return JsonDocument.Parse(body);
+        const string jsonMediaType = "application/json";
+        var diagnostic = ResponseDiagnostic(response, expected, jsonMediaType, step);
+        var mediaType = response.Content.Headers.ContentType?.MediaType;
+        if (response.StatusCode != expected || !string.Equals(mediaType, jsonMediaType, StringComparison.Ordinal))
+        {
+            throw new XunitException(diagnostic + await ProblemCodeSuffixAsync(response.Content, ct));
+        }
+
+        try
+        {
+            return JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+        }
+        catch (Exception e) when (e is JsonException or InvalidOperationException)
+        {
+            throw new XunitException($"{diagnostic}; response body could not be read as JSON");
+        }
     }
 
     private static async Task AssertNoContentAsync(HttpResponseMessage response, string step, CancellationToken ct)
     {
+        var diagnostic = ResponseDiagnostic(response, HttpStatusCode.NoContent, "no content", step);
+        if (response.StatusCode != HttpStatusCode.NoContent)
+        {
+            throw new XunitException(diagnostic + await ProblemCodeSuffixAsync(response.Content, ct));
+        }
+
         var body = await response.Content.ReadAsByteArrayAsync(ct);
-        Assert.True(response.StatusCode == HttpStatusCode.NoContent,
-            $"{step}: expected 204, got {(int)response.StatusCode} {Encoding.UTF8.GetString(body)}");
-        Assert.Empty(body);
+        Assert.True(body is [], $"{diagnostic}; response must have an empty body");
+    }
+
+    private static string ResponseDiagnostic(HttpResponseMessage response, HttpStatusCode expected, string expectedMediaType, string step)
+    {
+        var mediaType = response.Content.Headers.ContentType?.MediaType;
+        return $"{step} ({ApiHost.DescribeRequest(response.RequestMessage)}) answered {(int)response.StatusCode} "
+            + $"({ApiHost.DescribeMediaType(mediaType)}), expected {(int)expected} ({expectedMediaType})";
+    }
+
+    private static async Task<string> ProblemCodeSuffixAsync(HttpContent content, CancellationToken ct)
+    {
+        if (!string.Equals(content.Headers.ContentType?.MediaType, "application/problem+json", StringComparison.OrdinalIgnoreCase))
+        {
+            return string.Empty;
+        }
+
+        try
+        {
+            using var document = JsonDocument.Parse(await content.ReadAsStringAsync(ct));
+            var root = document.RootElement;
+            return root.ValueKind == JsonValueKind.Object && root.TryGetProperty("code", out var member)
+                && member.ValueKind == JsonValueKind.String && member.GetString() is { } code && ProblemCodes.IsKnown(code)
+                ? $"; problem code: {code}"
+                : string.Empty;
+        }
+        catch (Exception e) when (e is JsonException or InvalidOperationException)
+        {
+            return string.Empty;
+        }
     }
 
     /// <summary>
@@ -394,15 +445,16 @@ public sealed class StoredDataContractTests
             {
                 case DateOnly date:
                     Assert.Equal(JsonValueKind.String, element.ValueKind);
-                    Assert.Equal(date.ToString(DateFormat, CultureInfo.InvariantCulture), element.GetString());
+                    Assert.True(element.ValueEquals(date.ToString(DateFormat, CultureInfo.InvariantCulture)),
+                        $"The response date for {value.Column} must match the supplied date.");
                     break;
                 case string text:
                     Assert.Equal(JsonValueKind.String, element.ValueKind);
-                    Assert.Equal(text, element.GetString());
+                    Assert.True(element.ValueEquals(text), $"The response text for {value.Column} must match the supplied text.");
                     break;
                 case double number:
                     Assert.Equal(JsonValueKind.Number, element.ValueKind);
-                    Assert.Equal(number, element.GetDouble());
+                    Assert.True(number.Equals(element.GetDouble()), $"The response number for {value.Column} must match the supplied number.");
                     break;
                 case bool flag:
                     Assert.Equal(flag ? JsonValueKind.True : JsonValueKind.False, element.ValueKind);
@@ -485,9 +537,10 @@ public sealed class StoredDataContractTests
                 entry.State.GetValueOrDefault(nameof(WriteAudit.GlobalRecordId)), id, StringComparison.Ordinal))
             .ToArray();
 
-        Assert.Equal(
-            new string?[] { WriteAudit.Create, WriteAudit.Update, WriteAudit.Delete, WriteAudit.DeleteUnchanged },
-            entries.Select(entry => entry.State.GetValueOrDefault(nameof(WriteAudit.Operation))).ToArray());
+        Assert.True(
+            new string?[] { WriteAudit.Create, WriteAudit.Update, WriteAudit.Delete, WriteAudit.DeleteUnchanged }
+                .SequenceEqual(entries.Select(entry => entry.State.GetValueOrDefault(nameof(WriteAudit.Operation))), StringComparer.Ordinal),
+            $"Expected create, update, delete, delete-unchanged audit operations in order; found {entries.Length} entries.");
 
         // Only the text forms of the supplied values are searched: number and checkbox values render as digits and
         // words that the form id and the record id may legitimately contain.
@@ -501,18 +554,20 @@ public sealed class StoredDataContractTests
         foreach (var entry in entries)
         {
             Assert.Equal(LogLevel.Information, entry.Level);
-            Assert.Equal(viewId.ToString(CultureInfo.InvariantCulture),
-                entry.State.GetValueOrDefault(nameof(WriteAudit.ViewId)));
+            Assert.True(string.Equals(viewId.ToString(CultureInfo.InvariantCulture),
+                entry.State.GetValueOrDefault(nameof(WriteAudit.ViewId)), StringComparison.Ordinal),
+                "An audit entry has the wrong view id.");
             foreach (var text in forbidden)
             {
-                Assert.DoesNotContain(text, entry.Message, StringComparison.Ordinal);
-                Assert.All(entry.State.Values.OfType<string>(),
-                    state => Assert.DoesNotContain(text, state, StringComparison.Ordinal));
+                Assert.False(entry.Message.Contains(text, StringComparison.Ordinal),
+                    "An audit message exposes forbidden text.");
+                Assert.False(entry.State.Values.OfType<string>().Any(state => state.Contains(text, StringComparison.Ordinal)),
+                    "An audit state value exposes forbidden text.");
             }
         }
 
         // No entry of any category holds the record's values.
-        Assert.DoesNotContain(marker, logs.AllText(), StringComparison.Ordinal);
+        Assert.False(logs.AllText().Contains(marker, StringComparison.Ordinal), "Captured logs expose the record marker.");
     }
 
     // The base table is metaViews.Name and each page table metaViews.Name + PageId, in Position, then PageId, order,

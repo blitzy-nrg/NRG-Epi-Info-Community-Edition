@@ -5,9 +5,11 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Dapper;
+using EpiInfo.Api.Errors;
 using EpiInfo.Api.Tests.Infrastructure;
 using Microsoft.Data.SqlClient;
 using Xunit;
+using Xunit.Sdk;
 
 namespace EpiInfo.Api.Tests.Integration;
 
@@ -117,42 +119,42 @@ public sealed class ValidationIntegrationTests(IntegrationFixture fixture)
         var foodHistory = await OpenFormAsync(host, FoodHistory, ct);
 
         var zip = caseReport.Field("Zip");
-        Assert.Equal("text", zip.FieldType);
+        Assert.True(zip.FieldType == "text", "Zip must be a text field.");
         Assert.Equal(5, zip.MaxLength);
 
         var phone = caseReport.Field("PhoneNumber");
-        Assert.Equal("text", phone.FieldType);
-        Assert.Equal("###-###-####", phone.Pattern);
+        Assert.True(phone.FieldType == "text", "PhoneNumber must be a text field.");
+        Assert.True(phone.Pattern == "###-###-####", "PhoneNumber must use the expected phone pattern.");
         Assert.Equal(20, phone.MaxLength);
 
         var age = caseReport.Field("Age");
-        Assert.Equal("number", age.FieldType);
+        Assert.True(age.FieldType == "number", "Age must be a number field.");
         AssertNumberBounds(age, 0, 120);
-        Assert.Equal("###", age.Pattern);
+        Assert.True(age.Pattern == "###", "Age must use a three-digit pattern.");
 
         var feverTemp = foodHistory.Field("FeverTemp");
-        Assert.Equal("number", feverTemp.FieldType);
+        Assert.True(feverTemp.FieldType == "number", "FeverTemp must be a number field.");
         AssertNumberBounds(feverTemp, 80, 110);
-        Assert.Equal("###.#", feverTemp.Pattern);
+        Assert.True(feverTemp.Pattern == "###.#", "FeverTemp must use a three-digit pattern with one decimal place.");
 
         var interview = foodHistory.Field("DateofInterview");
-        Assert.Equal("date", interview.FieldType);
-        Assert.Equal("2011-01-15", interview.Lower.GetString());
-        Assert.Equal("2012-12-31", interview.Upper.GetString());
-        Assert.Equal("MM-DD-YYYY", interview.Pattern);
+        Assert.True(interview.FieldType == "date", "DateofInterview must be a date field.");
+        Assert.True(interview.Lower.ValueEquals("2011-01-15"), "DateofInterview must have the expected lower bound.");
+        Assert.True(interview.Upper.ValueEquals("2012-12-31"), "DateofInterview must have the expected upper bound.");
+        Assert.True(interview.Pattern == "MM-DD-YYYY", "DateofInterview must use the expected date pattern.");
 
         var stateId = caseReport.Field(ReadOnlyField);
-        Assert.Equal("text", stateId.FieldType);
+        Assert.True(stateId.FieldType == "text", $"{ReadOnlyField} must be a text field.");
         Assert.True(stateId.ReadOnly, $"{stateId.Name} must be read-only");
 
         // The marker and its edited form, it-<32 hex digits>-ro, must fit the marker field of both forms.
         foreach (var form in new[] { caseReport, foodHistory })
         {
             var marker = form.Field(MarkerField);
-            Assert.Equal("text", marker.FieldType);
-            Assert.False(marker.ReadOnly, $"{marker.Name} must be writable");
-            Assert.True(marker.MaxLength is null or >= 38, $"{marker.Name} cannot hold the marker");
-            Assert.Null(marker.Pattern);
+            Assert.True(marker.FieldType == "text", $"{MarkerField} must be a text field.");
+            Assert.False(marker.ReadOnly, $"{MarkerField} must be writable");
+            Assert.True(marker.MaxLength is null or >= 38, $"{MarkerField} cannot hold the marker");
+            Assert.True(marker.Pattern is null, $"{MarkerField} must have no pattern.");
         }
     }
 
@@ -171,7 +173,8 @@ public sealed class ValidationIntegrationTests(IntegrationFixture fixture)
         var field = form.Field(fieldName);
 
         // The definition and the templates give the contract's literal text.
-        Assert.Equal(expected, checks.Select(check => MessageFor(field, check)));
+        Assert.True(expected.SequenceEqual(checks.Select(check => MessageFor(field, check)), StringComparer.Ordinal),
+            $"The definition and templates must produce the expected validation messages for {fieldName}.");
 
         // Each length case is the smallest violation, one character over the effective maximum.
         if (checks.Contains(ExpectedCheck.Length))
@@ -203,7 +206,8 @@ public sealed class ValidationIntegrationTests(IntegrationFixture fixture)
         var problem = await ReadProblemAsync(response, HttpStatusCode.BadRequest, ct);
 
         Assert.Equal(before, await CountBaseRowsAsync(form, ct));
-        Assert.Equal(EmptyRecordCode, problem.Body.GetProperty("code").GetString());
+        Assert.True(problem.Body.GetProperty("code").ValueEquals(EmptyRecordCode),
+            "The problem code must be empty_record.");
         Assert.False(problem.Body.TryGetProperty("errors", out _), "empty_record must carry no errors member");
     }
 
@@ -241,8 +245,8 @@ public sealed class ValidationIntegrationTests(IntegrationFixture fixture)
     }
 
     /// <summary>
-    /// A PUT supplying a read-only field beside a writable one succeeds: the writable value is stored, and the
-    /// read-only column keeps its NULL in the database and in the response.
+    /// A PUT supplying a read-only field beside a writable one succeeds: the writable value changes, and the
+    /// read-only column keeps its preexisting non-null value in both the database and the response.
     /// </summary>
     [Fact]
     public async Task ReadOnlyValueOnPutIsDroppedAndTheRestIsSaved()
@@ -253,23 +257,50 @@ public sealed class ValidationIntegrationTests(IntegrationFixture fixture)
         var markerField = form.Field(MarkerField);
         var readOnly = form.Field(ReadOnlyField);
         Assert.True(readOnly.ReadOnly, $"{readOnly.Name} must be read-only");
+        var pageTable = form.TableOf(readOnly);
+        Assert.Equal(form.TableOf(markerField), pageTable);
         var marker = NewMarker();
 
+        // A marker written by POST does not establish ownership of a row that already existed.
+        var baseIdsBefore = await ReadGlobalRecordIdsAsync(form.BaseTable, ct);
+        var pageIdsBefore = await ReadGlobalRecordIdsAsync(pageTable, ct);
         var id = GlobalRecordIdOf(await CreateAsync(host, form, [(markerField.Name, JsonText(marker))], ct));
-        Assert.Null(await ReadTextColumnAsync(form, readOnly, id, ct));
+
+        Assert.False(baseIdsBefore.Contains(id, StringComparer.OrdinalIgnoreCase),
+            "POST returned a GlobalRecordId that already existed in the base table.");
+        Assert.False(pageIdsBefore.Contains(id, StringComparer.OrdinalIgnoreCase),
+            "POST returned a GlobalRecordId that already existed in the target page table.");
+        var baseIdsAfter = await ReadGlobalRecordIdsAsync(form.BaseTable, ct);
+        Assert.Equal(baseIdsBefore.Count + 1, baseIdsAfter.Count);
+        Assert.True(baseIdsAfter.Count(baseId => string.Equals(baseId, id, StringComparison.Ordinal)) == 1,
+            "POST must create exactly one base row for the returned GlobalRecordId.");
+        var markedIds = await ReadGlobalRecordIdsAsync(pageTable, ct, marker: (markerField.Name, marker));
+        Assert.True(markedIds is [var markedId] && string.Equals(markedId, id, StringComparison.Ordinal),
+            "Exactly one page row must carry the marker, at the returned GlobalRecordId.");
+        Assert.True(string.Equals(marker, await ReadTextColumnAsync(form, markerField, id, ct), StringComparison.Ordinal),
+            "POST did not store the exact marker in the new page row.");
+
+        var sentinel = $"it-ro-{Guid.NewGuid():N}";
+        await SetTextColumnAsync(form, readOnly, id, sentinel, ct);
+        Assert.True(string.Equals(sentinel, await ReadTextColumnAsync(form, readOnly, id, ct), StringComparison.Ordinal),
+            "The read-only sentinel was not stored before PUT.");
 
         var edited = marker + "-ro";
         using var response = await host.Client.PutAsync(
             form.RecordPath(id),
-            SaveBody([(readOnly.Name, JsonText("it-ro")), (markerField.Name, JsonText(edited))]),
+            SaveBody([(readOnly.Name, JsonText("it-ro-overwrite")), (markerField.Name, JsonText(edited))]),
             ct);
         var record = await ReadJsonAsync(response, HttpStatusCode.OK, ct);
 
         var values = record.GetProperty("values");
-        Assert.Equal(JsonValueKind.Null, values.GetProperty(readOnly.Name).ValueKind);
-        Assert.Equal(edited, values.GetProperty(markerField.Name).GetString());
-        Assert.Equal(edited, await ReadTextColumnAsync(form, markerField, id, ct));
-        Assert.Null(await ReadTextColumnAsync(form, readOnly, id, ct));
+        Assert.True(string.Equals(sentinel, values.GetProperty(readOnly.Name).GetString(), StringComparison.Ordinal),
+            "The PUT response did not preserve the read-only value.");
+        Assert.True(string.Equals(edited, values.GetProperty(markerField.Name).GetString(), StringComparison.Ordinal),
+            "The PUT response did not show the writable change.");
+        Assert.True(string.Equals(edited, await ReadTextColumnAsync(form, markerField, id, ct), StringComparison.Ordinal),
+            "PUT did not store the writable change.");
+        Assert.True(string.Equals(sentinel, await ReadTextColumnAsync(form, readOnly, id, ct), StringComparison.Ordinal),
+            "PUT did not preserve the stored read-only value.");
     }
 
     /// <summary>
@@ -293,7 +324,8 @@ public sealed class ValidationIntegrationTests(IntegrationFixture fixture)
 
         var values = created.GetProperty("values");
         Assert.Equal(JsonValueKind.Null, values.GetProperty(readOnly.Name).ValueKind);
-        Assert.Equal(marker, values.GetProperty(markerField.Name).GetString());
+        Assert.True(values.GetProperty(markerField.Name).ValueEquals(marker),
+            "The create response must return the submitted writable value.");
         Assert.Equal(marker, await ReadTextColumnAsync(form, markerField, id, ct));
         Assert.Null(await ReadTextColumnAsync(form, readOnly, id, ct));
     }
@@ -310,10 +342,11 @@ public sealed class ValidationIntegrationTests(IntegrationFixture fixture)
     {
         using var listResponse = await host.Client.GetAsync("api/forms", ct);
         var forms = await ReadJsonAsync(listResponse, HttpStatusCode.OK, ct);
-        var summary = Assert.Single(
-            forms.EnumerateArray(),
-            item => string.Equals(item.GetProperty("name").GetString(), formName, StringComparison.Ordinal));
-        var viewId = summary.GetProperty("viewId").GetInt32();
+        var summaries = forms.EnumerateArray()
+            .Where(item => item.GetProperty("name").ValueEquals(formName))
+            .ToArray();
+        Assert.True(summaries.Length == 1, $"GET /api/forms must return exactly one summary for {formName}.");
+        var viewId = summaries[0].GetProperty("viewId").GetInt32();
         Assert.Equal(_fixture.ViewIds[formName], viewId);
 
         using var definitionResponse = await host.Client.GetAsync(
@@ -329,7 +362,8 @@ public sealed class ValidationIntegrationTests(IntegrationFixture fixture)
             foreach (var field in page.GetProperty("fields").EnumerateArray())
             {
                 var facts = FieldFacts.From(field);
-                fields.Add(facts.Name, facts);
+                Assert.True(fields.TryAdd(facts.Name, facts),
+                    $"{formName} definition field {fields.Count + 1} repeats an earlier name.");
             }
         }
 
@@ -372,15 +406,19 @@ public sealed class ValidationIntegrationTests(IntegrationFixture fixture)
     private static void ExpectValidation(Problem problem, string storedName, IReadOnlyList<string> messages)
     {
         Assert.Equal(400, problem.Body.GetProperty("status").GetInt32());
-        Assert.Equal(ValidationFailedCode, problem.Body.GetProperty("code").GetString());
+        Assert.True(problem.Body.GetProperty("code").ValueEquals(ValidationFailedCode),
+            "The problem code must be validation_failed.");
         Assert.True(problem.Body.TryGetProperty("errors", out var errors), "validation_failed must carry errors");
         Assert.Equal(JsonValueKind.Object, errors.ValueKind);
 
-        var entry = Assert.Single(errors.EnumerateObject());
-        Assert.Equal(storedName, entry.Name);
+        var entries = errors.EnumerateObject();
+        Assert.True(entries.MoveNext() && entries.Current.NameEquals(storedName),
+            $"The validation errors must name {storedName}.");
+        var entry = entries.Current;
+        Assert.False(entries.MoveNext(), "The validation errors must name exactly one field.");
         Assert.Equal(JsonValueKind.Array, entry.Value.ValueKind);
-        string?[] actual = [.. entry.Value.EnumerateArray().Select(message => message.GetString())];
-        Assert.Equal<string?>(messages, actual);
+        Assert.True(messages.SequenceEqual(entry.Value.EnumerateArray().Select(message => message.GetString()), StringComparer.Ordinal),
+            $"Validation messages for {storedName} must match the expected text and order.");
     }
 
     // Messages hold prompts, bounds, lengths and patterns only, so the submitted value appears nowhere in the body,
@@ -388,8 +426,9 @@ public sealed class ValidationIntegrationTests(IntegrationFixture fixture)
     private static void AssertNoEcho(Problem problem, string valueToken)
     {
         var submitted = SubmittedText(valueToken);
-        Assert.DoesNotContain(submitted, problem.Raw, StringComparison.Ordinal);
-        Assert.DoesNotContain(submitted, RequiredString(problem.Body, "detail"), StringComparison.Ordinal);
+        Assert.False(problem.Raw.Contains(submitted, StringComparison.Ordinal), "The problem body echoes the submitted value.");
+        Assert.False(RequiredString(problem.Body, "detail").Contains(submitted, StringComparison.Ordinal),
+            "The problem detail echoes the submitted value.");
     }
 
     private static string MessageFor(FieldFacts field, ExpectedCheck check) => check switch
@@ -455,6 +494,21 @@ public sealed class ValidationIntegrationTests(IntegrationFixture fixture)
             cancellationToken: ct));
     }
 
+    private async Task<IReadOnlyList<string>> ReadGlobalRecordIdsAsync(
+        string table, CancellationToken ct, (string FieldName, string Value)? marker = null)
+    {
+        await using var connection = await _fixture.Database.OpenAsync(ct);
+        var columns = await ColumnsAsync(connection, table, ct);
+        var keyColumn = CatalogSpelling(columns, "GlobalRecordId");
+        var predicate = marker is { } filter
+            ? $" WHERE {QuoteName(CatalogSpelling(columns, filter.FieldName))} = @marker"
+            : string.Empty;
+        return [.. await connection.QueryAsync<string>(new CommandDefinition(
+            $"SELECT {QuoteName(keyColumn)} FROM {QuoteTable(table)}{predicate}",
+            marker is { } match ? new { marker = match.Value } : null,
+            cancellationToken: ct))];
+    }
+
     private async Task<string?> ReadTextColumnAsync(FormContext form, FieldFacts field, string id, CancellationToken ct)
     {
         var table = form.TableOf(field);
@@ -465,6 +519,21 @@ public sealed class ValidationIntegrationTests(IntegrationFixture fixture)
             new { id },
             cancellationToken: ct));
         return Assert.Single(rows);
+    }
+
+    private async Task SetTextColumnAsync(
+        FormContext form, FieldFacts field, string id, string value, CancellationToken ct)
+    {
+        var table = form.TableOf(field);
+        await using var connection = await _fixture.Database.OpenAsync(ct);
+        var columns = await ColumnsAsync(connection, table, ct);
+        var column = CatalogSpelling(columns, field.Name);
+        var keyColumn = CatalogSpelling(columns, "GlobalRecordId");
+        var affected = await connection.ExecuteAsync(new CommandDefinition(
+            $"UPDATE {QuoteTable(table)} SET {QuoteName(column)} = @value WHERE {QuoteName(keyColumn)} = @id",
+            new { value, id },
+            cancellationToken: ct));
+        Assert.Equal(1, affected);
     }
 
     // Every column of the record's base row and of each page row, named and ordered by sys.columns.
@@ -579,28 +648,70 @@ public sealed class ValidationIntegrationTests(IntegrationFixture fixture)
     private static async Task<JsonElement> ReadJsonAsync(
         HttpResponseMessage response, HttpStatusCode expected, CancellationToken ct)
     {
-        var raw = await response.Content.ReadAsStringAsync(ct);
-        Assert.True(
-            response.StatusCode == expected,
-            $"Expected {(int)expected}, got {(int)response.StatusCode}: {raw}");
-        Assert.Equal(JsonMediaType, response.Content.Headers.ContentType?.MediaType);
-        using var document = JsonDocument.Parse(raw);
-        return document.RootElement.Clone();
+        var (document, _) = await ReadResponseAsync(response, expected, JsonMediaType, ct);
+        using (document)
+        {
+            return document.RootElement.Clone();
+        }
     }
 
     private static async Task<Problem> ReadProblemAsync(
         HttpResponseMessage response, HttpStatusCode expected, CancellationToken ct)
     {
-        var raw = await response.Content.ReadAsStringAsync(ct);
-        Assert.True(
-            response.StatusCode == expected,
-            $"Expected {(int)expected}, got {(int)response.StatusCode}: {raw}");
-        Assert.Equal(ProblemMediaType, response.Content.Headers.ContentType?.MediaType);
-        using var document = JsonDocument.Parse(raw);
-        var body = document.RootElement.Clone();
-        Assert.Equal("about:blank", RequiredString(body, "type"));
-        Assert.Equal((int)expected, body.GetProperty("status").GetInt32());
-        return new Problem(body, raw);
+        var (document, raw) = await ReadResponseAsync(response, expected, ProblemMediaType, ct);
+        using (document)
+        {
+            var body = document.RootElement.Clone();
+            Assert.True(string.Equals(RequiredString(body, "type"), "about:blank", StringComparison.Ordinal),
+                "The problem type must be about:blank.");
+            Assert.True(body.TryGetProperty("status", out var status) && status.ValueKind == JsonValueKind.Number
+                && status.TryGetInt32(out var actual) && actual == (int)expected,
+                "The problem status must match the HTTP status.");
+            return new Problem(body, raw);
+        }
+    }
+
+    private static async Task<(JsonDocument Document, string Raw)> ReadResponseAsync(
+        HttpResponseMessage response, HttpStatusCode expected, string expectedMediaType, CancellationToken ct)
+    {
+        var mediaType = response.Content.Headers.ContentType?.MediaType;
+        var diagnostic = $"{ApiHost.DescribeRequest(response.RequestMessage)} answered {(int)response.StatusCode} "
+            + $"({ApiHost.DescribeMediaType(mediaType)}), expected {(int)expected} ({expectedMediaType})";
+
+        try
+        {
+            var raw = await response.Content.ReadAsStringAsync(ct);
+            if (response.StatusCode != expected || !string.Equals(mediaType, expectedMediaType, StringComparison.Ordinal))
+            {
+                var code = string.Equals(mediaType, ProblemMediaType, StringComparison.OrdinalIgnoreCase)
+                    ? ReadProblemCode(raw)
+                    : null;
+                throw new XunitException(code is null ? diagnostic : $"{diagnostic}; problem code: {code}");
+            }
+
+            return (JsonDocument.Parse(raw), raw);
+        }
+        catch (Exception e) when (e is JsonException or InvalidOperationException)
+        {
+            throw new XunitException($"{diagnostic}; response body could not be read as JSON");
+        }
+    }
+
+    private static string? ReadProblemCode(string raw)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(raw);
+            var root = document.RootElement;
+            return root.ValueKind == JsonValueKind.Object && root.TryGetProperty("code", out var member)
+                && member.ValueKind == JsonValueKind.String && member.GetString() is { } code && ProblemCodes.IsKnown(code)
+                ? code
+                : null;
+        }
+        catch (Exception e) when (e is JsonException or InvalidOperationException)
+        {
+            return null;
+        }
     }
 
     private sealed record Problem(JsonElement Body, string Raw);

@@ -5,9 +5,11 @@ using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using Dapper;
+using EpiInfo.Api.Errors;
 using EpiInfo.Api.Tests.Infrastructure;
 using Microsoft.Data.SqlClient;
 using Xunit;
+using Xunit.Sdk;
 
 namespace EpiInfo.Api.Tests.Integration;
 
@@ -76,35 +78,41 @@ public sealed class SqlSafetyTests(IntegrationFixture fixture)
         Assert.Contains("O'Hara;--tail", body, StringComparison.Ordinal);
         var baseKeysBefore = await ReadBaseKeysAsync(physical, ct);
         using var created = await SendJsonAsync(client, HttpMethod.Post, $"api/forms/{viewId}/records", body, ct);
-        var record = await ReadJsonAsync(created, HttpStatusCode.Created, "POST records", ct);
+        var record = await ReadJsonAsync(created, HttpStatusCode.Created, ct);
 
         var globalRecordId = record.GetProperty("globalRecordId").GetString();
         Assert.False(string.IsNullOrEmpty(globalRecordId), "POST records returned no globalRecordId");
         var uniqueKey = record.GetProperty("uniqueKey").GetInt32();
         Assert.Equal(1, record.GetProperty("recStatus").GetInt32());
-        Assert.Equal(value, record.GetProperty("values").GetProperty(storedName).GetString(), StringComparer.Ordinal);
-        Assert.Equal(
+        Assert.True(record.GetProperty("values").GetProperty(storedName).ValueEquals(value),
+            "The created record must return the submitted text verbatim.");
+        Assert.True(string.Equals(
             $"/api/forms/{viewId.ToString(CultureInfo.InvariantCulture)}/records/{Uri.EscapeDataString(globalRecordId)}",
-            created.Headers.Location?.OriginalString);
+            created.Headers.Location?.OriginalString, StringComparison.Ordinal),
+            "The create Location must point to the newly created record.");
 
         var stored = await ReadStoredAsync(physical, globalRecordId, ct);
         Assert.Equal(1, stored.RecStatus);
-        Assert.Equal(value, stored.Value, StringComparer.Ordinal);
+        Assert.True(string.Equals(value, stored.Value, StringComparison.Ordinal), "SQL must store the submitted text verbatim.");
 
         var reread = await GetJsonAsync(client, $"api/forms/{viewId}/records/{Uri.EscapeDataString(globalRecordId)}", ct);
-        Assert.Equal(globalRecordId, reread.GetProperty("globalRecordId").GetString(), StringComparer.Ordinal);
-        Assert.Equal(value, reread.GetProperty("values").GetProperty(storedName).GetString(), StringComparer.Ordinal);
+        Assert.True(reread.GetProperty("globalRecordId").ValueEquals(globalRecordId),
+            "The by-id read must return the created record.");
+        Assert.True(reread.GetProperty("values").GetProperty(storedName).ValueEquals(value),
+            "The by-id read must return the submitted text verbatim.");
 
         // Equality search: no '%', '*' or '?' in the value, so it is compared whole, quote included, and the GUID
         // makes the own record its only match.
         var equality = await SearchAsync(client, viewId, storedName, value, ct);
-        var equalityItem = Assert.Single(equality.GetProperty("items").EnumerateArray());
-        Assert.Equal(globalRecordId, equalityItem.GetProperty("globalRecordId").GetString(), StringComparer.Ordinal);
+        var equalityItem = OnlySearchItem(equality, "Equality search");
+        Assert.True(equalityItem.GetProperty("globalRecordId").ValueEquals(globalRecordId),
+            "Equality search must return the created record.");
         Assert.Equal(1, equality.GetProperty("total").GetInt32());
         Assert.False(equality.GetProperty("truncated").GetBoolean());
         if (gridColumns.Contains(storedName, StringComparer.Ordinal))
         {
-            Assert.Equal(value, equalityItem.GetProperty("values").GetProperty(storedName).GetString(), StringComparer.Ordinal);
+            Assert.True(equalityItem.GetProperty("values").GetProperty(storedName).ValueEquals(value),
+                "Equality search must return the submitted text verbatim.");
         }
 
         // Wildcard search: the API's matches equal the direct-SQL matches of the same pattern over the active set,
@@ -115,47 +123,57 @@ public sealed class SqlSafetyTests(IntegrationFixture fixture)
         var total = wildcard.GetProperty("total").GetInt32();
         Assert.Equal(expected.Count, total);
         Assert.Equal(total > SearchCap, wildcard.GetProperty("truncated").GetBoolean());
-        Assert.Equal(expected.Take(SearchCap), wildcardIds, StringComparer.Ordinal);
-        Assert.Contains(globalRecordId, expected, StringComparer.Ordinal);
+        Assert.True(expected.Take(SearchCap).SequenceEqual(wildcardIds, StringComparer.Ordinal),
+            "Wildcard search must return the same ordered record ids as the SQL oracle, up to the result cap.");
+        Assert.True(expected.Contains(globalRecordId, StringComparer.Ordinal), "SQL must match the created record.");
         if (total <= SearchCap)
         {
-            Assert.Contains(globalRecordId, wildcardIds, StringComparer.Ordinal);
+            Assert.True(wildcardIds.Contains(globalRecordId, StringComparer.Ordinal),
+                "The uncapped wildcard result must include the created record.");
         }
 
         // The own marker's prefix narrows the same comment-marker pattern to the own record, so the record is found
         // by a wildcard criterion even once reruns have pushed it past the cap of the broad search. LastName cannot
         // be named twice in one search, so the narrowing goes into its one criterion.
         var narrowed = await SearchAsync(client, viewId, storedName, marker + CommentMarkerCriterion, ct);
-        var narrowedItem = Assert.Single(narrowed.GetProperty("items").EnumerateArray());
-        Assert.Equal(globalRecordId, narrowedItem.GetProperty("globalRecordId").GetString(), StringComparer.Ordinal);
+        var narrowedItem = OnlySearchItem(narrowed, "Narrowed wildcard search");
+        Assert.True(narrowedItem.GetProperty("globalRecordId").ValueEquals(globalRecordId),
+            "Narrowed wildcard search must return the created record.");
         Assert.Equal(1, narrowed.GetProperty("total").GetInt32());
         Assert.False(narrowed.GetProperty("truncated").GetBoolean());
 
         // All prior base-table key pairs are unchanged, and the pair returned by the POST is the only addition.
         var baseKeysAfter = await ReadBaseKeysAsync(physical, ct);
-        Assert.Empty(baseKeysBefore.Except(baseKeysAfter));
-        Assert.Equal((uniqueKey, globalRecordId), Assert.Single(baseKeysAfter.Except(baseKeysBefore)));
+        Assert.False(baseKeysBefore.Except(baseKeysAfter).Any(), "The create must not remove existing record keys.");
+        Assert.True(baseKeysAfter.Except(baseKeysBefore).SequenceEqual([(uniqueKey, globalRecordId)]),
+            "The create must add exactly the returned record key.");
     }
 
     // The form is found through the API by its stored name, as the client finds it.
     private static async Task<int> ResolveViewIdAsync(HttpClient client, CancellationToken ct)
     {
         var forms = await GetJsonAsync(client, "api/forms", ct);
-        var form = Assert.Single(
-            forms.EnumerateArray(),
-            item => string.Equals(item.GetProperty("name").GetString(), FormName, StringComparison.Ordinal));
-        return form.GetProperty("viewId").GetInt32();
+        var matches = forms.EnumerateArray()
+            .Where(item => item.GetProperty("name").ValueEquals(FormName))
+            .ToArray();
+        Assert.True(matches.Length == 1, $"GET /api/forms must return exactly one summary for {FormName}.");
+        return matches[0].GetProperty("viewId").GetInt32();
     }
 
-    private static JsonElement FindField(JsonElement definition, string name) =>
-        Assert.Single(
-            definition.GetProperty("pages").EnumerateArray().SelectMany(page => page.GetProperty("fields").EnumerateArray()),
-            field => string.Equals(field.GetProperty("name").GetString(), name, StringComparison.OrdinalIgnoreCase));
+    private static JsonElement FindField(JsonElement definition, string name)
+    {
+        var matches = definition.GetProperty("pages").EnumerateArray()
+            .SelectMany(page => page.GetProperty("fields").EnumerateArray())
+            .Where(field => string.Equals(field.GetProperty("name").GetString(), name, StringComparison.OrdinalIgnoreCase))
+            .ToArray();
+        Assert.True(matches.Length == 1, $"The definition must list exactly one field named {name}.");
+        return matches[0];
+    }
 
     // A writable text field with no pattern stores any text, and its effective maxLength must hold the value.
     private static void AssertWritableUnpatternedText(JsonElement field, int valueLength)
     {
-        Assert.Equal("text", field.GetProperty("fieldType").GetString());
+        Assert.True(field.GetProperty("fieldType").ValueEquals("text"), $"{FieldName} must be a text field.");
         Assert.False(field.GetProperty("unsupported").GetBoolean());
 
         var validation = field.GetProperty("validation");
@@ -184,7 +202,7 @@ public sealed class SqlSafetyTests(IntegrationFixture fixture)
         });
 
         using var response = await SendJsonAsync(client, HttpMethod.Post, $"api/forms/{viewId}/records/search", body, ct);
-        return await ReadJsonAsync(response, HttpStatusCode.OK, "POST records/search", ct);
+        return await ReadJsonAsync(response, HttpStatusCode.OK, ct);
     }
 
     private static string SaveBody(string field, string value) => WriteJson(writer =>
@@ -220,19 +238,60 @@ public sealed class SqlSafetyTests(IntegrationFixture fixture)
     private static async Task<JsonElement> GetJsonAsync(HttpClient client, string path, CancellationToken ct)
     {
         using var response = await client.GetAsync(path, ct);
-        return await ReadJsonAsync(response, HttpStatusCode.OK, $"GET {path}", ct);
+        return await ReadJsonAsync(response, HttpStatusCode.OK, ct);
     }
 
-    // Problem bodies carry no SQL, connection text or field value, so the body is safe to show on a failure.
+    // A redaction regression can put submitted data in a problem body, so only report known codes.
     private static async Task<JsonElement> ReadJsonAsync(
-        HttpResponseMessage response, HttpStatusCode expected, string what, CancellationToken ct)
+        HttpResponseMessage response, HttpStatusCode expected, CancellationToken ct)
     {
-        var text = await response.Content.ReadAsStringAsync(ct);
-        Assert.True(response.StatusCode == expected, $"{what} returned {(int)response.StatusCode}: {text}");
-        Assert.Equal(JsonMediaType, response.Content.Headers.ContentType?.MediaType);
+        var mediaType = response.Content.Headers.ContentType?.MediaType;
+        var diagnostic = $"{ApiHost.DescribeRequest(response.RequestMessage)} answered {(int)response.StatusCode} "
+            + $"({ApiHost.DescribeMediaType(mediaType)}), expected {(int)expected} ({JsonMediaType})";
 
-        using var document = JsonDocument.Parse(text);
-        return document.RootElement.Clone();
+        try
+        {
+            var text = await response.Content.ReadAsStringAsync(ct);
+            if (response.StatusCode != expected || !string.Equals(mediaType, JsonMediaType, StringComparison.Ordinal))
+            {
+                var code = string.Equals(mediaType, "application/problem+json", StringComparison.OrdinalIgnoreCase)
+                    ? ReadProblemCode(text)
+                    : null;
+                throw new XunitException(code is null ? diagnostic : $"{diagnostic}; problem code: {code}");
+            }
+
+            using var document = JsonDocument.Parse(text);
+            return document.RootElement.Clone();
+        }
+        catch (Exception e) when (e is JsonException or InvalidOperationException)
+        {
+            throw new XunitException($"{diagnostic}; response body could not be read as JSON");
+        }
+    }
+
+    private static string? ReadProblemCode(string text)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(text);
+            var root = document.RootElement;
+            return root.ValueKind == JsonValueKind.Object && root.TryGetProperty("code", out var member)
+                && member.ValueKind == JsonValueKind.String && member.GetString() is { } code && ProblemCodes.IsKnown(code)
+                ? code
+                : null;
+        }
+        catch (Exception e) when (e is JsonException or InvalidOperationException)
+        {
+            return null;
+        }
+    }
+
+    private static JsonElement OnlySearchItem(JsonElement response, string step)
+    {
+        var items = response.GetProperty("items");
+        Assert.Equal(JsonValueKind.Array, items.ValueKind);
+        Assert.True(items.GetArrayLength() == 1, $"{step} must return exactly one item; found {items.GetArrayLength()}.");
+        return items[0];
     }
 
     private static string[] ItemIds(JsonElement searchResponse) =>
