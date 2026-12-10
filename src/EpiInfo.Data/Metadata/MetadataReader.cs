@@ -1,4 +1,3 @@
-using System.Collections.ObjectModel;
 using System.Data;
 using System.Globalization;
 using EpiInfo.Data.Sql;
@@ -9,12 +8,14 @@ using EpiInfo.Domain.Metadata;
 namespace EpiInfo.Data.Metadata;
 
 /// <summary>
-/// The metadata of one form as one store call read it: the definition the API returns, the physical schema
-/// every statement of the call is built from, and the findings the run records in <c>docs/parity-notes.md</c>.
+/// The metadata from one form load: the definition the API returns, the physical schema used to build SQL,
+/// and the findings the run records in <c>docs/parity-notes.md</c>.
 /// </summary>
 /// <param name="Definition">
 /// The form definition built by <see cref="FormDefinitionBuilder"/>, with
 /// <see cref="FormDefinition.UnsupportedCheckCode"/> empty; the API's form service fills it.
+/// A structural load has empty legal-values options and does not serve this definition to callers;
+/// record and permission operations use the schema instead.
 /// </param>
 /// <param name="Schema">The resolved tables and columns of the form, in catalog spellings.</param>
 /// <param name="Notes">
@@ -22,7 +23,63 @@ namespace EpiInfo.Data.Metadata;
 /// the physical-resolution findings, the code-table findings of this reader, then the builder's findings.
 /// Every note names metadata or catalog objects, never a record value.
 /// </param>
-internal sealed record LoadedForm(FormDefinition Definition, FormSchema Schema, IReadOnlyList<MetadataNote> Notes);
+/// <param name="OptionsRead">True for a full load, which reads options from every resolved legal-values source.</param>
+internal sealed record LoadedForm(
+    FormDefinition Definition, FormSchema Schema, IReadOnlyList<MetadataNote> Notes, bool OptionsRead);
+
+/// <summary>Shares resolved form metadata between data store and permission calls in one API request.</summary>
+/// <remarks>The scope holds metadata only, not SQL connections, transactions or permission results.</remarks>
+public sealed class FormLoadScope : IDisposable
+{
+    private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly Dictionary<int, LoadedForm> _forms = new();
+
+    /// <summary>Returns the request's form metadata, reading it on the caller's connection when needed.</summary>
+    /// <param name="runner">The calling store or permission call's runner, used only when a load is needed.</param>
+    /// <param name="viewId">The caller-supplied form id.</param>
+    /// <param name="requireOptions">True when the caller needs legal-values options (a full load).</param>
+    /// <returns>The cached load when it suffices; otherwise a new full or structural load, which is kept.</returns>
+    internal Task<LoadedForm> GetAsync(SqlCommandRunner runner, int viewId, bool requireOptions) =>
+        GetAsync(viewId, requireOptions, () => requireOptions
+            ? MetadataReader.LoadAsync(runner, viewId)
+            : MetadataReader.LoadStructureAsync(runner, viewId), runner.Token);
+
+    /// <summary>Applies the reuse rule with the given loader.</summary>
+    /// <param name="viewId">The caller-supplied form id.</param>
+    /// <param name="requireOptions">True when only a full load satisfies the caller.</param>
+    /// <param name="load">Reads the form; called only when no sufficient entry is held.</param>
+    /// <param name="ct">Cancels the wait and discards a load that completes after cancellation.</param>
+    /// <returns>
+    /// The held entry when it exists and, if <paramref name="requireOptions"/> is true, read options; otherwise the
+    /// result of <paramref name="load"/>, which replaces the held entry. A failed or cancelled load keeps nothing.
+    /// </returns>
+    internal async Task<LoadedForm> GetAsync(
+        int viewId, bool requireOptions, Func<Task<LoadedForm>> load, CancellationToken ct)
+    {
+        // Serialize loads so overlapping callers reuse the completed result, not a task tied to another token.
+        await _gate.WaitAsync(ct);
+        try
+        {
+            ct.ThrowIfCancellationRequested();
+            if (_forms.TryGetValue(viewId, out var form) && (!requireOptions || form.OptionsRead))
+            {
+                return form;
+            }
+
+            form = await load();
+            ct.ThrowIfCancellationRequested();
+            _forms[viewId] = form;
+            return form;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    /// <summary>Disposes the scope after its callers have finished.</summary>
+    public void Dispose() => _gate.Dispose();
+}
 
 /// <summary>
 /// Reads the Epi Info metadata of the configured database (<c>metaViews</c>, <c>metaPages</c>,
@@ -42,10 +99,10 @@ internal sealed record LoadedForm(FormDefinition Definition, FormSchema Schema, 
 /// field is named in code: every rule reads the rows of the requested form.
 /// </para>
 /// <para>
-/// Ordering, normalisation, the effective maximum length, option lists and grid columns belong to
-/// <see cref="FormDefinitionBuilder"/>; this class reads rows and hands them over, each code list as the distinct
-/// values of its query in the order returned. The class is stateless
-/// and safe to call from any thread, with one runner per call.
+/// The builder owns page and field ordering, normalisation, effective maximum length and grid columns.
+/// The reader owns legal-values code lists: a full load reads their distinct texts in query order in one batch;
+/// a structural load does not read them. <see cref="FormDefinitionBuilder"/> projects the texts into options.
+/// The class is stateless and safe to call from any thread, with one runner per call.
 /// </para>
 /// </remarks>
 internal static class MetadataReader
@@ -102,8 +159,8 @@ internal static class MetadataReader
         ORDER BY f.[FieldId]
         """;
 
-    // The SQL Server types that cannot appear in ORDER BY as they are; a sorted code list orders by their text.
-    private static readonly HashSet<string> UnsortableTypes = new(StringComparer.OrdinalIgnoreCase)
+    // These types cannot be ordered directly, but a sorted code list can order by their text.
+    private static readonly HashSet<string> TextOrderTypes = new(StringComparer.OrdinalIgnoreCase)
     {
         "ntext",
         "text",
@@ -150,9 +207,10 @@ internal static class MetadataReader
     }
 
     /// <summary>
-    /// Reads the metadata of one form, resolves it against the catalog, and builds its definition and schema.
+    /// Loads a form's definition and schema, including legal-values options from resolved code tables.
     /// </summary>
     /// <remarks>
+    /// The full and structural loads share these steps. Only the full load reads the code-table batch.
     /// <list type="number">
     /// <item><description>The <c>metaViews</c> row; none means the form does not exist.</description></item>
     /// <item><description>The <c>metaPages</c> rows of the view, by <c>Position</c>, then <c>PageId</c>.</description></item>
@@ -175,7 +233,17 @@ internal static class MetadataReader
     /// The base table, or one of its <c>UniqueKey</c>, <c>RecStatus</c>, <c>GlobalRecordId</c> and <c>FKEY</c>
     /// columns, was not found; the API answers 500.
     /// </exception>
-    internal static async Task<LoadedForm> LoadAsync(SqlCommandRunner runner, int viewId)
+    internal static Task<LoadedForm> LoadAsync(SqlCommandRunner runner, int viewId) =>
+        LoadCoreAsync(runner, viewId, readOptions: true);
+
+    /// <summary>Loads the same form structure as <see cref="LoadAsync"/> without reading any code table.</summary>
+    /// <param name="runner">The call's runner.</param>
+    /// <param name="viewId">The caller-supplied form id.</param>
+    /// <returns>The schema with an internal definition whose legal-values options are empty.</returns>
+    internal static Task<LoadedForm> LoadStructureAsync(SqlCommandRunner runner, int viewId) =>
+        LoadCoreAsync(runner, viewId, readOptions: false);
+
+    private static async Task<LoadedForm> LoadCoreAsync(SqlCommandRunner runner, int viewId, bool readOptions)
     {
         ArgumentNullException.ThrowIfNull(runner);
 
@@ -208,9 +276,11 @@ internal static class MetadataReader
         }
 
         var codeListNotes = new List<MetadataNote>();
-        var withCodeLists = await ReadCodeListsAsync(runner, resolution, codeListNotes);
+        var resolvedMetadata = readOptions
+            ? await ReadCodeListsAsync(runner, resolution, codeListNotes)
+            : resolution.Raw;
 
-        var result = FormDefinitionBuilder.Build(withCodeLists);
+        var result = FormDefinitionBuilder.Build(resolvedMetadata);
         var schema = FormSchema.Create(result.Definition, resolution);
 
         var notes = new List<MetadataNote>();
@@ -223,108 +293,137 @@ internal static class MetadataReader
         notes.AddRange(codeListNotes);
         notes.AddRange(result.Notes);
 
-        return new LoadedForm(result.Definition, schema, notes.AsReadOnly());
+        return new LoadedForm(result.Definition, schema, notes.AsReadOnly(), OptionsRead: readOptions);
     }
 
-    /// <summary>
-    /// Reads the code list of every legal-values field whose code table resolved, and gives every other
-    /// legal-values field an empty list.
-    /// </summary>
+    /// <summary>Reads every resolved legal-values source in one batch and shares the list between its fields.</summary>
     /// <remarks>
-    /// <para>
-    /// Legacy displays and stores the <c>TextColumnName</c> values of <c>SourceTableName</c>
-    /// (<c>ControlFactory.GetControls(TableBasedDropDownField)</c>), keeps the first occurrence of each value
-    /// (<c>TableBasedDropDownField.GetDisplayTable</c>, <c>DataView.ToTable(true, ...)</c>) and reads the code table
-    /// with no <c>ORDER BY</c> (<c>MetadataDbProvider.GetCodeTableData</c>), sorting only when <c>Sort</c> is set.
-    /// Here the query adds <c>ORDER BY</c> exactly when <c>Sort</c> is true; otherwise no order is promised, by
-    /// legacy or by this store.
-    /// </para>
-    /// <para>
-    /// Only fields that <see cref="FieldTypeMapper"/> types as legal values get a list; every other field,
-    /// <c>Comment Legal</c> text fields included (C-20), keeps a null list.
-    /// </para>
+    /// Only fields that <see cref="FieldTypeMapper"/> types as legal values get code lists. Unresolved sources
+    /// leave the list null; a resolved source returning no rows produces an empty list.
     /// </remarks>
     /// <param name="runner">The call's runner.</param>
     /// <param name="resolution">The physical resolution of the form, whose fields carry their resolved columns.</param>
-    /// <param name="notes">Receives one note per legal-values field whose code table was not found.</param>
-    /// <returns>The resolved metadata with each legal-values field's <see cref="RawField.CodeList"/> set.</returns>
+    /// <param name="notes">Receives notes about unresolved sources and columns that cannot be ordered.</param>
+    /// <returns>The resolved metadata with each read field's <see cref="RawField.CodeList"/> set.</returns>
     private static async Task<RawFormMetadata> ReadCodeListsAsync(
         SqlCommandRunner runner, SchemaResolution resolution, List<MetadataNote> notes)
     {
         var raw = resolution.Raw;
         var formName = raw.View.Name;
 
-        // A legal-values field always has a resolved column (an unresolved one demotes it to unsupported), so a
-        // resolution note naming such a field can only report its ambiguous code table, which needs no second note.
+        // A legal-values field has a resolved data column, so a resolution note naming it already explains an
+        // ambiguous code source and needs no second cause note.
         var notedFields = resolution.Notes
             .Where(note => note.Field is not null)
             .Select(note => note.Field!)
             .ToHashSet(StringComparer.Ordinal);
 
+        var sources = new List<(int FieldId, CodeTableRef CodeTable, bool Sort)>();
+        foreach (var field in raw.Fields)
+        {
+            if (FieldTypeMapper.Map(field).Type != FieldType.LegalValues)
+            {
+                continue;
+            }
+
+            if (resolution.CodeTables.TryGetValue(field.FieldId, out var codeTable))
+            {
+                sources.Add((field.FieldId, codeTable, field.Sort));
+                if (field.Sort && !CanOrderCodeList(codeTable.SqlTypeName))
+                {
+                    var type = codeTable.SqlTypeName.Length == 0 ? "an unreported SQL type" : $"SQL type {codeTable.SqlTypeName}";
+                    notes.Add(new MetadataNote(
+                        MetadataNote.FieldTypes, formName, field.Name,
+                        $"Legal values of {field.Name} from {codeTable.Table}.{codeTable.Column} have {type} "
+                        + "that cannot be ordered; the list is in query order."));
+                }
+            }
+            else if (notedFields.Add(field.Name))
+            {
+                notes.Add(new MetadataNote(MetadataNote.SeededSchema, formName, field.Name, CodeTableMissing(field)));
+            }
+        }
+
+        if (sources.Count == 0)
+        {
+            return raw;
+        }
+
+        var (sql, setByField, setCount) = BuildCodeListBatch(sources);
+        var rowSets = await runner.QueryRowSetsAsync(sql);
+        if (rowSets.Count != setCount)
+        {
+            throw new InvalidOperationException("The code-table batch returned an unexpected number of result sets.");
+        }
+
+        var lists = rowSets.Select(rows => ReadCodeValues(rows.Select(row => row[CodeValueColumn]))).ToArray();
         var fields = new RawField[raw.Fields.Count];
         for (var i = 0; i < fields.Length; i++)
         {
             var field = raw.Fields[i];
-            if (FieldTypeMapper.Map(field).Type != FieldType.LegalValues)
-            {
-                fields[i] = field;
-                continue;
-            }
-
-            IReadOnlyList<string> codeList;
-            if (resolution.CodeTables.TryGetValue(field.FieldId, out var codeTable))
-            {
-                codeList = await ReadCodeListAsync(runner, codeTable, field.Sort);
-            }
-            else
-            {
-                codeList = ReadOnlyCollection<string>.Empty;
-                if (!notedFields.Contains(field.Name))
-                {
-                    notes.Add(new MetadataNote(MetadataNote.SeededSchema, formName, field.Name, CodeTableMissing(field)));
-                }
-            }
-
-            fields[i] = field with { CodeList = codeList };
+            fields[i] = setByField.TryGetValue(field.FieldId, out var index)
+                ? field with { CodeList = lists[index] }
+                : field;
         }
 
         return raw with { Fields = Array.AsReadOnly(fields) };
     }
 
-    /// <summary>Reads one code list in the order the query returns it.</summary>
-    /// <param name="runner">The call's runner.</param>
-    /// <param name="codeTable">The code table and column, in catalog spellings.</param>
+    /// <summary>Builds a batch of one query per distinct source, in first-occurrence order.</summary>
+    /// <param name="sources">The legal-values fields with resolved sources, in field order.</param>
+    /// <returns>The statement text, each field's zero-based result-set index and the number of sets.</returns>
+    internal static (string Sql, IReadOnlyDictionary<int, int> SetByField, int SetCount) BuildCodeListBatch(
+        IEnumerable<(int FieldId, CodeTableRef CodeTable, bool Sort)> sources)
+    {
+        var statements = new List<string>();
+        var setByField = new Dictionary<int, int>();
+        // CodeTableRef equality compares the catalog spellings and type ordinally.
+        foreach (var group in sources.GroupBy(source => (source.CodeTable, source.Sort)))
+        {
+            var index = statements.Count;
+            statements.Add(BuildCodeListStatement(group.Key.CodeTable, group.Key.Sort));
+            foreach (var source in group)
+            {
+                setByField.Add(source.FieldId, index);
+            }
+        }
+
+        return (string.Join(";\n", statements), setByField, statements.Count);
+    }
+
+    /// <summary>Builds a query using only the resolved source and orders it when requested and possible.</summary>
+    /// <param name="codeTable">The code table and column, in catalog spellings, with its SQL type.</param>
     /// <param name="sort">True when the field's <c>Sort</c> flag asks for the list in column order.</param>
-    /// <returns>
-    /// The first occurrence of each non-null value, as invariant text, compared ordinally so case variants stay
-    /// distinct. A NULL entry is dropped: the client's select already offers the empty choice, which stores NULL.
-    /// </returns>
-    private static async Task<IReadOnlyList<string>> ReadCodeListAsync(
-        SqlCommandRunner runner, CodeTableRef codeTable, bool sort)
+    /// <returns>A select of the source column, with an order key for types SQL Server can sort.</returns>
+    internal static string BuildCodeListStatement(CodeTableRef codeTable, bool sort)
     {
         var column = SqlIdentifier.Quote(codeTable.Column);
         var sql = $"SELECT {column} AS {SqlIdentifier.Quote(CodeValueColumn)} FROM {SqlIdentifier.Table(codeTable.Table)}";
-        if (sort)
+        if (!sort || !CanOrderCodeList(codeTable.SqlTypeName))
         {
-            var orderKey = UnsortableTypes.Contains(codeTable.SqlTypeName) ? $"CONVERT(nvarchar(max), {column})" : column;
-            sql += $" ORDER BY {orderKey}";
+            return sql;
         }
 
-        var rows = await runner.QueryRowsAsync(sql);
+        var orderKey = TextOrderTypes.Contains(codeTable.SqlTypeName) ? $"CONVERT(nvarchar(max), {column})" : column;
+        return $"{sql} ORDER BY {orderKey}";
+    }
 
-        // The store's reader keeps the first occurrence of each value, as legacy's DataView.ToTable(true, ...)
-        // did, so CodeList arrives distinct; FormDefinitionBuilder's own ordinal pass then leaves it unchanged.
+    // The catalog type join can report no type name for a CLR column, which may not support ordering.
+    private static bool CanOrderCodeList(string sqlTypeName) =>
+        sqlTypeName.Length != 0 && !string.Equals(sqlTypeName, "image", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Keeps the first occurrence of each untrimmed invariant text, comparing ordinally.</summary>
+    /// <param name="rows">The column values in result order; SQL NULL is represented as null.</param>
+    /// <returns>The distinct texts in that order, with one blank entry for SQL NULL or empty text.</returns>
+    internal static IReadOnlyList<string> ReadCodeValues(IEnumerable<object?> rows)
+    {
+        // Legacy DataView.ToTable(true, ...) kept the distinct NULL row as a blank choice.
         var seen = new HashSet<string>(StringComparer.Ordinal);
-        var values = new List<string>(rows.Count);
-        foreach (var row in rows)
+        var values = new List<string>();
+        foreach (var value in rows)
         {
-            if (row[CodeValueColumn] is not { } value)
-            {
-                continue;
-            }
-
-            var text = Convert.ToString(value, CultureInfo.InvariantCulture);
-            if (text is not null && seen.Add(text))
+            var text = Convert.ToString(value, CultureInfo.InvariantCulture) ?? string.Empty;
+            if (seen.Add(text))
             {
                 values.Add(text);
             }

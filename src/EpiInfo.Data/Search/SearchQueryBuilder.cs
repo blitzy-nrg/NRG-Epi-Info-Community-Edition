@@ -215,8 +215,7 @@ internal static class SearchQueryBuilder
     }
 
     private static string CountStatement(FormSchema schema, bool includeDeleted) =>
-        "SELECT COUNT(*) FROM " + schema.BaseRef + " AS " + BaseAlias
-        + " WHERE " + schema.StatusPredicate(includeDeleted, BaseAlias);
+        schema.BaseCount(includeDeleted, BaseAlias);
 
     private static string QueryStatement(
         FormSchema schema,
@@ -301,8 +300,9 @@ internal static class SearchQueryBuilder
             SearchOperator.Greater => Comparable(field, column) + " > " + reference,
             SearchOperator.GreaterOrEqual => Comparable(field, column) + " >= " + reference,
 
-            // The parser has already turned * to % and removed ', and %, _, ? and [ keep their LIKE meaning, as
-            // in legacy; the pattern is bound whole, with no ESCAPE clause and no added wildcard.
+            // The parser has already turned * into % and removed '. In SQL Server LIKE, %, _ and [ keep their
+            // pattern meaning, but ? is literal even though it selects the parser's LIKE branch.
+            // The pattern is bound whole, with no ESCAPE clause and no added wildcard.
             SearchOperator.Like => Comparable(field, column) + " LIKE " + reference,
 
             // SUBSTRING accepts ntext directly, so the multiline column needs no conversion.

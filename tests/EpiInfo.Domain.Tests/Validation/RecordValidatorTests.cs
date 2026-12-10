@@ -209,6 +209,30 @@ public class RecordValidatorTests
         Assert.Equal(new[] { RequiredField }, SortedKeys(outcome));
     }
 
+    [Theory]
+    [InlineData("")]
+    [InlineData(" \t ")]
+    public void CreateDropsValuesForExactBlankFieldNames(string name)
+    {
+        var outcome = AssertValid(RecordValidator.ValidateCreate(Form.Index, WithRequired((name, Str("ignored")))));
+
+        Assert.Equal(new[] { RequiredField }, SortedKeys(outcome));
+    }
+
+    [Theory]
+    [InlineData(" ")]
+    [InlineData("\t")]
+    public void CreateReportsAbsentBlankNamesAsSupplied(string name)
+    {
+        var outcome = RecordValidator.ValidateCreate(Form.Index, WithRequired((name, Str("ignored"))));
+
+        Assert.Equal(OutcomeCodes.UnknownField, outcome.Code);
+        var error = Assert.Single(outcome.Errors);
+        Assert.Equal(name, error.Key);
+        Assert.Equal(ValidationMessages.UnknownField, Assert.Single(error.Messages));
+        Assert.Empty(outcome.Values);
+    }
+
     public static TheoryData<string[]> EmptyCreates => new()
     {
         new[]
@@ -777,6 +801,8 @@ public class RecordValidatorTests
                     "Sex", FieldType.LegalValues, "Sex", 12, pageA, Rules(maxLength: 255),
                     [new FieldOption("Male", "Male"), new FieldOption("Female", "Female")]),
                 Field("Coordinates", FieldType.Unsupported, "Coordinates", 13, pageA, unsupportedType: "Yes/No"),
+                Field("", FieldType.Unsupported, null, 14, pageA, unsupportedType: "Text"),
+                Field(" \t ", FieldType.Unsupported, null, 15, pageA, unsupportedType: "Text"),
             ]),
             new(pageB, "Page 2", 1,
             [

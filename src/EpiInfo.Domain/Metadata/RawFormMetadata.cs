@@ -97,9 +97,9 @@ public sealed record PhysicalColumn(
 /// <c>FieldTypeId</c>, with its physical column and, for a code-table field, the code-table texts.
 /// </summary>
 /// <remarks>
-/// Empty, NULL and unparsed values are passed through raw: empty strings stay empty, bounds stay text and
-/// no list is split. Normalising, typing and mapping them is <c>FormDefinitionBuilder</c>'s and
-/// <c>FieldTypeMapper</c>'s job. Record equality compares <see cref="CodeList"/> by reference.
+/// Metadata strings and bounds stay raw, and <see cref="List"/> is not split. Normalising and mapping that
+/// metadata is <c>FormDefinitionBuilder</c>'s and <c>FieldTypeMapper</c>'s job. The store prepares the code-table
+/// texts separately; record equality compares <see cref="CodeList"/> by reference.
 /// </remarks>
 /// <param name="FieldId"><c>metaFields.FieldId</c>.</param>
 /// <param name="Name"><c>metaFields.Name</c>, in its stored casing.</param>
@@ -128,9 +128,11 @@ public sealed record PhysicalColumn(
 /// </param>
 /// <param name="Column">The resolution of <see cref="Name"/> in the field's page table.</param>
 /// <param name="CodeList">
-/// The <see cref="TextColumnName"/> values of <see cref="SourceTableName"/> in the order the code-table
-/// query returned them, unmodified: neither de-duplicated nor trimmed. The query orders by that column only
-/// when <see cref="Sort"/> is true. Null when the field has no code table or the store did not read it.
+/// The distinct, untrimmed texts of <see cref="TextColumnName"/> in <see cref="SourceTableName"/>, in the order
+/// the code-table query returned them. A SQL NULL is kept as a single blank (<c>""</c>) entry. When
+/// <see cref="Sort"/> is true, the query orders by the column (converted to text for <c>text</c>, <c>ntext</c>
+/// and <c>xml</c>) if possible; otherwise the query makes no order guarantee. Empty when the query returns
+/// no rows; null when no source resolves or the load did not read options.
 /// </param>
 public sealed record RawField(
     int FieldId,

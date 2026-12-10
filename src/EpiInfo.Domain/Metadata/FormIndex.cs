@@ -15,8 +15,8 @@ public enum FieldClass
     Data,
 
     /// <summary>
-    /// A label, group or unsupported field, or a name that two or more definition fields share ignoring case;
-    /// the name has no addressable value.
+    /// A label, group or unsupported field, a stored blank name, or a name that two or more definition fields
+    /// share ignoring case; the name has no addressable value.
     /// </summary>
     NonData,
 
@@ -53,8 +53,9 @@ public sealed record FieldResolution(FieldClass Class, string StoredName, FieldD
 /// <para>
 /// Pages and fields are walked in the order the definition gives them, which is page position, then tab
 /// index. When fields share a name ignoring case, it resolves as non-data with the first row for diagnostics,
-/// not to any row's value. A blank name or one shadowed by a system name never resolves to a definition row.
-/// The builder uses these same rules to keep affected rows visible without publishing them as data fields.
+/// not to any row's value. A blank name resolves as non-data only when it exactly matches a stored blank name.
+/// A system name always resolves as system, even when a definition row has that name. The builder uses these
+/// same rules to keep affected rows visible without publishing them as data fields.
 /// </para>
 /// </remarks>
 public sealed class FormIndex
@@ -123,8 +124,8 @@ public sealed class FormIndex
     /// </summary>
     /// <remarks>
     /// Exactly the addressable data fields are listed, so every entry's <see cref="FieldDef.Name"/> resolves
-    /// back to that entry and no stored name appears twice. Blank names, names shadowed by system names, and
-    /// every member of a case-insensitive collision are left out, because no caller can supply their values.
+    /// back to that entry and no stored name appears twice. Stored blank names and case-insensitive collisions
+    /// resolve as non-data and are left out, as are fields shadowed by system names.
     /// </remarks>
     public IReadOnlyList<FieldDef> DataFields { get; }
 
@@ -134,8 +135,9 @@ public sealed class FormIndex
     /// <see cref="FieldClass.System"/> with the canonical spelling when the name is a system name, whatever the
     /// definition holds; otherwise <see cref="FieldClass.Data"/> or <see cref="FieldClass.NonData"/> with the
     /// stored name, field and page when it names a field of the definition. An ambiguous name resolves to
-    /// <see cref="FieldClass.NonData"/> with those details from the first matching row. Any other name, including
-    /// empty or white-space text, returns <see cref="FieldClass.Unknown"/> with <paramref name="suppliedName"/> unchanged.
+    /// <see cref="FieldClass.NonData"/> with those details from the first matching row. Empty or white-space text
+    /// resolves as <see cref="FieldClass.NonData"/> only when it exactly matches a stored name. Any unmatched name
+    /// returns <see cref="FieldClass.Unknown"/> with <paramref name="suppliedName"/> unchanged.
     /// </returns>
     /// <exception cref="ArgumentNullException"><paramref name="suppliedName"/> is null.</exception>
     public FieldResolution Resolve(string suppliedName)
@@ -188,13 +190,14 @@ public sealed class FormIndex
     {
         private readonly ILookup<string, string> byName = names.ToLookup(name => name, StringComparer.OrdinalIgnoreCase);
 
-        // Returns why the name cannot address a data field, or null if the name is usable. Ambiguous names
-        // still resolve to a definition field for diagnostics; blank and system names do not.
+        // Returns why the name cannot address a data field, or null if the name is usable. Ambiguous and
+        // explicitly stored blank names still resolve to a definition field; system names do not.
         internal string? GetProblem(string name, out bool resolvesToField)
         {
             resolvesToField = false;
             if (string.IsNullOrWhiteSpace(name))
             {
+                resolvesToField = name is not null;
                 return "has a blank name and cannot be addressed";
             }
 

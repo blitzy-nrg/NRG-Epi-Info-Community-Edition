@@ -31,8 +31,9 @@ namespace EpiInfo.Api.Services;
 /// store written.
 /// </para>
 /// <para>
-/// The class holds no mutable state, so one instance serves every request at once. It writes no log: the store's
-/// record writer is the only source of write audit events, and no message this class raises carries a value.
+/// The class holds no mutable state; the composition root creates one per request, sharing that request's store
+/// and permission reader. It writes no log: the store's record writer is the only source of write audit events,
+/// and no message this class raises carries a value.
 /// </para>
 /// </remarks>
 public sealed class RecordService

@@ -8,6 +8,7 @@ using EpiInfo.Api.OpenApi;
 using EpiInfo.Api.Services;
 using EpiInfo.CheckCode;
 using EpiInfo.Data;
+using EpiInfo.Data.Metadata;
 using EpiInfo.Data.Permissions;
 using EpiInfo.Domain;
 using EpiInfo.Domain.Permissions;
@@ -52,7 +53,9 @@ public static class ApiApplication
     /// <c>builder.WebHost.UseUrls</c> or an in-memory configuration source.</description></item>
     /// </list>
     /// The connection string, the command timeout and the client dist directory are all read after the callback
-    /// returns, so configuration values it adds take effect.
+    /// returns, so configuration values it adds take effect. The store, permission reader and their consumers are
+    /// scoped to the request; the store and reader share its form metadata. The database settings and check-code
+    /// interpreter are singletons.
     /// </remarks>
     /// <param name="args">The host's command-line arguments, such as <c>--environment Development</c>.</param>
     /// <param name="configure">Optional configuration and service overrides.</param>
@@ -75,15 +78,16 @@ public static class ApiApplication
         });
 
         builder.Services.AddSingleton<DataStoreOptions>(CreateDataStoreOptions);
-        builder.Services.AddSingleton<IDataStore>(services => new SqlServerDataStore(services.GetRequiredService<DataStoreOptions>()));
-        builder.Services.AddSingleton<IFormPermissions>(services => new PermissionReader(services.GetRequiredService<DataStoreOptions>()));
+        builder.Services.AddScoped<FormLoadScope>();
+        builder.Services.AddScoped<IDataStore, SqlServerDataStore>();
+        builder.Services.AddScoped<IFormPermissions, PermissionReader>();
         builder.Services.AddSingleton<CheckCodeInterpreter>();
         builder.Services.AddSingleton<ICheckCodeInterpreter>(services => services.GetRequiredService<CheckCodeInterpreter>());
 
-        builder.Services.AddSingleton<FormService>();
-        builder.Services.AddSingleton<RecordService>();
-        builder.Services.AddSingleton<SearchService>();
-        builder.Services.AddSingleton<FieldEventService>();
+        builder.Services.AddScoped<FormService>();
+        builder.Services.AddScoped<RecordService>();
+        builder.Services.AddScoped<SearchService>();
+        builder.Services.AddScoped<FieldEventService>();
 
         configure?.Invoke(builder);
 

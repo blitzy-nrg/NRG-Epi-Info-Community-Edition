@@ -6,6 +6,7 @@ using EpiInfo.Api.Tests.Infrastructure;
 using EpiInfo.Data;
 using EpiInfo.Data.Metadata;
 using EpiInfo.Data.Sql;
+using EpiInfo.Domain.Contracts;
 using Xunit;
 using Xunit.Abstractions;
 using Xunit.Sdk;
@@ -324,9 +325,9 @@ public sealed class MetadataReaderTests : IDisposable
     }
 
     /// <summary>
-    /// C-26: a legal-values field offers exactly the distinct non-null texts of its code table's
-    /// <c>TextColumnName</c>, each as both value and label; an option field offers its 0-based indexes; every other
-    /// field has no option list.
+    /// C-26: a legal-values field offers the distinct texts of its code table's <c>TextColumnName</c>,
+    /// each as both value and label (SQL NULL is blank); an option field offers its 0-based indexes;
+    /// every other field has no option list.
     /// </summary>
     /// <remarks>
     /// The texts are compared as sets: with <c>Sort</c> = 0, the seeded value of every legal-values field, neither
@@ -359,6 +360,47 @@ public sealed class MetadataReaderTests : IDisposable
                     break;
             }
         }
+    }
+
+    /// <summary>Structural loading skips the option batch and still builds the same record schema.</summary>
+    [Theory]
+    [InlineData(CaseReport, false)]
+    [InlineData(FoodHistory, true)]
+    public async Task StructuralLoadSkipsTheLegalValueBatch(string form, bool hasCodeLists)
+    {
+        await using var host = await StartHostAsync();
+        var viewId = (await ReadFormSummariesAsync(host))[form].ViewId;
+        var session = new SqlSession(new DataStoreOptions { ConnectionString = fixture.Database.ConnectionString });
+
+        await session.WithConnectionAsync(async runner =>
+        {
+            var connection = runner.Connection;
+            connection.StatisticsEnabled = true;
+            connection.ResetStatistics();
+            var structure = await MetadataReader.LoadStructureAsync(runner, viewId);
+            var structureTrips = Assert.IsType<long>(connection.RetrieveStatistics()["ServerRoundtrips"]);
+
+            connection.ResetStatistics();
+            var full = await MetadataReader.LoadAsync(runner, viewId);
+            var fullTrips = Assert.IsType<long>(connection.RetrieveStatistics()["ServerRoundtrips"]);
+            connection.StatisticsEnabled = false;
+
+            Assert.False(structure.OptionsRead);
+            Assert.True(full.OptionsRead);
+            Assert.Equal(structureTrips + (hasCodeLists ? 1 : 0), fullTrips);
+            Assert.Equal(full.Schema.Fields.Select(field => field.Name), structure.Schema.Fields.Select(field => field.Name));
+
+            var fullFields = full.Definition.Pages.SelectMany(page => page.Fields)
+                .Where(field => field.FieldType == FieldType.LegalValues).ToArray();
+            var structuralFields = structure.Definition.Pages.SelectMany(page => page.Fields)
+                .Where(field => field.FieldType == FieldType.LegalValues).ToArray();
+            Assert.Equal(hasCodeLists, fullFields.Length > 0);
+            Assert.Equal(fullFields.Select(field => field.Name), structuralFields.Select(field => field.Name));
+            Assert.All(fullFields, field => Assert.NotEmpty(Require(field.Options, $"{form}.{field.Name} has no options")));
+            Assert.All(structuralFields, field => Assert.Empty(Require(field.Options, $"{form}.{field.Name} has no options")));
+
+            output.WriteLine($"{form}: structural load {structureTrips} SQL round trips; full load {fullTrips}.");
+        }, Ct);
     }
 
     // The code table and column are resolved from metaFields.SourceTableName and TextColumnName in the catalog,
@@ -758,7 +800,7 @@ public sealed class MetadataReaderTests : IDisposable
         return new FormMetadata(viewName, fields, catalog);
     }
 
-    // Every non-null value of the code column, as invariant text, with case variants kept apart.
+    // The distinct invariant texts of the code column; NULL is blank and case variants stay distinct.
     private async Task<HashSet<string>> ReadCodeTextsAsync(string table, string column)
     {
         var sql = $"SELECT {Quote(column)} FROM {Quote(Schema)}.{Quote(table)}";
@@ -769,10 +811,9 @@ public sealed class MetadataReaderTests : IDisposable
         var texts = new HashSet<string>(StringComparer.Ordinal);
         while (await reader.ReadAsync(Ct))
         {
-            if (!await reader.IsDBNullAsync(0, Ct))
-            {
-                texts.Add(Convert.ToString(reader.GetValue(0), CultureInfo.InvariantCulture) ?? string.Empty);
-            }
+            texts.Add(await reader.IsDBNullAsync(0, Ct)
+                ? string.Empty
+                : Convert.ToString(reader.GetValue(0), CultureInfo.InvariantCulture) ?? string.Empty);
         }
 
         return texts;

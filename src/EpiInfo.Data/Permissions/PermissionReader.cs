@@ -1,3 +1,4 @@
+using System.Globalization;
 using EpiInfo.Data.Metadata;
 using EpiInfo.Data.Sql;
 using EpiInfo.Domain.Exceptions;
@@ -11,17 +12,15 @@ namespace EpiInfo.Data.Permissions;
 /// </summary>
 /// <remarks>
 /// <para>
-/// A form's data tables are its base table and every page table that resolved in the catalog, each in its catalog
-/// spelling, taken from the form schema that <see cref="MetadataReader.LoadAsync"/> builds in the same call. A page
-/// whose table is missing is left out here, as it is left out of every read and write.
-/// <see cref="FormPermissions.CanInsert"/> holds only when the login has INSERT on every one of those tables, and
-/// <see cref="FormPermissions.CanUpdate"/> only when it has UPDATE on every one of them.
+/// The base table and every resolved page table are checked with <c>HAS_PERMS_BY_NAME</c> in one statement per
+/// bounded batch, with each schema-qualified, bracket-quoted catalog name bound as a parameter. All batches run.
+/// Each flag independently requires a result of 1 for its operation on every table; missing, NULL, and duplicate
+/// results cannot grant permission. The check uses the login <see cref="SqlSession"/> connects with, without impersonation.
 /// </para>
 /// <para>
-/// Each table is checked with <c>HAS_PERMS_BY_NAME</c>, with its schema-qualified, bracket-quoted name
-/// (<c>[dbo].[CaseReport1]</c>) bound as a parameter, never written in the statement text. A result other than 1,
-/// including the NULL returned for a securable the login cannot see, counts as denied. Permissions are evaluated
-/// for the login <see cref="SqlSession"/> connects with; nothing impersonates another principal.
+/// An unresolved page is still left out of every read and write. An object-level DENY can hide a table from the
+/// catalog even when the login has a broader grant. Only a sysadmin or the database owner (dbo) is guaranteed
+/// to see the complete catalog. When a page is unresolved, both flags are denied for other logins.
 /// </para>
 /// <para>
 /// Legacy <c>Epi.Data.SqlServer/SqlDatabase.cs</c> (L1804-1918) checked every table of the database for four
@@ -31,15 +30,18 @@ namespace EpiInfo.Data.Permissions;
 /// not reproduced, so update permission covers the base table and every page table independently of insert.
 /// </para>
 /// <para>
-/// The reader only reads: it issues no write and runs no check code. It holds only its immutable session, so one
-/// instance is shared by every request.
+/// With a <see cref="FormLoadScope"/>, permission and store calls share the form metadata read for that request.
+/// Without a scope, every call reads the form metadata. No metadata is kept for the next request, so it sees
+/// changes to metadata or schema. Only metadata is reused; each permission check issues its own queries and
+/// never writes or runs check code.
 /// </para>
 /// </remarks>
 public sealed class PermissionReader : IFormPermissions
 {
-    private const string ObjectParameter = "object";
+    // One parameter per table, below SQL Server's 2,100-parameter limit.
+    internal const int MaxTablesPerStatement = 1000;
 
-    private const string PermissionQuery = "SELECT HAS_PERMS_BY_NAME(@object, 'OBJECT', 'INSERT') AS [CanInsert], HAS_PERMS_BY_NAME(@object, 'OBJECT', 'UPDATE') AS [CanUpdate]";
+    private const int CatalogOrdinal = -1;
 
     // HAS_PERMS_BY_NAME answers 1 for granted, 0 for denied and NULL for a securable that is unknown or not
     // visible to the login.
@@ -67,20 +69,39 @@ public sealed class PermissionReader : IFormPermissions
         _session = new SqlSession(options);
     }
 
+    /// <summary>Creates the reader with metadata shared within one request.</summary>
+    /// <param name="options">The connection string and the command timeout, shared with the store.</param>
+    /// <param name="scope">The metadata scope for the request.</param>
+    /// <exception cref="ArgumentNullException"><paramref name="options"/> or <paramref name="scope"/> is null.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">
+    /// <see cref="DataStoreOptions.CommandTimeoutSeconds"/> is below
+    /// <see cref="DataStoreOptions.MinimumCommandTimeoutSeconds"/>.
+    /// </exception>
+    public PermissionReader(DataStoreOptions options, FormLoadScope scope) : this(options)
+    {
+        ArgumentNullException.ThrowIfNull(scope);
+        LoadScope = scope;
+    }
+
+    internal FormLoadScope? LoadScope { get; }
+
     /// <summary>
     /// Returns the INSERT and UPDATE permissions that the configured login holds on the base table and every
     /// resolved page table of the form <paramref name="viewId"/>, read on one connection.
     /// </summary>
     /// <remarks>
-    /// The form's metadata is read first, on the same connection and outside any transaction, so an unknown form
-    /// fails before any permission is checked. Once both permissions are known to be denied, the remaining tables
-    /// are not checked. The call writes nothing.
+    /// The form is resolved before any permission is checked, using the request's metadata if available or
+    /// reading it on this call's connection. One statement per batch checks both operations on all its tables and,
+    /// only when a declared page did not resolve, checks whether the login's catalog view is authoritative. An
+    /// object-level DENY can hide a table, so only sysadmin or dbo is trusted to see the complete catalog. Every
+    /// batch runs even if an earlier one denies both flags. Unresolved pages stay out of persistence; this call
+    /// writes nothing.
     /// </remarks>
     /// <param name="viewId">The form's <c>metaViews.ViewId</c>.</param>
     /// <param name="ct">Cancels the call; it is carried by every command.</param>
     /// <returns>
-    /// <see cref="FormPermissions.CanInsert"/> true only with INSERT on every data table of the form, and
-    /// <see cref="FormPermissions.CanUpdate"/> true only with UPDATE on every one of them.
+    /// Each flag is true only with its corresponding permission on the base and every resolved page table.
+    /// If any declared page is unresolved and the catalog is not confirmed complete, both flags are false.
     /// </returns>
     /// <exception cref="FormNotFoundException"><paramref name="viewId"/> is not in <c>metaViews</c>.</exception>
     /// <exception cref="InvalidOperationException">
@@ -95,27 +116,88 @@ public sealed class PermissionReader : IFormPermissions
         _session.WithConnectionAsync(
             async runner =>
             {
-                var form = await MetadataReader.LoadAsync(runner, viewId);
+                var form = await (LoadScope?.GetAsync(runner, viewId, requireOptions: false)
+                    ?? MetadataReader.LoadStructureAsync(runner, viewId));
 
                 var canInsert = true;
                 var canUpdate = true;
-                foreach (var table in DataTables(form.Schema))
+                foreach (var statement in BuildStatements(form.Schema))
                 {
-                    var parameters = new DbParameters().AddLookupText(ObjectParameter, SqlIdentifier.Table(table));
-                    var row = await runner.QuerySingleOrDefaultAsync<PermissionRow>(PermissionQuery, parameters);
-
-                    canInsert &= row?.CanInsert == Granted;
-                    canUpdate &= row?.CanUpdate == Granted;
-
-                    if (!canInsert && !canUpdate)
-                    {
-                        break;
-                    }
+                    var rows = await runner.QueryAsync<PermissionRow>(statement.Sql, statement.Parameters);
+                    var permissions = Aggregate(statement.TableCount, statement.ChecksCatalog, rows);
+                    canInsert &= permissions.CanInsert;
+                    canUpdate &= permissions.CanUpdate;
                 }
 
                 return new FormPermissions(canInsert, canUpdate);
             },
             ct);
+
+    /// <summary>Builds parameterized statements with one result per table ordinal in each batch.</summary>
+    /// <remarks>When needed, ordinal -1 reports catalog completeness alongside the table results.</remarks>
+    internal static IEnumerable<PermissionStatement> BuildStatements(FormSchema schema)
+    {
+        var checksCatalog = schema.UnresolvedPageIds.Count != 0;
+        foreach (var tables in DataTables(schema).Chunk(MaxTablesPerStatement))
+        {
+            var parameters = new DbParameters();
+            var values = new string[tables.Length];
+            for (var ordinal = 0; ordinal < tables.Length; ordinal++)
+            {
+                var name = "object" + ordinal.ToString(CultureInfo.InvariantCulture);
+                values[ordinal] = string.Create(CultureInfo.InvariantCulture, $"({ordinal}, @{name})");
+                parameters.AddLookupText(name, SqlIdentifier.Table(tables[ordinal]));
+            }
+
+            var sql =
+                $"""
+                SELECT t.[Ordinal], HAS_PERMS_BY_NAME(t.[ObjectName], 'OBJECT', 'INSERT') AS [CanInsert],
+                       HAS_PERMS_BY_NAME(t.[ObjectName], 'OBJECT', 'UPDATE') AS [CanUpdate],
+                       CAST(NULL AS int) AS [CatalogComplete]
+                FROM (VALUES {string.Join(", ", values)}) AS t([Ordinal], [ObjectName])
+                """;
+            if (checksCatalog)
+            {
+                sql += "\n" + string.Create(CultureInfo.InvariantCulture,
+                    $"""
+                    UNION ALL
+                    SELECT {CatalogOrdinal}, NULL, NULL,
+                           CASE WHEN IS_SRVROLEMEMBER(N'sysadmin') = 1 OR DATABASE_PRINCIPAL_ID() = 1 THEN 1 ELSE 0 END
+                    """);
+            }
+
+            yield return new PermissionStatement(sql, parameters, tables.Length, checksCatalog);
+        }
+    }
+
+    /// <summary>Requires permission evidence for every table and a complete catalog when a page did not resolve.</summary>
+    internal static FormPermissions Aggregate(int tableCount, bool checksCatalog, IReadOnlyList<PermissionRow> rows)
+    {
+        var byOrdinal = new Dictionary<int, PermissionRow>(rows.Count);
+        foreach (var row in rows)
+        {
+            if (!byOrdinal.TryAdd(row.Ordinal, row))
+            {
+                return new FormPermissions(false, false);
+            }
+        }
+
+        if (checksCatalog && byOrdinal.GetValueOrDefault(CatalogOrdinal)?.CatalogComplete != 1)
+        {
+            return new FormPermissions(false, false);
+        }
+
+        var canInsert = true;
+        var canUpdate = true;
+        for (var ordinal = 0; ordinal < tableCount; ordinal++)
+        {
+            var table = byOrdinal.GetValueOrDefault(ordinal);
+            canInsert &= table?.CanInsert == Granted;
+            canUpdate &= table?.CanUpdate == Granted;
+        }
+
+        return new FormPermissions(canInsert, canUpdate);
+    }
 
     // The base table, then each resolved page table in the schema's Position order, each checked once.
     private static IReadOnlyList<string> DataTables(FormSchema schema)
@@ -133,10 +215,7 @@ public sealed class PermissionReader : IFormPermissions
         return tables;
     }
 
-    private sealed class PermissionRow
-    {
-        public int? CanInsert { get; set; }
+    internal sealed record PermissionStatement(string Sql, DbParameters Parameters, int TableCount, bool ChecksCatalog);
 
-        public int? CanUpdate { get; set; }
-    }
+    internal sealed record PermissionRow(int Ordinal, int? CanInsert, int? CanUpdate, int? CatalogComplete);
 }

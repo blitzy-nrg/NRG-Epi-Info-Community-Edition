@@ -407,7 +407,49 @@ internal sealed class SqlCommandRunner
         }
 
         await using var reader = await Connection.ExecuteReaderAsync(Command(sql, p));
+        var result = await ReadRowsAsync(reader, maxRows);
+        if (result.Count == maxRows)
+        {
+            return result;
+        }
 
+        // Preserve Dapper's buffered-query behavior: discard later result sets, but not their errors.
+        while (await reader.NextResultAsync(Token))
+        {
+            Token.ThrowIfCancellationRequested();
+        }
+
+        return result;
+    }
+
+    /// <summary>Runs one command and buffers every result set, using the same row and value rules as
+    /// <see cref="QueryRowsAsync"/>.</summary>
+    /// <param name="sql">The batch text: quoted identifiers, keywords and parameter references only.</param>
+    /// <param name="p">The bound parameters, or null for none.</param>
+    /// <returns>The result sets in statement order, including a collection for each empty set.</returns>
+    internal async Task<IReadOnlyList<IReadOnlyList<IReadOnlyDictionary<string, object?>>>> QueryRowSetsAsync(
+        string sql,
+        DbParameters? p = null)
+    {
+        await using var reader = await Connection.ExecuteReaderAsync(Command(sql, p));
+        var result = new List<IReadOnlyList<IReadOnlyDictionary<string, object?>>>();
+        do
+        {
+            if (reader.FieldCount > 0)
+            {
+                result.Add(await ReadRowsAsync(reader, maxRows: null));
+            }
+        }
+        while (await reader.NextResultAsync(Token));
+
+        return result;
+    }
+
+    // Reads the current result set's rows, stopping once maxRows rows are read when it is set.
+    private async Task<IReadOnlyList<IReadOnlyDictionary<string, object?>>> ReadRowsAsync(
+        DbDataReader reader,
+        int? maxRows)
+    {
         var result = new List<IReadOnlyDictionary<string, object?>>();
         while (await reader.ReadAsync(Token))
         {
@@ -426,12 +468,6 @@ internal sealed class SqlCommandRunner
             {
                 return result;
             }
-        }
-
-        // Preserve Dapper's buffered-query behavior: discard later result sets, but not their errors.
-        while (await reader.NextResultAsync(Token))
-        {
-            Token.ThrowIfCancellationRequested();
         }
 
         return result;

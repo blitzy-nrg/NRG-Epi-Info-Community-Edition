@@ -212,7 +212,7 @@ internal static class PhysicalSchema
             throw new ArgumentException("The page and field lists must not hold a null entry.", nameof(raw));
         }
 
-        var tables = IndexCatalog(catalog);
+        var tables = new NameIndex<CatalogTable>(IndexCatalog(catalog), TableNameOf);
         var notes = new NoteList(raw.View.Name);
 
         var baseEntry = ResolveBaseTable(tables, raw.View.Name, notes);
@@ -236,9 +236,9 @@ internal static class PhysicalSchema
             notes.ToReadOnly());
     }
 
-    private static CatalogTable? ResolveBaseTable(IReadOnlyList<CatalogTable> tables, string formName, NoteList notes)
+    private static CatalogTable? ResolveBaseTable(NameIndex<CatalogTable> tables, string formName, NoteList notes)
     {
-        var match = Match(tables, formName, TableNameOf);
+        var match = tables.Match(formName);
         switch (match)
         {
             case { Value: { } table }:
@@ -290,7 +290,7 @@ internal static class PhysicalSchema
     private static PhysicalColumn? ResolveBaseColumn(
         CatalogTable baseTable, string name, string consequence, NoteList notes)
     {
-        var match = Match(baseTable.Columns, name, ColumnNameOf);
+        var match = baseTable.Columns.Match(name);
         switch (match)
         {
             case { Value: { } column }:
@@ -308,7 +308,7 @@ internal static class PhysicalSchema
     }
 
     private static ResolvedPage[] ResolvePages(
-        IReadOnlyList<CatalogTable> tables,
+        NameIndex<CatalogTable> tables,
         RawFormMetadata raw,
         Dictionary<int, CatalogTable> pageTables,
         NoteList notes)
@@ -322,10 +322,10 @@ internal static class PhysicalSchema
             const string LeftOut = "the page is left out of reads and writes";
 
             pages[i] = new ResolvedPage(page.PageId, page.Position, null, null);
-            switch (Match(tables, expected, TableNameOf))
+            switch (tables.Match(expected))
             {
                 case { Value: { } table }:
-                    switch (Match(table.Columns, BaseColumnNames.GlobalRecordId, ColumnNameOf))
+                    switch (table.Columns.Match(BaseColumnNames.GlobalRecordId))
                     {
                         case { Value: { } key }:
                             pages[i] = new ResolvedPage(page.PageId, page.Position, table.Name, key.Name);
@@ -380,7 +380,7 @@ internal static class PhysicalSchema
             }
             else
             {
-                switch (Match(table.Columns, field.Name, ColumnNameOf))
+                switch (table.Columns.Match(field.Name))
                 {
                     case { Value: { } match }:
                         column = Resolved(match);
@@ -407,7 +407,7 @@ internal static class PhysicalSchema
     }
 
     private static Dictionary<int, CodeTableRef> ResolveCodeTables(
-        IReadOnlyList<CatalogTable> tables, RawField[] fields, NoteList notes)
+        NameIndex<CatalogTable> tables, RawField[] fields, NoteList notes)
     {
         const string NotRead = "its option list is not read";
         var codeTables = new Dictionary<int, CodeTableRef>();
@@ -420,10 +420,10 @@ internal static class PhysicalSchema
 
             // A plain missing code table is noted by the metadata reader, and only for legal-values fields,
             // the one type whose behaviour it changes.
-            switch (Match(tables, field.SourceTableName, TableNameOf))
+            switch (tables.Match(field.SourceTableName))
             {
                 case { Value: { } table }:
-                    switch (Match(table.Columns, field.TextColumnName, ColumnNameOf))
+                    switch (table.Columns.Match(field.TextColumnName))
                     {
                         case { Value: { } column }:
                             var reference = new CodeTableRef(table.Name, column.Name, column.TypeName ?? string.Empty);
@@ -483,50 +483,44 @@ internal static class PhysicalSchema
         }
 
         return tableOrder
-            .Select(name => new CatalogTable(name, columnsByTable[name].AsReadOnly()))
+            .Select(name => new CatalogTable(name, new NameIndex<CatalogColumn>(columnsByTable[name], ColumnNameOf)))
             .ToArray();
     }
 
-    // The one matching rule for tables, columns and code tables: the ordinal candidates decide when there are
-    // any, otherwise the case-insensitive ones; exactly one candidate resolves, more than one is ambiguous.
-    private static NameMatch<T> Match<T>(IReadOnlyList<T> candidates, string? name, Func<T, string> nameOf)
-        where T : class
+    private sealed class NameIndex<T> where T : class
     {
-        if (string.IsNullOrWhiteSpace(name))
-        {
-            return default;
-        }
+        private readonly Dictionary<string, (T First, int Count)> _ordinal = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, (T First, int Count)> _ignoreCase = new(StringComparer.OrdinalIgnoreCase);
 
-        var match = Count(candidates, name, nameOf, StringComparison.Ordinal);
-        if (match.Kind == MatchKind.Missing)
+        public NameIndex(IReadOnlyList<T> candidates, Func<T, string> nameOf)
         {
-            match = Count(candidates, name, nameOf, StringComparison.OrdinalIgnoreCase);
-        }
-
-        return match;
-    }
-
-    private static NameMatch<T> Count<T>(
-        IReadOnlyList<T> candidates, string name, Func<T, string> nameOf, StringComparison comparison)
-        where T : class
-    {
-        T? first = null;
-        var count = 0;
-        foreach (var candidate in candidates)
-        {
-            if (string.Equals(nameOf(candidate), name, comparison))
+            foreach (var candidate in candidates)
             {
-                first ??= candidate;
-                count++;
+                var name = nameOf(candidate);
+                Add(_ordinal, name, candidate);
+                Add(_ignoreCase, name, candidate);
             }
         }
 
-        return count switch
+        // Blank names miss. Look up the ordinal entry first, falling back to the case-insensitive index only
+        // when it is absent. Exactly one candidate resolves; more than one is ambiguous.
+        public NameMatch<T> Match(string? name)
         {
-            0 => default,
-            1 => new NameMatch<T>(MatchKind.Resolved, first),
-            _ => new NameMatch<T>(MatchKind.Ambiguous, null),
-        };
+            if (string.IsNullOrWhiteSpace(name)
+                || (!_ordinal.TryGetValue(name, out var match) && !_ignoreCase.TryGetValue(name, out match)))
+            {
+                return default;
+            }
+
+            return match.Count == 1
+                ? new NameMatch<T>(MatchKind.Resolved, match.First)
+                : new NameMatch<T>(MatchKind.Ambiguous, null);
+        }
+
+        private static void Add(Dictionary<string, (T First, int Count)> index, string name, T candidate) =>
+            index[name] = index.TryGetValue(name, out var existing)
+                ? (existing.First, existing.Count + 1)
+                : (candidate, 1);
     }
 
     private static PhysicalColumn Resolved(CatalogColumn column) =>
@@ -594,7 +588,7 @@ internal static class PhysicalSchema
 
     private sealed record CatalogColumn(string Name, string? TypeName, short? MaxLength, int? CodePage);
 
-    private sealed record CatalogTable(string Name, IReadOnlyList<CatalogColumn> Columns);
+    private sealed record CatalogTable(string Name, NameIndex<CatalogColumn> Columns);
 
     // Dapper binds settable properties by column name, whatever the SQL type's exact CLR mapping.
     private sealed class CatalogRowData

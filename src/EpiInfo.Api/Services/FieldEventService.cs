@@ -22,8 +22,9 @@ namespace EpiInfo.Api.Services;
 /// </para>
 /// <para>
 /// It only reads: the store supplies the definition and the program, and nothing is written. It holds no mutable
-/// state, so one instance serves every request at once. Field values never reach the log or an error message;
-/// messages name fields, and the logged diagnostics carry form, line, command and message only.
+/// state; the composition root creates one per request, sharing that request's store. Field values never reach
+/// the log or an error message; messages name fields, and the logged diagnostics carry form, line, command and
+/// message only.
 /// </para>
 /// </remarks>
 public sealed class FieldEventService

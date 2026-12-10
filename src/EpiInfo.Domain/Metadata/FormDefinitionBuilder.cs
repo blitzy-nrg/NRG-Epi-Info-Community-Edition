@@ -101,8 +101,9 @@ public static class FormDefinitionBuilder
     /// </description></item>
     /// <item><description>
     /// Each page holds every non-system row with its <c>PageId</c>, labels, groups and unsupported fields
-    /// included, ordered by <c>TabIndex</c> (null last), then <c>FieldId</c>. Rows with blank, system or shared
-    /// case-insensitive names remain on their pages but are not published as data fields.
+    /// included, ordered by raw <c>TabIndex</c>, then <c>FieldId</c>. Missing indexes sort last and are emitted as
+    /// <c>int.MaxValue</c>. Rows with blank, system or shared case-insensitive names remain on their pages but are
+    /// not published as data fields.
     /// </description></item>
     /// <item><description>
     /// <see cref="FormDefinition.GridColumns"/> holds the first 8 data fields in that order.
@@ -384,11 +385,10 @@ public static class FormDefinitionBuilder
         return new FieldDef(field.Name, type, prompt, tabIndex, pageId, false, null, validation, options);
     }
 
-    // The contract carries TabIndex as an integer, while metaFields.TabIndex is a decimal; ordering uses the raw
-    // decimal, so truncating here never changes the field order, and clamping keeps an out-of-range value from
-    // throwing.
+    // Present indexes are ordered by the raw decimal, then truncated and clamped for the integer contract.
+    // A missing index sorts last and is emitted as int.MaxValue to keep the DTO indexes non-decreasing.
     private static int ToTabIndex(decimal? tabIndex) =>
-        tabIndex is decimal value ? (int)Math.Clamp(decimal.Truncate(value), int.MinValue, int.MaxValue) : 0;
+        tabIndex is decimal value ? (int)Math.Clamp(decimal.Truncate(value), int.MinValue, int.MaxValue) : int.MaxValue;
 
     private static string? EmptyToNull(string? value) => string.IsNullOrEmpty(value) ? null : value;
 
@@ -499,30 +499,21 @@ public static class FormDefinitionBuilder
         return Array.AsReadOnly(options);
     }
 
-    // Like legacy DataView.ToTable(true, ...), keep the first occurrence of each exact text; case variants remain.
+    // The reader owns first-occurrence selection; the definition projects the code list in the order given.
     private static IReadOnlyList<FieldOption> LegalValueList(RawField field, NoteSink notes)
     {
-        IReadOnlyList<FieldOption> options;
-        if (field.CodeList is null)
+        if (field.CodeList is not { } texts)
         {
             notes.SeededSchema(field.Name, $"Code table of {field.Name} was not read.");
-            options = ReadOnlyCollection<FieldOption>.Empty;
+            return ReadOnlyCollection<FieldOption>.Empty;
         }
-        else
-        {
-            var seen = new HashSet<string>(StringComparer.Ordinal);
-            var kept = new List<string>();
-            foreach (var entry in field.CodeList)
-            {
-                // Keep a blank code-table entry: selecting it is the empty value, stored as NULL.
-                var text = entry ?? string.Empty;
-                if (seen.Add(text))
-                {
-                    kept.Add(text);
-                }
-            }
 
-            options = Array.AsReadOnly(kept.Select(text => new FieldOption(text, text)).ToArray());
+        var options = new FieldOption[texts.Count];
+        for (var i = 0; i < options.Length; i++)
+        {
+            // A blank is a choice; a null entry breaks the reader's code-list contract.
+            var text = texts[i] ?? throw new ArgumentException("The code list holds a null entry.");
+            options[i] = new FieldOption(text, text);
         }
 
         if (!field.Sort)
@@ -533,7 +524,7 @@ public static class FormDefinitionBuilder
                 + "in query order; neither legacy nor this application guarantees an order when Sort = 0.");
         }
 
-        return options;
+        return Array.AsReadOnly(options);
     }
 
     private static void NoteColumnProblem(

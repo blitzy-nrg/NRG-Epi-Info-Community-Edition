@@ -487,6 +487,8 @@ public sealed class SearchCriterionParserTests
     [Theory]
     [InlineData("nOpE")]
     [InlineData(" Age")]
+    [InlineData(" ")]
+    [InlineData("\t")]
     public void UnknownFieldIsKeyedByTheNameAsSupplied(string name)
     {
         var outcome = ValidateCriteria(new SearchCriterion(name, "x"));
@@ -505,6 +507,8 @@ public sealed class SearchCriterionParserTests
     [InlineData("recstatus", "RecStatus")]
     [InlineData("GLOBALRECORDID", "GlobalRecordId")]
     [InlineData("fkey", "FKEY")]
+    [InlineData("", "")]
+    [InlineData(" \t ", " \t ")]
     public void NonDataAndSystemFieldsAreUnsupportedUnderTheirStoredName(string name, string storedName)
     {
         var outcome = ValidateCriteria(new SearchCriterion(name, "x"));
@@ -727,6 +731,8 @@ public sealed class SearchCriterionParserTests
                     "Choice", FieldType.Option, "Choice", 3, 2,
                     options: [new FieldOption(0, "No"), new FieldOption(1, "Yes")]),
                 Field("Photo", FieldType.Unsupported, "Photo", 4, 2, unsupportedType: "Image"),
+                Field("", FieldType.Unsupported, "", 5, 2, unsupportedType: "Text"),
+                Field(" \t ", FieldType.Unsupported, "", 6, 2, unsupportedType: "Text"),
             ]),
         ];
 

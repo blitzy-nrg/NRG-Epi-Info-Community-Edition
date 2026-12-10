@@ -145,6 +145,13 @@ internal sealed class FormSchema
     internal IReadOnlyList<SchemaPage> Pages { get; }
 
     /// <summary>
+    /// Declared <c>metaPages.PageId</c> values in <c>Position</c>, then <c>PageId</c>, order whose table was missing,
+    /// ambiguous, or had no resolvable <c>GlobalRecordId</c>. Permission checks account for these pages even though
+    /// persistence skips them.
+    /// </summary>
+    internal IReadOnlyList<int> UnresolvedPageIds { get; private init; } = [];
+
+    /// <summary>
     /// The data fields in definition order (pages by position, fields by tab index), one per entry of a record's
     /// <c>values</c>.
     /// </summary>
@@ -201,8 +208,8 @@ internal sealed class FormSchema
             OptionalBaseColumn(resolution, BaseColumnNames.LastSaveLogonName),
             OptionalBaseColumn(resolution, BaseColumnNames.LastSaveTime));
 
-        var pages = ResolvedPages(resolution.Pages);
-        var pagesById = new Dictionary<int, SchemaPage>(pages.Length);
+        var (pages, unresolvedPageIds) = ResolvedPages(resolution.Pages);
+        var pagesById = new Dictionary<int, SchemaPage>(pages.Count);
         foreach (var page in pages)
         {
             if (!pagesById.TryAdd(page.PageId, page))
@@ -249,10 +256,13 @@ internal sealed class FormSchema
             definition,
             resolution.BaseTable,
             baseColumns,
-            Array.AsReadOnly(pages),
+            pages,
             fields.AsReadOnly(),
             fieldsByName,
-            Array.AsReadOnly(gridFields));
+            Array.AsReadOnly(gridFields))
+        {
+            UnresolvedPageIds = unresolvedPageIds,
+        };
     }
 
     /// <summary>Finds a data field by name, ignoring case.</summary>
@@ -378,6 +388,19 @@ internal sealed class FormSchema
         return includeDeleted ? "1 = 1" : column + " = 1";
     }
 
+    /// <summary>Writes the shared base-table count without SQL parameters.</summary>
+    /// <remarks>
+    /// This is the sole builder for the single count at Read Committed and for statement 1 of list and search,
+    /// which takes the base-table locks under Serializable before any page table is read.
+    /// </remarks>
+    /// <param name="includeDeleted">True to count every record, false to count active records only.</param>
+    /// <param name="alias">The calling statement's base alias, for example <c>b</c>.</param>
+    /// <returns>The complete count statement.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="alias"/> is null.</exception>
+    /// <exception cref="ArgumentException"><paramref name="alias"/> is not a plain alias.</exception>
+    internal string BaseCount(bool includeDeleted, string alias) =>
+        $"SELECT COUNT(*) FROM {BaseRef} AS {alias} WHERE {StatusPredicate(includeDeleted, alias)}";
+
     /// <summary>
     /// Writes the result columns of the given fields as <c>&lt;page alias&gt;.[&lt;column&gt;] AS [f&lt;Index&gt;]</c>,
     /// separated by commas, in the order given.
@@ -467,27 +490,29 @@ internal sealed class FormSchema
     private static string ResultName(SchemaField field) =>
         "f" + field.Index.ToString(CultureInfo.InvariantCulture);
 
-    private static SchemaPage[] ResolvedPages(IReadOnlyList<ResolvedPage> resolvedPages)
+    private static (IReadOnlyList<SchemaPage> Pages, IReadOnlyList<int> UnresolvedPageIds) ResolvedPages(
+        IReadOnlyList<ResolvedPage> resolvedPages)
     {
-        var usable = new List<(ResolvedPage Page, string Table, string Key)>();
-        foreach (var page in resolvedPages)
+        var pages = new List<SchemaPage>();
+        var unresolvedPageIds = new List<int>();
+        foreach (var page in resolvedPages.OrderBy(page => page.Position).ThenBy(page => page.PageId))
         {
             if (page is { Table: { Length: > 0 } table, GlobalRecordIdColumn: { Length: > 0 } key })
             {
-                usable.Add((page, table, key));
+                pages.Add(new SchemaPage(
+                    page.PageId,
+                    page.Position,
+                    table,
+                    key,
+                    "p" + pages.Count.ToString(CultureInfo.InvariantCulture)));
+            }
+            else
+            {
+                unresolvedPageIds.Add(page.PageId);
             }
         }
 
-        return usable
-            .OrderBy(entry => entry.Page.Position)
-            .ThenBy(entry => entry.Page.PageId)
-            .Select((entry, i) => new SchemaPage(
-                entry.Page.PageId,
-                entry.Page.Position,
-                entry.Table,
-                entry.Key,
-                "p" + i.ToString(CultureInfo.InvariantCulture)))
-            .ToArray();
+        return (pages.AsReadOnly(), unresolvedPageIds.AsReadOnly());
     }
 
     private static SchemaField BuildField(

@@ -69,7 +69,10 @@ public sealed class PermissionTests(IntegrationFixture fixture)
 
         // With a real database and no replacement, the host keeps the application's SQL Server reader, so the
         // values below come from the database and not from an allow-all fake.
-        Assert.IsType<PermissionReader>(host.Services.GetRequiredService<IFormPermissions>());
+        using (var scope = host.Services.CreateScope())
+        {
+            Assert.IsType<PermissionReader>(scope.ServiceProvider.GetRequiredService<IFormPermissions>());
+        }
 
         using var response = await host.Client.GetAsync(FormPath(viewId), ct);
         var body = await ReadJsonAsync(response, HttpStatusCode.OK, $"GET {formName} definition", ct);

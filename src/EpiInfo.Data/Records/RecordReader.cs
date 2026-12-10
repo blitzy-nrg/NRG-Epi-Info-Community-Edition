@@ -102,7 +102,7 @@ internal static class RecordReader
     {
         ArgumentNullException.ThrowIfNull(schema);
 
-        return $"SELECT COUNT(*) FROM {schema.BaseRef} AS {BaseAlias} WHERE {schema.StatusPredicate(includeDeleted, BaseAlias)}";
+        return schema.BaseCount(includeDeleted, BaseAlias);
     }
 
     /// <summary>

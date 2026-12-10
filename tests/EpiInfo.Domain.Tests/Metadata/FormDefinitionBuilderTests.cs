@@ -62,9 +62,14 @@ public sealed class FormDefinitionBuilderTests
             Field("FirstTab", tabIndex: 1, fieldId: 6),
             Field("EarlierTabbed", tabIndex: int.MaxValue, fieldId: 4)).Definition;
 
-        Assert.Equal(
-            new[] { "FirstTab", "EarlierTabbed", "LaterTabbed", "EarlierUntabbed", "LaterUntabbed" },
-            definition.Pages[0].Fields.Select(field => field.Name));
+        var fields = definition.Pages[0].Fields;
+        var expectedNames = new[] { "FirstTab", "EarlierTabbed", "LaterTabbed", "EarlierUntabbed", "LaterUntabbed" };
+        var tabIndexes = fields.Select(field => field.TabIndex).ToArray();
+
+        Assert.Equal(expectedNames, fields.Select(field => field.Name));
+        Assert.Equal(new[] { 1, int.MaxValue, int.MaxValue, int.MaxValue, int.MaxValue }, tabIndexes);
+        Assert.Equal(tabIndexes.Order(), tabIndexes);
+        Assert.Equal(expectedNames, definition.GridColumns);
     }
 
     [Fact]
@@ -208,8 +213,8 @@ public sealed class FormDefinitionBuilderTests
     [InlineData("uniquekey", FieldClass.System, "system name 'UniqueKey'")]
     [InlineData("globalrecordid", FieldClass.System, "system name 'GlobalRecordId'")]
     [InlineData("fkey", FieldClass.System, "system name 'FKEY'")]
-    [InlineData("", FieldClass.Unknown, "blank name")]
-    [InlineData(" \t ", FieldClass.Unknown, "blank name")]
+    [InlineData("", FieldClass.NonData, "blank name")]
+    [InlineData(" \t ", FieldClass.NonData, "blank name")]
     public void ReservedAndBlankNamesDemoteOtherwiseSupportedDataFields(
         string name, FieldClass expectedClass, string reason)
     {
@@ -221,7 +226,16 @@ public sealed class FormDefinitionBuilderTests
         Assert.Equal(FieldType.Unsupported, field.FieldType);
         Assert.True(field.Unsupported);
         Assert.Equal("Text", field.UnsupportedType);
-        Assert.Equal(expectedClass, index.Resolve(name).Class);
+        var resolution = index.Resolve(name);
+        Assert.Equal(expectedClass, resolution.Class);
+        if (expectedClass == FieldClass.NonData)
+        {
+            Assert.Equal(name, resolution.StoredName);
+            Assert.Same(field, resolution.Field);
+            Assert.Same(definition.Pages[0], resolution.Page);
+            Assert.Equal(new FieldResolution(FieldClass.Unknown, " ", null, null), index.Resolve(" "));
+        }
+
         Assert.Empty(definition.GridColumns);
         var note = Assert.Single(result.Notes, entry => entry.Section == MetadataNote.SeededSchema);
         Assert.Equal(name, note.Field);
@@ -856,13 +870,11 @@ public sealed class FormDefinitionBuilderTests
         Assert.Equal(texts, options.Select(option => Assert.IsType<string>(option.Value)));
     }
 
-    [Theory]
-    [InlineData(new[] { "Beta", "", "Alpha", "Beta", "beta", "", "ALPHA" }, new[] { "Beta", "", "Alpha", "beta", "ALPHA" })]
-    [InlineData(new string[] { null!, "" }, new[] { "" })]
-    [InlineData(new string[] { null! }, new[] { "" })]
-    public void LegalValuesKeepTheFirstOccurrenceOfEachExactText(string[] texts, string[] expected)
+    [Fact]
+    public void LegalValuesProjectBlanksAndDuplicatesAsGiven()
     {
-        var result = Build(Field(
+        string[] texts = ["Beta", "", "Alpha", "Beta", "beta", "", "ALPHA"];
+        var field = BuildSingle(Field(
             Probe,
             "Legal Values",
             column: Col("nvarchar", 255),
@@ -870,11 +882,22 @@ public sealed class FormDefinitionBuilderTests
             textColumnName: "probe",
             codeList: texts));
 
-        Assert.DoesNotContain(result.Notes, note =>
-            note.Section == MetadataNote.FieldTypes && note.Message.Contains("case", StringComparison.OrdinalIgnoreCase));
-        var options = FieldNamed(result.Definition, Probe).Options;
-        Assert.NotNull(options);
-        Assert.Equal(expected.Select(text => new FieldOption(text, text)), options);
+        Assert.Equal(texts.Select(text => new FieldOption(text, text)), field.Options);
+    }
+
+    [Fact]
+    public void LegalValuesRejectNullEntries()
+    {
+        var field = Field(
+            Probe,
+            "Legal Values",
+            column: Col("nvarchar", 255),
+            sourceTableName: "codeProbe",
+            textColumnName: "probe",
+            codeList: ["", null!]);
+
+        var error = Assert.Throws<ArgumentException>(() => Build(field));
+        Assert.Equal("The code list holds a null entry.", error.Message);
     }
 
     [Theory]
@@ -891,16 +914,16 @@ public sealed class FormDefinitionBuilderTests
             sourceTableName: "codeProbe",
             textColumnName: "probe",
             sort: sort,
-            codeList: codeListRead ? ["Alpha"] : null));
+            codeList: codeListRead ? [] : null));
 
+        Assert.Empty(Assert.IsAssignableFrom<IReadOnlyList<FieldOption>>(FieldNamed(result.Definition, Probe).Options));
         var expected = new List<MetadataNote>();
         if (!codeListRead)
         {
             expected.Add(new MetadataNote(
                 MetadataNote.SeededSchema, FormName, Probe, $"Code table of {Probe} was not read."));
         }
-
-        if (!sort)
+        else if (!sort)
         {
             expected.Add(new MetadataNote(MetadataNote.FieldTypes, FormName, Probe,
                 $"Legal values of {Probe} come from codeProbe.probe in query order; "

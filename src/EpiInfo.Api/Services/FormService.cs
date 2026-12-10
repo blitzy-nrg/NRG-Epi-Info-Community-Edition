@@ -14,8 +14,8 @@ namespace EpiInfo.Api.Services;
 /// <remarks>
 /// <para>
 /// The service only reads: it reaches the database through <see cref="IDataStore"/> and
-/// <see cref="IFormPermissions"/>, writes nothing and runs no check-code block. It holds no mutable state, so
-/// one instance serves every request.
+/// <see cref="IFormPermissions"/>, writes nothing and runs no check-code block. It holds no mutable state;
+/// the composition root creates one per request, sharing that request's store and permission reader.
 /// </para>
 /// <para>
 /// Store failures propagate unchanged, so an unknown form is a 404 <c>form_not_found</c> and an unreachable

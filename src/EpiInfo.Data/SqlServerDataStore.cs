@@ -20,11 +20,10 @@ namespace EpiInfo.Data;
 /// <see cref="SqlSession"/>. The only statement text in this file is the health probe.
 /// </para>
 /// <para>
-/// Each member runs on one connection. A member that takes a <c>viewId</c> first reads that form's metadata on
-/// the connection, outside any transaction, so the <c>meta*</c> tables are never range-locked; the reader or
-/// writer it then calls opens its own transaction. Table and column names therefore always come from metadata
-/// read in the same call, and nothing is cached between calls, so a metadata or schema change is seen by the
-/// next call.
+/// Each member runs on one connection. When needed, form metadata is read on that connection outside any
+/// transaction; the record reader or writer opens its own transaction when needed. <see cref="GetFormAsync"/>
+/// needs legal-values options, while record operations need only the structure and <see cref="GetCheckCodeAsync"/>
+/// reads just the program. Table and column names come from the resolved form metadata.
 /// </para>
 /// <para>
 /// Failures are not caught here. An unknown form raises <c>FormNotFoundException</c> and a missing base table
@@ -33,7 +32,10 @@ namespace EpiInfo.Data;
 /// <c>DataStoreUnavailableException</c> and lets every other exception through unchanged.
 /// </para>
 /// <para>
-/// The instance holds only its immutable options and session, so one instance is shared by every request.
+/// With a <see cref="FormLoadScope"/>, store and permission calls share resolved metadata read for that request.
+/// A full load replaces an earlier structure-only load if options are needed later in the request. Without a
+/// scope, each call that needs form metadata reads it independently. No metadata is kept for the next request, so
+/// it sees changes to metadata or schema.
 /// </para>
 /// </remarks>
 public sealed class SqlServerDataStore : IDataStore
@@ -64,13 +66,31 @@ public sealed class SqlServerDataStore : IDataStore
         _options = options;
     }
 
+    /// <summary>Creates the store with metadata shared within one request.</summary>
+    /// <param name="options">The connection string, the command timeout and the reporting hooks.</param>
+    /// <param name="scope">The metadata scope for the request.</param>
+    /// <exception cref="ArgumentNullException"><paramref name="options"/> or <paramref name="scope"/> is null.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">
+    /// <see cref="DataStoreOptions.CommandTimeoutSeconds"/> is below
+    /// <see cref="DataStoreOptions.MinimumCommandTimeoutSeconds"/>.
+    /// </exception>
+    public SqlServerDataStore(DataStoreOptions options, FormLoadScope scope) : this(options)
+    {
+        ArgumentNullException.ThrowIfNull(scope);
+        LoadScope = scope;
+    }
+
+    internal FormLoadScope? LoadScope { get; }
+
     /// <inheritdoc />
     public Task<IReadOnlyList<FormSummary>> ListFormsAsync(CancellationToken ct) =>
         _session.WithConnectionAsync(runner => MetadataReader.ListFormsAsync(runner), ct);
 
     /// <inheritdoc />
     public Task<FormDefinition> GetFormAsync(int viewId, CancellationToken ct) =>
-        WithFormAsync(viewId, static (_, loaded) => Task.FromResult(loaded.Definition), ct);
+        _session.WithConnectionAsync(
+            async runner => (await LoadFormAsync(runner, viewId, requireOptions: true)).Definition,
+            ct);
 
     /// <inheritdoc />
     public Task<string?> GetCheckCodeAsync(int viewId, CancellationToken ct) =>
@@ -179,15 +199,20 @@ public sealed class SqlServerDataStore : IDataStore
     public Task PingAsync(CancellationToken ct) =>
         _session.WithConnectionAsync(runner => runner.ExecuteScalarAsync<int>(PingStatement), ct);
 
-    // Reads the form's metadata on the call's connection, outside any transaction, then runs the work with it on
-    // the same connection. The metadata reader throws for an unknown form before the work starts.
+    // Resolves the form, using the request's metadata if available, before running the record operation.
+    // On a cache miss, the metadata reader uses this call's connection and does not read code lists.
     private Task<T> WithFormAsync<T>(
         int viewId, Func<SqlCommandRunner, LoadedForm, Task<T>> work, CancellationToken ct) =>
         _session.WithConnectionAsync(
             async runner =>
             {
-                var loaded = await MetadataReader.LoadAsync(runner, viewId);
+                var loaded = await LoadFormAsync(runner, viewId, requireOptions: false);
                 return await work(runner, loaded);
             },
             ct);
+
+    private Task<LoadedForm> LoadFormAsync(SqlCommandRunner runner, int viewId, bool requireOptions) =>
+        LoadScope?.GetAsync(runner, viewId, requireOptions) ?? (requireOptions
+            ? MetadataReader.LoadAsync(runner, viewId)
+            : MetadataReader.LoadStructureAsync(runner, viewId));
 }

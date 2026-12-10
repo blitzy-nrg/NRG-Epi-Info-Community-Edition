@@ -23,8 +23,8 @@ namespace EpiInfo.Api.Services;
 /// API has no current record to exclude.
 /// </para>
 /// <para>
-/// It only reads, holds no mutable state and writes no log, so one instance serves every request at once and no
-/// criterion value can reach a log entry.
+/// It only reads, holds no mutable state and writes no log, so no criterion value can reach a log entry. The
+/// composition root creates one per request, sharing that request's store.
 /// </para>
 /// </remarks>
 public sealed class SearchService

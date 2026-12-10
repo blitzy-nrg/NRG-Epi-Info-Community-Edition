@@ -103,8 +103,8 @@ const definition: FormDefinition = {
   unsupportedCheckCode: [],
 };
 
-function pageOf(pageId: number): PageDef {
-  const page = definition.pages.find((candidate) => candidate.pageId === pageId);
+function pageOf(form: FormDefinition, pageId: number): PageDef {
+  const page = form.pages.find((candidate) => candidate.pageId === pageId);
   if (page === undefined) {
     throw new Error(`The fixture has no page ${pageId}.`);
   }
@@ -122,6 +122,7 @@ function fixtureField(name: string): FieldDef {
 type Drafts = { [field: string]: FieldDraft };
 
 type RenderOverrides = {
+  form?: FormDefinition;
   drafts?: Drafts;
   errors?: { [field: string]: string[] };
   isDisabled?: (field: FieldDef) => boolean;
@@ -132,14 +133,15 @@ type RenderOverrides = {
 function renderForm(overrides: RenderOverrides = {}) {
   const onSelect = vi.fn<(pageId: number) => void>();
   const onChange = overrides.onChange ?? vi.fn<(field: FieldDef, draft: FieldDraft) => void>();
+  const form = overrides.form ?? definition;
   const drafts = overrides.drafts ?? {};
   const errors = overrides.errors ?? {};
   const isDisabled = overrides.isDisabled ?? (() => false);
 
   const tree = (pageId: number) => (
     <>
-      <PageTabs pages={definition.pages} selectedPageId={pageId} onSelect={onSelect} />
-      <PageFields page={pageOf(pageId)} drafts={drafts} errors={errors} isDisabled={isDisabled} onChange={onChange} />
+      <PageTabs pages={form.pages} selectedPageId={pageId} onSelect={onSelect} />
+      <PageFields page={pageOf(form, pageId)} drafts={drafts} errors={errors} isDisabled={isDisabled} onChange={onChange} />
     </>
   );
 
@@ -259,6 +261,32 @@ describe('form renderer', () => {
     cleanup();
     renderForm({ drafts: { flag: null } });
     expect(asInput(screen.getByRole('checkbox', { name: 'Flag' })).checked).toBe(false);
+  });
+
+  it.each([
+    { position: 'no returned blank', values: ['B', 'A'], expected: ['', 'B', 'A'], emptyIndex: 0 },
+    { position: 'a returned blank first', values: ['', 'A', 'B'], expected: ['', 'A', 'B'], emptyIndex: 0 },
+    { position: 'a returned blank in the middle', values: ['B', '', 'A'], expected: ['B', '', 'A'], emptyIndex: 1 },
+  ])('renders one empty legal-values choice with $position', ({ values, expected, emptyIndex }) => {
+    const pickField: FieldDef = {
+      ...fixtureField('pick'),
+      options: values.map((value) => ({ value, label: value })),
+    };
+    const form = { ...definition, pages: [{ ...page1, fields: [pickField] }] };
+    renderForm({ form, drafts: { pick: null } });
+
+    const pick = asSelect(screen.getByRole('combobox', { name: 'Pick' }));
+    expect(Array.from(pick.options, (option) => option.value)).toEqual(expected);
+    expect(Array.from(pick.options, (option) => option.text)).toEqual(
+      expected.map((value) => (value === '' ? 'No selection' : value)),
+    );
+    expect(pick.selectedIndex).toBe(emptyIndex);
+
+    cleanup();
+    const onChange = vi.fn<(field: FieldDef, draft: FieldDraft) => void>();
+    renderForm({ form, drafts: { pick: 'A' }, onChange });
+    fireEvent.change(screen.getByRole('combobox', { name: 'Pick' }), { target: { value: '' } });
+    expect(onChange).toHaveBeenCalledWith(pickField, null);
   });
 
   it('labels a field whose prompt is null with its name', () => {

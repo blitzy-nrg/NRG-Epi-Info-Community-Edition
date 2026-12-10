@@ -1,23 +1,27 @@
 import type { ChangeEvent, MouseEvent } from 'react';
 import type { FieldControlProps } from '../fieldRegistry';
 
-// The value of the first, empty choice. It never becomes a draft: an empty legal-values field holds null, the
-// empty form a loaded record and validateField use.
+// An empty legal-values selection becomes null in the draft, as in a loaded record and validateField.
 const EMPTY_CHOICE = '';
+
+// The empty choice's accessible name; its value stays EMPTY_CHOICE.
+const EMPTY_LABEL = 'No selection';
 
 function toDraft(value: string): string | null {
   return value === EMPTY_CHOICE ? null : value;
 }
 
 /**
- * The control of a `legalValues` field: a native `<select>` whose first choice is empty, followed by the field's
- * options. An option's value and text are both the code-table text, so the draft is that text, unchanged.
+ * The control of a `legalValues` field: a native `<select>` that keeps the options in definition order. A blank
+ * option from the definition serves as the empty choice in place; otherwise the control adds an empty choice
+ * first. The empty choice reads "No selection" and its value stays empty. An option's value and label are the
+ * code-table text. A non-empty selection becomes the draft unchanged.
  *
- * The options keep the order the form definition gives them. The server sorts them only when the field asks for
- * sorted values, and the client never re-sorts them. A stored value that is not among the options is shown as one
- * extra choice, so loading a record never blanks it. If the field is not dirty, Save omits it from PUT and the
- * stored value stays unchanged. On Save, validateField checks option membership only for nonempty values that
- * would be sent on PUT or POST, and the server checks membership for those values if submitted.
+ * The server sorts the options only when the field asks for sorted values, and the client never re-sorts them. A
+ * stored value that is not among the options is shown as one extra choice, so loading a record never blanks it. If
+ * the field is not dirty, Save omits it from PUT and the stored value stays unchanged. On Save, validateField checks
+ * option membership only for nonempty values that would be sent on PUT or POST, and the server checks membership
+ * for those values if submitted.
  *
  * The native `<select>` supplies keyboard type-ahead. The label, validation and check-code rules belong to the
  * caller. A click passes the current value, and whether the `<select>` itself was the click target. That flag is
@@ -38,6 +42,7 @@ export function SelectInput({
 }: FieldControlProps): JSX.Element {
   const current = typeof draft === 'string' ? draft : EMPTY_CHOICE;
   const options = field.options ?? [];
+  const hasEmptyChoice = options.some((option) => String(option.value) === EMPTY_CHOICE);
   const listed = options.some((option) => String(option.value) === current);
 
   function handleChange(event: ChangeEvent<HTMLSelectElement>): void {
@@ -62,12 +67,15 @@ export function SelectInput({
       onFocus={onFocus}
       onBlur={onBlur}
     >
-      <option value={EMPTY_CHOICE}>No selection</option>
-      {options.map((option, index) => (
-        <option key={index} value={String(option.value)}>
-          {option.label}
-        </option>
-      ))}
+      {!hasEmptyChoice ? <option value={EMPTY_CHOICE}>{EMPTY_LABEL}</option> : null}
+      {options.map((option, index) => {
+        const value = String(option.value);
+        return (
+          <option key={index} value={value}>
+            {value === EMPTY_CHOICE ? EMPTY_LABEL : option.label}
+          </option>
+        );
+      })}
       {current !== EMPTY_CHOICE && !listed ? <option value={current}>{current}</option> : null}
     </select>
   );

@@ -1,11 +1,15 @@
 using System.Data;
+using System.Globalization;
 using System.Text.RegularExpressions;
 using EpiInfo.Data.Metadata;
+using EpiInfo.Data.Permissions;
 using EpiInfo.Data.Records;
 using EpiInfo.Data.Search;
 using EpiInfo.Data.Sql;
 using EpiInfo.Domain.Contracts;
+using EpiInfo.Domain.Exceptions;
 using EpiInfo.Domain.Metadata;
+using EpiInfo.Domain.Permissions;
 using Xunit;
 
 namespace EpiInfo.Data.Tests;
@@ -14,6 +18,7 @@ namespace EpiInfo.Data.Tests;
 /// Database-free tests of the statement text the SQL Server store builds: the physical-name resolution, the write
 /// statements, the record reads and the search, all over one synthetic form taken through the production pipeline
 /// (<see cref="PhysicalSchema.Resolve"/>, <see cref="FormDefinitionBuilder.Build"/>, <see cref="FormSchema.Create"/>).
+/// Also exercises request metadata reuse with synthetic catalog rows and no SQL connection.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -220,6 +225,18 @@ public sealed class StatementBuilderTests
         Assert.Contains(pipeline.Notes, note => note.Section == MetadataNote.SeededSchema && note.Field == "Dup");
     }
 
+    [Theory]
+    [InlineData("")]
+    [InlineData("   ")]
+    public void A_blank_metadata_column_name_does_not_resolve(string name)
+    {
+        var raw = Raw() with { Fields = [Field(129, name, 1, 12, "Text")] };
+        CatalogRow[] catalog = [.. Catalog(), new("Synth12", name, "nvarchar", 20)];
+        var resolution = PhysicalSchema.Resolve(catalog, raw);
+
+        Assert.Equal(ColumnStatus.Missing, Assert.Single(resolution.Raw.Fields).Column.Status);
+    }
+
     [Fact]
     public void A_column_missing_from_its_page_table_leaves_the_field_unsupported_and_noted()
     {
@@ -318,6 +335,178 @@ public sealed class StatementBuilderTests
         Assert.Equal("FirstSaveTime", schema.FirstSaveTime?.CatalogName);
         Assert.Equal("LastSaveLogonName", schema.LastSaveLogonName?.CatalogName);
         Assert.Equal("LastSaveTime", schema.LastSaveTime?.CatalogName);
+    }
+
+    // ---------------------------------------------------------------------------------------------------------
+    // Legal-values code lists
+    // ---------------------------------------------------------------------------------------------------------
+
+    [Theory]
+    [InlineData("nvarchar", true, " ORDER BY [Weird]]Name]")]
+    [InlineData("nvarchar", false, "")]
+    [InlineData("ntext", true, " ORDER BY CONVERT(nvarchar(max), [Weird]]Name])")]
+    [InlineData("text", true, " ORDER BY CONVERT(nvarchar(max), [Weird]]Name])")]
+    [InlineData("xml", true, " ORDER BY CONVERT(nvarchar(max), [Weird]]Name])")]
+    [InlineData("xml", false, "")]
+    [InlineData("image", true, "")]
+    [InlineData("", true, "")]
+    public void Code_list_order_depends_on_sort_and_the_resolved_column_type(string sqlType, bool sort, string suffix)
+    {
+        var sql = MetadataReader.BuildCodeListStatement(new CodeTableRef("Code]Table", "Weird]Name", sqlType), sort);
+        Assert.Equal("SELECT [Weird]]Name] AS [Value] FROM [dbo].[Code]]Table]" + suffix, sql);
+    }
+
+    [Theory]
+    [InlineData("Codes", "Code", "nvarchar", false, true)]
+    [InlineData("OtherCodes", "Code", "nvarchar", false, false)]
+    [InlineData("codes", "Code", "nvarchar", false, false)]
+    [InlineData("Codes", "code", "nvarchar", false, false)]
+    [InlineData("Codes", "Code", "varchar", false, false)]
+    [InlineData("Codes", "Code", "nvarchar", true, false)]
+    public void Code_list_batch_shares_only_identical_sources_and_keeps_first_source_order(
+        string table, string column, string type, bool sort, bool shared)
+    {
+        var first = new CodeTableRef("Codes", "Code", "nvarchar");
+        var second = new CodeTableRef(table, column, type);
+        var (sql, setByField, setCount) = MetadataReader.BuildCodeListBatch(
+            [(42, first, false), (11, second, sort), (33, first, false)]);
+
+        const string firstSelect = "SELECT [Code] AS [Value] FROM [dbo].[Codes]";
+        var secondSelect = $"SELECT [{column}] AS [Value] FROM [dbo].[{table}]" + (sort ? $" ORDER BY [{column}]" : "");
+        Assert.Equal(shared ? firstSelect : firstSelect + ";\n" + secondSelect, sql);
+        Assert.Equal(shared ? 1 : 2, setCount);
+        Assert.Equal(0, setByField[42]);
+        Assert.Equal(shared ? 0 : 1, setByField[11]);
+        Assert.Equal(0, setByField[33]);
+    }
+
+    [Theory]
+    [InlineData(null, "")]
+    [InlineData("", null)]
+    public void Code_values_keep_the_first_blank_and_each_exact_untrimmed_text(string? firstBlank, string? secondBlank)
+    {
+        var values = MetadataReader.ReadCodeValues(["Beta", firstBlank, " beta ", secondBlank, "beta", "Beta", 12.5m, null]);
+        Assert.Equal(new[] { "Beta", "", " beta ", "beta", "12.5" }, values);
+    }
+
+    // ---------------------------------------------------------------------------------------------------------
+    // Request metadata scope
+    // ---------------------------------------------------------------------------------------------------------
+
+    private const int ScopedViewId = 17;
+
+    [Theory]
+    [InlineData(false, false, 1)]
+    [InlineData(true, false, 1)]
+    [InlineData(false, true, 2)]
+    [InlineData(true, true, 1)]
+    public async Task OnlyReloadsWhenOptionsAreMissing(bool firstNeedsOptions, bool secondNeedsOptions, int expectedLoads)
+    {
+        using var scope = new FormLoadScope();
+        var loads = 0;
+        Task<LoadedForm> Load(bool optionsRead)
+        {
+            loads++;
+            return Task.FromResult(ScopedForm(ScopedViewId, optionsRead));
+        }
+
+        var first = await scope.GetAsync(ScopedViewId, firstNeedsOptions, () => Load(firstNeedsOptions), CancellationToken.None);
+        var second = await scope.GetAsync(ScopedViewId, secondNeedsOptions, () => Load(secondNeedsOptions), CancellationToken.None);
+        var nextStructural = await scope.GetAsync(ScopedViewId, false, () => Load(false), CancellationToken.None);
+
+        Assert.Equal(firstNeedsOptions, first.OptionsRead);
+        Assert.Equal(firstNeedsOptions || secondNeedsOptions, second.OptionsRead);
+        Assert.Same(second, nextStructural);
+        Assert.Equal(expectedLoads, loads);
+        if (expectedLoads == 2)
+        {
+            Assert.NotSame(first, second);
+        }
+        else
+        {
+            Assert.Same(first, second);
+        }
+    }
+
+    [Theory]
+    [InlineData(typeof(FormNotFoundException))]
+    [InlineData(typeof(InvalidOperationException))]
+    [InlineData(typeof(DataStoreUnavailableException))]
+    public async Task FailedLoadCanBeRetried(Type exceptionType)
+    {
+        using var scope = new FormLoadScope();
+        var failure = Assert.IsAssignableFrom<Exception>(Activator.CreateInstance(exceptionType));
+        var successfulLoad = ScopedForm(ScopedViewId, optionsRead: true);
+        var loads = 0;
+        Task<LoadedForm> Load() => ++loads == 1 ? Task.FromException<LoadedForm>(failure) : Task.FromResult(successfulLoad);
+
+        Assert.Same(failure, await Assert.ThrowsAsync(exceptionType,
+            () => scope.GetAsync(ScopedViewId, true, Load, CancellationToken.None)));
+        Assert.Same(successfulLoad, await scope.GetAsync(ScopedViewId, true, Load, CancellationToken.None));
+        Assert.Equal(2, loads);
+    }
+
+    [Fact]
+    public async Task ResultFromCanceledLoadIsNotCached()
+    {
+        using var scope = new FormLoadScope();
+        using var cancellation = new CancellationTokenSource();
+        var retry = ScopedForm(ScopedViewId, optionsRead: true);
+        Task<LoadedForm> CancelWhileLoading()
+        {
+            cancellation.Cancel();
+            return Task.FromResult(ScopedForm(ScopedViewId, optionsRead: true));
+        }
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => scope.GetAsync(ScopedViewId, true, CancelWhileLoading, cancellation.Token));
+        Assert.Same(retry, await scope.GetAsync(ScopedViewId, true, () => Task.FromResult(retry), CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task DifferentViewIdsLoadSeparately()
+    {
+        using var scope = new FormLoadScope();
+        var loadedIds = new List<int>();
+        Task<LoadedForm> Load(int viewId)
+        {
+            loadedIds.Add(viewId);
+            return Task.FromResult(ScopedForm(viewId, optionsRead: true));
+        }
+
+        var first = await scope.GetAsync(ScopedViewId, true, () => Load(ScopedViewId), CancellationToken.None);
+        var second = await scope.GetAsync(ScopedViewId + 1, true, () => Load(ScopedViewId + 1), CancellationToken.None);
+
+        Assert.Equal(ScopedViewId, first.Definition.ViewId);
+        Assert.Equal(ScopedViewId + 1, second.Definition.ViewId);
+        Assert.Same(first, await scope.GetAsync(ScopedViewId, true, () => Load(ScopedViewId), CancellationToken.None));
+        Assert.Equal(new[] { ScopedViewId, ScopedViewId + 1 }, loadedIds);
+    }
+
+    [Fact]
+    public async Task OverlappingStructuralReadReusesPendingFullLoad()
+    {
+        using var scope = new FormLoadScope();
+        var pending = new TaskCompletionSource<LoadedForm>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var first = scope.GetAsync(ScopedViewId, true, () => pending.Task, CancellationToken.None);
+        var second = scope.GetAsync(ScopedViewId, false, () => Task.FromResult(ScopedForm(ScopedViewId, optionsRead: false)), CancellationToken.None);
+        var full = ScopedForm(ScopedViewId, optionsRead: true);
+        pending.SetResult(full);
+
+        Assert.Same(full, await first);
+        Assert.Same(full, await second);
+    }
+
+    private static LoadedForm ScopedForm(int viewId, bool optionsRead)
+    {
+        const string table = "Survey";
+        var raw = new RawFormMetadata(new RawView(viewId, table), [], []);
+        var resolution = PhysicalSchema.Resolve(
+            [new(table, "UniqueKey", "int", 4), new(table, "RecStatus", "smallint", 2),
+                new(table, "FKEY", "nvarchar", 510), new(table, "GlobalRecordId", "nvarchar", 510)],
+            raw);
+        var built = FormDefinitionBuilder.Build(resolution.Raw);
+        return new LoadedForm(built.Definition, FormSchema.Create(built.Definition, resolution), built.Notes, optionsRead);
     }
 
     // ---------------------------------------------------------------------------------------------------------
@@ -623,6 +812,21 @@ public sealed class StatementBuilderTests
         Assert.DoesNotContain("[RecStatus] = 1", all, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData(false, "b.[RecStatus] = 1")]
+    [InlineData(true, "1 = 1")]
+    public void Count_list_and_search_use_the_same_base_count_statement(bool includeDeleted, string status)
+    {
+        var schema = Synth().Schema;
+        var count = schema.BaseCount(includeDeleted, "b");
+        var search = Search(schema, includeDeleted, new SearchCriterion("Select", Sentinel));
+
+        Assert.Equal("SELECT COUNT(*) FROM [dbo].[Synth] AS b WHERE " + status, count);
+        Assert.Equal(count, RecordReader.BuildCount(schema, includeDeleted));
+        Assert.Equal(count, RecordReader.BuildListCount(schema, includeDeleted, withQuery: false));
+        Assert.Equal(count, search.CountText);
+    }
+
     [Fact]
     public void The_read_by_id_takes_the_base_row_with_its_own_status_position_over_UniqueKey()
     {
@@ -873,6 +1077,202 @@ public sealed class StatementBuilderTests
         Assert.Contains("SUBSTRING(p0.[Notes], 1, 255) = SUBSTRING(@c0, 1, 255)", query, StringComparison.Ordinal);
         Assert.Equal(new DbParameterEntry("c0", "*x*", DbType.String, -1), Assert.Single(statement.Parameters.Entries));
     }
+
+    // ---------------------------------------------------------------------------------------------------------
+    // PermissionReader
+    // ---------------------------------------------------------------------------------------------------------
+
+    private const string PermissionFormName = "Survey]Log";
+    private const string PermissionCatalogBase = "SURVEY]Log";
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Permission_statement_binds_catalog_names_and_checks_completeness_only_for_unresolved_pages(bool hasUnresolvedPage)
+    {
+        var statement = Assert.Single(PermissionReader.BuildStatements(PermissionVisibilitySchema(hasUnresolvedPage)));
+
+        const string TableQuery = """
+            SELECT t.[Ordinal], HAS_PERMS_BY_NAME(t.[ObjectName], 'OBJECT', 'INSERT') AS [CanInsert],
+                   HAS_PERMS_BY_NAME(t.[ObjectName], 'OBJECT', 'UPDATE') AS [CanUpdate],
+                   CAST(NULL AS int) AS [CatalogComplete]
+            FROM (VALUES (0, @object0), (1, @object1), (2, @object2)) AS t([Ordinal], [ObjectName])
+            """;
+        const string CatalogQuery = """
+            UNION ALL
+            SELECT -1, NULL, NULL,
+                   CASE WHEN IS_SRVROLEMEMBER(N'sysadmin') = 1 OR DATABASE_PRINCIPAL_ID() = 1 THEN 1 ELSE 0 END
+            """;
+        Assert.Equal(3, statement.TableCount);
+        Assert.Equal(hasUnresolvedPage, statement.ChecksCatalog);
+        Assert.Equal(hasUnresolvedPage ? TableQuery + "\n" + CatalogQuery : TableQuery, statement.Sql);
+        Assert.Equal(
+            new DbParameterEntry[]
+            {
+                new("object0", "[dbo].[SURVEY]]Log]", DbType.String, -1),
+                new("object1", "[dbo].[Survey]]Log9]", DbType.String, -1),
+                new("object2", "[dbo].[SURVEY]]Log8]", DbType.String, -1),
+            },
+            statement.Parameters.Entries);
+    }
+
+    [Theory]
+    [InlineData(PermissionReader.MaxTablesPerStatement, false, 1)]
+    [InlineData(PermissionReader.MaxTablesPerStatement + 1, false, 2)]
+    [InlineData(PermissionReader.MaxTablesPerStatement + 1, true, 2)]
+    public void Large_forms_split_into_bounded_permission_statements_without_losing_tables(
+        int tableCount, bool hasUnresolvedPage, int expectedBatches)
+    {
+        var pageIds = Enumerable.Range(1, tableCount - 1);
+        var pages = pageIds.Select(id => new RawPage(id, "Page", id)).ToList();
+        if (hasUnresolvedPage)
+        {
+            pages.Add(new RawPage(tableCount, "Unresolved page", tableCount));
+        }
+
+        var pageNames = pageIds.Select(id => PermissionFormName + id.ToString(CultureInfo.InvariantCulture)).ToArray();
+        var schema = BuildPermissionSchema(ResolvePermissionForm(pages, pageNames.Select(PermissionTableKey)));
+        var statements = PermissionReader.BuildStatements(schema).ToArray();
+
+        Assert.Equal(expectedBatches, statements.Length);
+        Assert.Equal(tableCount, statements.Sum(statement => statement.TableCount));
+        var expectedBindings = pageNames.Prepend(PermissionCatalogBase).Select(SqlIdentifier.Table);
+        var actualBindings = new List<string>();
+        foreach (var statement in statements)
+        {
+            Assert.Equal(hasUnresolvedPage, statement.ChecksCatalog);
+            Assert.Equal(hasUnresolvedPage ? 1 : 0, Occurrences(statement.Sql, "UNION ALL\nSELECT -1,"));
+            Assert.InRange(statement.TableCount, 1, PermissionReader.MaxTablesPerStatement);
+            var objects = statement.Parameters.Entries;
+            Assert.Equal(statement.TableCount, objects.Count);
+            var sqlParameters = Regex.Matches(statement.Sql, @"@(object[0-9]+)\b");
+            Assert.Equal(objects.Select(entry => entry.Name), sqlParameters.Select(match => match.Groups[1].Value));
+            actualBindings.AddRange(objects.Select(entry => Assert.IsType<string>(entry.Value)));
+        }
+
+        Assert.Equal(expectedBindings, actualBindings);
+    }
+
+    [Fact]
+    public void Permission_batches_deduplicate_by_ordinal_catalog_spelling()
+    {
+        var resolution = ResolvePermissionForm([new RawPage(8, "First", 0), new RawPage(9, "Second", 1)],
+            [PermissionTableKey("Survey]Log8"), PermissionTableKey("Survey]Log9")]);
+
+        // Stand in for multiple references to one catalog table, plus a distinct case-sensitive catalog name.
+        var schema = BuildPermissionSchema(resolution with
+        {
+            Pages = [resolution.Pages[0] with { Table = PermissionCatalogBase }, resolution.Pages[1] with { Table = PermissionFormName }],
+        });
+        var statement = Assert.Single(PermissionReader.BuildStatements(schema));
+
+        Assert.Equal(2, statement.TableCount);
+        Assert.Equal(new[] { "[dbo].[SURVEY]]Log]", "[dbo].[Survey]]Log]" },
+            statement.Parameters.Entries.Select(entry => Assert.IsType<string>(entry.Value)));
+    }
+
+    [Fact]
+    public void Unresolved_page_ids_are_ordered_and_excluded_from_persistence_pages()
+    {
+        RawPage[] pages = [new(10, "Missing", 3), new(12, "No key", 2), new(9, "Visible", 1), new(8, "Ambiguous", 2)];
+        CatalogRow[] tables = [PermissionTableKey("Survey]Log9"), PermissionTableKey("SURVEY]LOG8"),
+            PermissionTableKey("survey]log8"), new("Survey]Log12", "Other", "int", 4)];
+        var schema = BuildPermissionSchema(ResolvePermissionForm(pages, tables));
+
+        Assert.Equal(new[] { 8, 12, 10 }, schema.UnresolvedPageIds);
+        var visible = Assert.Single(schema.Pages);
+        Assert.Equal(9, visible.PageId);
+        Assert.Equal("p0", visible.Alias);
+    }
+
+    [Theory]
+    [InlineData(false, 1, 1, true, true)]
+    [InlineData(false, 0, 1, false, true)]
+    [InlineData(false, 1, 0, true, false)]
+    [InlineData(false, null, 1, false, true)]
+    [InlineData(false, 1, null, true, false)]
+    [InlineData(false, 2, 1, false, true)]
+    [InlineData(true, 1, 1, true, true)]
+    [InlineData(true, 0, 1, false, true)]
+    [InlineData(true, 1, 0, true, false)]
+    [InlineData(true, null, 1, false, true)]
+    [InlineData(true, 1, null, true, false)]
+    [InlineData(true, 0, 0, false, false)]
+    public void Each_operation_requires_one_on_every_table_even_when_the_catalog_is_complete(
+        bool checksCatalog, int? insert, int? update, bool canInsert, bool canUpdate)
+    {
+        List<PermissionReader.PermissionRow> rows = [new(1, insert, update, null), new(0, 1, 1, null)];
+        if (checksCatalog)
+        {
+            rows.Add(new(-1, null, null, 1));
+        }
+
+        Assert.Equal(new FormPermissions(canInsert, canUpdate), PermissionReader.Aggregate(2, checksCatalog, rows));
+    }
+
+    [Theory]
+    [InlineData(null, false)] // Missing table 1.
+    [InlineData(2, false)] // Unexpected ordinal in place of table 1.
+    [InlineData(0, true)] // Duplicate table 0 even though table 1 also grants both operations.
+    public void Missing_or_duplicate_table_results_deny_both_operations(int? extraOrdinal, bool hasSecondTable)
+    {
+        List<PermissionReader.PermissionRow> rows = [new(0, 1, 1, null)];
+        if (hasSecondTable)
+        {
+            rows.Add(new(1, 1, 1, null));
+        }
+
+        if (extraOrdinal is { } ordinal)
+        {
+            rows.Add(new(ordinal, 1, 1, null));
+        }
+
+        Assert.Equal(new FormPermissions(false, false), PermissionReader.Aggregate(2, false, rows));
+    }
+
+    [Theory]
+    [InlineData(1, 0)]
+    [InlineData(1, null)]
+    [InlineData(0, null)]
+    [InlineData(2, 1)]
+    public void An_unresolved_page_denies_both_operations_without_unambiguous_catalog_authority(int catalogRows, int? catalogComplete)
+    {
+        // A declared page is unresolved even though all visible tables grant both operations.
+        var schema = PermissionVisibilitySchema(hasUnresolvedPage: true);
+        Assert.Equal(10, Assert.Single(schema.UnresolvedPageIds));
+        Assert.DoesNotContain(schema.Pages, page => page.PageId == 10);
+        var statement = Assert.Single(PermissionReader.BuildStatements(schema));
+        var rows = Enumerable.Range(0, statement.TableCount)
+            .Select(ordinal => new PermissionReader.PermissionRow(ordinal, 1, 1, null)).ToList();
+        // The catalog row's table permission values are not evidence of catalog completeness.
+        rows.AddRange(Enumerable.Repeat(new PermissionReader.PermissionRow(-1, 1, 1, catalogComplete), catalogRows));
+
+        Assert.True(statement.ChecksCatalog);
+        Assert.Equal(new FormPermissions(false, false),
+            PermissionReader.Aggregate(statement.TableCount, statement.ChecksCatalog, rows));
+    }
+
+    private static FormSchema PermissionVisibilitySchema(bool hasUnresolvedPage)
+    {
+        var pages = new List<RawPage> { new(8, "Second", 2), new(9, "First", 0) };
+        if (hasUnresolvedPage)
+        {
+            pages.Add(new RawPage(10, "Not visible", 1));
+        }
+
+        return BuildPermissionSchema(ResolvePermissionForm(pages, [PermissionTableKey("SURVEY]Log8"), PermissionTableKey("Survey]Log9")]));
+    }
+
+    private static SchemaResolution ResolvePermissionForm(IReadOnlyList<RawPage> pages, IEnumerable<CatalogRow> pageTables) =>
+        PhysicalSchema.Resolve(
+            [new(PermissionCatalogBase, "UniqueKey", "int", 4), new(PermissionCatalogBase, "RecStatus", "smallint", 2),
+                new(PermissionCatalogBase, "FKEY", "nvarchar", 510), PermissionTableKey(PermissionCatalogBase), .. pageTables],
+            new RawFormMetadata(new RawView(1, PermissionFormName), pages, []));
+
+    private static FormSchema BuildPermissionSchema(SchemaResolution resolution) =>
+        FormSchema.Create(FormDefinitionBuilder.Build(resolution.Raw).Definition, resolution);
+
+    private static CatalogRow PermissionTableKey(string table) => new(table, "GlobalRecordId", "nvarchar", 510);
 
     // ---------------------------------------------------------------------------------------------------------
     // The synthetic form and its pipeline

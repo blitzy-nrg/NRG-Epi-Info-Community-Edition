@@ -3,10 +3,18 @@ using System.Net;
 using System.Text.Json;
 using EpiInfo.Api.Errors;
 using EpiInfo.Api.Http;
+using EpiInfo.Api.Services;
 using EpiInfo.Api.Tests.Infrastructure;
+using EpiInfo.CheckCode;
+using EpiInfo.Data;
+using EpiInfo.Data.Metadata;
+using EpiInfo.Data.Permissions;
 using EpiInfo.Domain;
 using EpiInfo.Domain.Contracts;
+using EpiInfo.Domain.Permissions;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Xunit;
 
 namespace EpiInfo.Api.Tests.Contract;
@@ -18,9 +26,10 @@ namespace EpiInfo.Api.Tests.Contract;
 /// <c>GET /api/forms/{viewId}</c> reports both. No test needs a database.
 /// </summary>
 /// <remarks>
-/// Every test starts its own <see cref="FakeDataStore"/> over form 904, its own <see cref="FakeFormPermissions"/>
-/// and its own <see cref="ApiHost"/>, so the call logs start empty. The permissions know only form 904 and fail
-/// any other id with <c>FormNotFoundException</c>, as the SQL Server permission reader does.
+/// Each HTTP contract test starts its own <see cref="FakeDataStore"/> over form 904, its own
+/// <see cref="FakeFormPermissions"/> and its own <see cref="ApiHost"/>, so the call logs start empty.
+/// The permissions know only form 904 and fail any other id with <c>FormNotFoundException</c>, as the SQL Server
+/// permission reader does.
 /// </remarks>
 public sealed class PermissionContractTests
 {
@@ -266,6 +275,50 @@ public sealed class PermissionContractTests
 
         Assert.Equal(ViewId, Assert.Single(fixture.Permissions.Calls));
         Assert.Empty(fixture.Store.WriteCalls);
+    }
+
+    /// <summary>
+    /// Checks request isolation and shared metadata wiring without starting the API or connecting to SQL Server.
+    /// </summary>
+    [Fact]
+    public async Task StoreAndPermissionReaderShareOnlyTheirRequestScope()
+    {
+        await using var app = ApiHost.Build(new ApiHostOptions { Environment = Environments.Development });
+        using var firstRequest = app.Services.CreateScope();
+        using var secondRequest = app.Services.CreateScope();
+        var first = firstRequest.ServiceProvider;
+        var second = secondRequest.ServiceProvider;
+
+        var firstScope = first.GetRequiredService<FormLoadScope>();
+        var secondScope = second.GetRequiredService<FormLoadScope>();
+        Assert.NotSame(firstScope, secondScope);
+
+        var firstStore = Assert.IsType<SqlServerDataStore>(first.GetRequiredService<IDataStore>());
+        var secondStore = Assert.IsType<SqlServerDataStore>(second.GetRequiredService<IDataStore>());
+        Assert.NotSame(firstStore, secondStore);
+        Assert.Same(firstStore, first.GetRequiredService<IDataStore>());
+        Assert.Same(firstScope, firstStore.LoadScope);
+        Assert.Same(secondScope, secondStore.LoadScope);
+
+        var firstPermissions = Assert.IsType<PermissionReader>(first.GetRequiredService<IFormPermissions>());
+        var secondPermissions = Assert.IsType<PermissionReader>(second.GetRequiredService<IFormPermissions>());
+        Assert.NotSame(firstPermissions, secondPermissions);
+        Assert.Same(firstPermissions, first.GetRequiredService<IFormPermissions>());
+        Assert.Same(firstScope, firstPermissions.LoadScope);
+        Assert.Same(secondScope, secondPermissions.LoadScope);
+
+        Type[] consumers = [typeof(FormService), typeof(RecordService), typeof(SearchService), typeof(FieldEventService)];
+        foreach (var consumer in consumers)
+        {
+            var service = first.GetRequiredService(consumer);
+            Assert.Same(service, first.GetRequiredService(consumer));
+            Assert.NotSame(service, second.GetRequiredService(consumer));
+        }
+
+        var interpreter = app.Services.GetRequiredService<CheckCodeInterpreter>();
+        Assert.Same(interpreter, first.GetRequiredService<ICheckCodeInterpreter>());
+        Assert.Same(interpreter, second.GetRequiredService<ICheckCodeInterpreter>());
+        Assert.Same(app.Services.GetRequiredService<DataStoreOptions>(), first.GetRequiredService<DataStoreOptions>());
     }
 
     [Fact]
