@@ -1,0 +1,698 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { useState } from 'react';
+import { ApiError, configureApi, resetApi } from '../api/client';
+import type { FetchLike } from '../api/client';
+import type { Diagnostic, FieldDef, FieldEventRequest, FieldEventResponse, FormDefinition } from '../api/contract';
+import { MessageDialog } from '../components/MessageDialog';
+import { Notice } from '../components/Notice';
+import { PageFields } from '../fields/GroupSection';
+import { draftFromScalar } from '../state/recordSession';
+import type { FieldDraft } from '../validation/validateField';
+import {
+  applyFieldEventResponse,
+  buildFieldEventRequest,
+  diagnosticNotice,
+  fieldEventFailureNotice,
+  isEventField,
+  useFieldEvents,
+} from './fieldEvents';
+import type { FieldEventPatch, FieldEvents } from './fieldEvents';
+
+// SC-10: a field-event response reaches the screen, and the queue and trigger rules hold (one request at a time per
+// editor session, built at send time; FieldBefore on focus, FieldAfter on a valid blur, FieldClick per control, C-32).
+// The form is synthetic, never a seeded one. Fields render through the real PageFields chain, and every request goes
+// to a stub transport whose answers each test releases explicitly.
+
+// Node's Request, which openapi-fetch builds every call on, rejects relative URLs, so the client uses an absolute base.
+const BASE = 'http://api.test';
+const FIELD_EVENT_URL = `${BASE}/api/forms/7/checkcode/field-event`;
+
+// The client's own sentence for a call that received no response (src/api/client.ts).
+const NETWORK_DETAIL = 'The server could not be reached. Check the connection and try again.';
+
+type FieldSpec = {
+  name: string;
+  fieldType: FieldDef['fieldType'];
+  validation?: Partial<FieldDef['validation']>;
+  options?: FieldDef['options'];
+};
+
+/** A complete FieldDef on page 1 whose prompt is its name: the exact type has no optional member. */
+function field(tabIndex: number, spec: FieldSpec): FieldDef {
+  const unsupported = spec.fieldType === 'unsupported';
+  return {
+    name: spec.name,
+    fieldType: spec.fieldType,
+    prompt: spec.name,
+    tabIndex,
+    pageId: 1,
+    unsupported,
+    unsupportedType: unsupported ? 'Image' : null,
+    validation: {
+      required: false,
+      readOnly: false,
+      maxLength: null,
+      lower: null,
+      upper: null,
+      pattern: null,
+      ...spec.validation,
+    },
+    options: spec.options ?? null,
+  };
+}
+
+const TRIGGER = field(1, { name: 'Trigger', fieldType: 'text' });
+const TARGET = field(2, { name: 'Target', fieldType: 'text' });
+const LOCKED = field(3, { name: 'Locked', fieldType: 'text', validation: { readOnly: true } });
+const FLAG = field(4, { name: 'Flag', fieldType: 'checkbox' });
+const CHOICE = field(5, {
+  name: 'Choice',
+  fieldType: 'legalValues',
+  options: [
+    { value: 'A', label: 'A' },
+    { value: 'B', label: 'B' },
+  ],
+});
+const AMOUNT = field(6, { name: 'Amount', fieldType: 'number', validation: { lower: 0, upper: 10 } });
+const NEEDED = field(7, { name: 'Needed', fieldType: 'text', validation: { required: true } });
+const CAPTION = field(8, { name: 'Caption', fieldType: 'label' });
+
+const PAGE = {
+  pageId: 1,
+  name: 'Page 1',
+  position: 1,
+  fields: [TRIGGER, TARGET, LOCKED, FLAG, CHOICE, AMOUNT, NEEDED, CAPTION],
+};
+
+const definition: FormDefinition = {
+  viewId: 7,
+  name: 'Synthetic',
+  pages: [PAGE],
+  gridColumns: ['Trigger', 'Target'],
+  unsupportedCheckCode: [],
+};
+
+// Every data field of the definition: the label is not one.
+const DATA_FIELD_NAMES = ['Amount', 'Choice', 'Flag', 'Locked', 'Needed', 'Target', 'Trigger'];
+
+function emptyResponse(): FieldEventResponse {
+  return { enabled: [], disabled: [], cleared: [], assigned: {}, dialogs: [], diagnostics: [] };
+}
+
+/* ------------------------------------------------------------------ Stub transport */
+
+type Deferred<T> = { promise: Promise<T>; resolve: (value: T) => void; reject: (reason: unknown) => void };
+
+function deferred<T>(): Deferred<T> {
+  let resolve: (value: T) => void = () => undefined;
+  let reject: (reason: unknown) => void = () => undefined;
+  const promise = new Promise<T>((onResolve, onReject) => {
+    resolve = onResolve;
+    reject = onReject;
+  });
+  return { promise, resolve, reject };
+}
+
+type SentCall = { url: string; method: string; body: FieldEventRequest };
+
+/** A response to answer with, or the rejection fetch raises when no response arrives. */
+type Outcome = Response | Error;
+
+let calls: SentCall[] = [];
+// One held answer per call, in call order, unless autoReply answers every call at once.
+let replies: Deferred<Response>[] = [];
+let autoReply: (() => Response) | null = null;
+
+const stub: FetchLike = async (request) => {
+  const body: unknown = JSON.parse(await request.text());
+  calls.push({ url: request.url, method: request.method, body: body as FieldEventRequest });
+  if (autoReply !== null) {
+    return autoReply();
+  }
+  const reply = deferred<Response>();
+  replies.push(reply);
+  return reply.promise;
+};
+
+function ok(body: FieldEventResponse): Response {
+  return new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } });
+}
+
+function internalError(): Response {
+  const body = {
+    type: 'about:blank',
+    title: 'Internal Server Error',
+    status: 500,
+    detail: 'An unexpected error occurred.',
+    code: 'internal_error',
+  };
+  return new Response(JSON.stringify(body), { status: 500, headers: { 'Content-Type': 'application/problem+json' } });
+}
+
+/** The bodies sent so far, after checking that every call went to the field-event endpoint. */
+function sentRequests(): FieldEventRequest[] {
+  for (const call of calls) {
+    expect(call.method).toBe('POST');
+    expect(call.url).toBe(FIELD_EVENT_URL);
+  }
+  return calls.map((call) => call.body);
+}
+
+function sent(event: FieldEventRequest['event']): FieldEventRequest[] {
+  return sentRequests().filter((request) => request.event === event);
+}
+
+async function waitForCalls(count: number): Promise<void> {
+  await waitFor(() => {
+    expect(calls).toHaveLength(count);
+  });
+}
+
+function heldReply(index: number): Deferred<Response> {
+  const reply = replies.at(index);
+  if (reply === undefined) {
+    throw new Error(`Request ${index + 1} has not been sent.`);
+  }
+  return reply;
+}
+
+function complete(reply: Deferred<Response>, outcome: Outcome): void {
+  if (outcome instanceof Error) {
+    reply.reject(outcome);
+  } else {
+    reply.resolve(outcome);
+  }
+}
+
+/** Releases the answer of request `index` without waiting for the requests queued behind it. */
+async function answer(index: number, outcome: Outcome): Promise<void> {
+  const reply = heldReply(index);
+  await act(async () => {
+    complete(reply, outcome);
+  });
+}
+
+/**
+ * Releases the answer of request `index` and waits, inside act, until `queue` settles: by default the current
+ * session's queue as it stands once the answer is released.
+ */
+async function settle(index: number, outcome: Outcome, queue?: Promise<unknown>): Promise<void> {
+  const reply = heldReply(index);
+  await act(async () => {
+    complete(reply, outcome);
+    await (queue ?? events().drain());
+  });
+}
+
+/** Waits, inside act, until every request queued in the current session has settled. */
+async function settleQueue(): Promise<void> {
+  await act(async () => {
+    await events().drain();
+  });
+}
+
+/* ------------------------------------------------------------------------- Harness */
+
+type HarnessProps = {
+  sessionId: number;
+  active: boolean;
+  initialDrafts?: Readonly<Record<string, FieldDraft>>;
+  /** Enabled state by field name; false disables the field as a check-code DISABLE does. */
+  initialOverrides?: Readonly<Record<string, boolean>>;
+};
+
+// The hook's result as of the latest render, so a test can await drain() of the session it means.
+let latest: FieldEvents | undefined;
+
+function events(): FieldEvents {
+  if (latest === undefined) {
+    throw new Error('The harness has not rendered.');
+  }
+  return latest;
+}
+
+/**
+ * The editor in miniature: drafts, dirty names and enabled overrides as local state, the page through PageFields,
+ * the first dialog through MessageDialog and every notice through Notice. A user edit sets a draft; a patch sets its
+ * drafts, marks them dirty and stores its overrides. Read-only enforcement is FieldView's.
+ */
+function Harness({ sessionId, active, initialDrafts = {}, initialOverrides = {} }: HarnessProps): JSX.Element {
+  const [drafts, setDrafts] = useState<Readonly<Record<string, FieldDraft>>>(initialDrafts);
+  const [dirty, setDirty] = useState<ReadonlySet<string>>(new Set<string>());
+  const [overrides, setOverrides] = useState<Readonly<Record<string, boolean>>>(initialOverrides);
+
+  const patchFields = (patch: FieldEventPatch): void => {
+    const values = patch.values ?? {};
+    const states = Object.entries(patch.fieldStates ?? {}).map(([name, state]): [string, boolean] => [
+      name,
+      state === 'enabled',
+    ]);
+    setDrafts((current) => ({ ...current, ...values }));
+    if (patch.markDirty) {
+      setDirty((current) => new Set([...current, ...Object.keys(values)]));
+    }
+    setOverrides((current) => ({ ...current, ...Object.fromEntries(states) }));
+  };
+
+  const fieldEvents = useFieldEvents({ definition, sessionId, drafts, active, patchFields });
+  latest = fieldEvents;
+  const dialog = fieldEvents.dialogs.at(0);
+
+  return (
+    <div
+      data-testid="editor"
+      data-field-events={fieldEvents.busy ? 'busy' : 'idle'}
+      data-dirty={[...dirty].sort().join(',')}
+    >
+      <PageFields
+        page={PAGE}
+        drafts={drafts}
+        errors={{}}
+        isDisabled={(f) => !active || overrides[f.name] === false}
+        onChange={(f, draft) => setDrafts((current) => ({ ...current, [f.name]: draft }))}
+        onFieldFocus={fieldEvents.onFieldFocus}
+        onFieldBlur={fieldEvents.onFieldBlur}
+        onFieldClick={fieldEvents.onFieldClick}
+      />
+      {fieldEvents.notices.map((notice) => (
+        <Notice key={notice.id} message={notice.message} onDismiss={() => fieldEvents.dismissNotice(notice.id)} />
+      ))}
+      {dialog === undefined ? null : (
+        <MessageDialog message={dialog.message} title={dialog.title} onClose={fieldEvents.dismissDialog} />
+      )}
+    </div>
+  );
+}
+
+function renderHarness(props: Partial<HarnessProps> = {}): { rerender: (next: Partial<HarnessProps>) => void } {
+  const initial: HarnessProps = { sessionId: 1, active: true, ...props };
+  const view = render(<Harness {...initial} />);
+  return { rerender: (next) => view.rerender(<Harness {...initial} {...next} />) };
+}
+
+function editor(): HTMLElement {
+  return screen.getByTestId('editor');
+}
+
+function queueState(): string | null {
+  return editor().getAttribute('data-field-events');
+}
+
+function dirtyNames(): string | null {
+  return editor().getAttribute('data-dirty');
+}
+
+function input(label: string): HTMLInputElement {
+  const element = screen.getByLabelText(label);
+  if (!(element instanceof HTMLInputElement)) {
+    throw new Error(`${label} is not an input.`);
+  }
+  return element;
+}
+
+function select(label: string): HTMLSelectElement {
+  const element = screen.getByRole('combobox', { name: label });
+  if (!(element instanceof HTMLSelectElement)) {
+    throw new Error(`${label} is not a select.`);
+  }
+  return element;
+}
+
+beforeEach(() => {
+  calls = [];
+  replies = [];
+  autoReply = null;
+  configureApi({ baseUrl: BASE, fetch: stub });
+});
+
+afterEach(() => {
+  cleanup();
+  resetApi();
+  latest = undefined;
+});
+
+/* --------------------------------------------------------------------------- Tests */
+
+describe('applyFieldEventResponse', () => {
+  it('turns a cleared field into the empty draft and marks it dirty', () => {
+    const { patch } = applyFieldEventResponse(definition, {
+      ...emptyResponse(),
+      cleared: ['Target', 'Caption', 'NotOnTheForm'],
+    });
+
+    expect(patch.markDirty).toBe(true);
+    expect(patch.values).toEqual({ Target: draftFromScalar(TARGET, null) });
+    expect(patch.values?.Target).toBeNull();
+  });
+
+  it('gives a read-only field no enabled override', () => {
+    const { patch } = applyFieldEventResponse(definition, { ...emptyResponse(), enabled: ['Locked', 'Target'] });
+
+    expect(Object.hasOwn(patch.fieldStates ?? {}, 'Locked')).toBe(false);
+    expect(patch.fieldStates).toEqual({ Target: 'enabled' });
+  });
+});
+
+describe('buildFieldEventRequest', () => {
+  it('sends a draft whose type does not fit its field as null, and every data field read-only ones included', () => {
+    const request = buildFieldEventRequest(definition, 'FieldAfter', TRIGGER, { Amount: 'abc', Locked: 'kept' });
+
+    expect(request).toEqual({
+      event: 'FieldAfter',
+      fieldName: 'Trigger',
+      values: {
+        Trigger: null,
+        Target: null,
+        Locked: 'kept',
+        Flag: null,
+        Choice: null,
+        Amount: null,
+        Needed: null,
+      },
+    });
+  });
+});
+
+describe('isEventField', () => {
+  it.each<{ fieldType: FieldDef['fieldType']; readOnly: boolean; expected: boolean }>([
+    { fieldType: 'text', readOnly: false, expected: true },
+    { fieldType: 'multiline', readOnly: false, expected: true },
+    { fieldType: 'number', readOnly: false, expected: true },
+    { fieldType: 'date', readOnly: false, expected: true },
+    { fieldType: 'checkbox', readOnly: false, expected: true },
+    { fieldType: 'option', readOnly: false, expected: true },
+    { fieldType: 'legalValues', readOnly: false, expected: true },
+    { fieldType: 'label', readOnly: false, expected: false },
+    { fieldType: 'group', readOnly: false, expected: false },
+    { fieldType: 'unsupported', readOnly: false, expected: false },
+    { fieldType: 'text', readOnly: true, expected: false },
+    { fieldType: 'checkbox', readOnly: true, expected: false },
+  ])('is $expected for a $fieldType field with readOnly $readOnly', ({ fieldType, readOnly, expected }) => {
+    expect(isEventField(field(1, { name: 'Probe', fieldType, validation: { readOnly } }))).toBe(expected);
+  });
+});
+
+describe('useFieldEvents', () => {
+  it('applies enabled, disabled, cleared, assigned and dialogs to the editor, one dialog at a time', async () => {
+    renderHarness({ initialDrafts: { Choice: 'A' }, initialOverrides: { Amount: false } });
+    expect(input('Amount').disabled).toBe(true);
+
+    fireEvent.focus(input('Trigger'));
+    await waitForCalls(1);
+    expect(sentRequests()).toMatchObject([{ event: 'FieldBefore', fieldName: 'Trigger' }]);
+
+    await settle(
+      0,
+      ok({
+        ...emptyResponse(),
+        enabled: ['Amount'],
+        disabled: ['Target'],
+        cleared: ['Choice'],
+        assigned: { Trigger: 'x' },
+        dialogs: [
+          { message: 'First', title: null },
+          { message: 'Second', title: 'T' },
+        ],
+      }),
+    );
+
+    expect(input('Target').disabled).toBe(true);
+    expect(input('Amount').disabled).toBe(false);
+    expect(select('Choice').value).toBe('');
+    expect(input('Trigger').value).toBe('x');
+    expect(dirtyNames()).toBe('Choice,Trigger');
+    expect(within(screen.getByRole('dialog')).getByText('First')).toBeTruthy();
+    expect(screen.queryByText('Second')).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'OK' }));
+    expect(within(screen.getByRole('dialog', { name: 'T' })).getByText('Second')).toBeTruthy();
+    expect(screen.queryByText('First')).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'OK' }));
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('keeps a read-only field disabled when check code enables it', async () => {
+    renderHarness({ initialOverrides: { Amount: false } });
+
+    fireEvent.focus(input('Trigger'));
+    await waitForCalls(1);
+    await settle(0, ok({ ...emptyResponse(), enabled: ['Locked', 'Amount'] }));
+
+    expect(input('Amount').disabled).toBe(false);
+    expect(input('Locked').disabled).toBe(true);
+  });
+
+  it('sends every data field of the current record, typed, with null for an empty or ill-typed draft', async () => {
+    renderHarness({ initialDrafts: { Amount: '42', Trigger: '', Flag: true, Choice: 'B' } });
+
+    fireEvent.focus(input('Target'));
+    await waitForCalls(1);
+    const [request] = sentRequests();
+
+    expect(request.event).toBe('FieldBefore');
+    expect(request.fieldName).toBe('Target');
+    expect(Object.keys(request.values).sort()).toEqual(DATA_FIELD_NAMES);
+    expect(request.values).toEqual({
+      Amount: 42,
+      Trigger: null,
+      Flag: true,
+      Choice: 'B',
+      Target: null,
+      Locked: null,
+      Needed: null,
+    });
+
+    await settle(0, ok(emptyResponse()));
+  });
+
+  it('sends one request at a time, each built from the effects of the ones before it', async () => {
+    renderHarness();
+
+    fireEvent.focus(input('Trigger'));
+    fireEvent.focus(input('Target'));
+    expect(queueState()).toBe('busy');
+    await waitForCalls(1);
+    expect(calls).toHaveLength(1);
+
+    await answer(0, ok({ ...emptyResponse(), assigned: { Amount: 5 } }));
+    await waitForCalls(2);
+    expect(queueState()).toBe('busy');
+
+    const [first, second] = sentRequests();
+    expect(first).toMatchObject({ event: 'FieldBefore', fieldName: 'Trigger' });
+    expect(first.values.Amount).toBeNull();
+    expect(second).toMatchObject({ event: 'FieldBefore', fieldName: 'Target' });
+    expect(second.values.Amount).toBe(5);
+
+    await settle(1, ok(emptyResponse()));
+    expect(queueState()).toBe('idle');
+    expect(input('Amount').value).toBe('5');
+  });
+
+  it('discards a response that arrives after its editor session ended', async () => {
+    const view = renderHarness();
+
+    fireEvent.focus(input('Trigger'));
+    await waitForCalls(1);
+    const endedQueue = events().drain();
+    view.rerender({ sessionId: 2 });
+    expect(queueState()).toBe('idle');
+
+    await settle(
+      0,
+      ok({
+        ...emptyResponse(),
+        disabled: ['Target'],
+        assigned: { Target: 'late' },
+        dialogs: [{ message: 'Late', title: null }],
+      }),
+      endedQueue,
+    );
+
+    expect(input('Target').disabled).toBe(false);
+    expect(input('Target').value).toBe('');
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(dirtyNames()).toBe('');
+    expect(queueState()).toBe('idle');
+  });
+
+  it('never sends the queued requests of an editor session that ended', async () => {
+    const view = renderHarness();
+
+    fireEvent.focus(input('Trigger'));
+    fireEvent.focus(input('Target'));
+    await waitForCalls(1);
+    // A wrongly sent second request is answered at once, so the queue still drains and the count assertion fails.
+    autoReply = () => ok(emptyResponse());
+    const endedQueue = events().drain();
+    view.rerender({ sessionId: 2 });
+
+    await settle(0, ok(emptyResponse()), endedQueue);
+
+    expect(calls).toHaveLength(1);
+    expect(queueState()).toBe('idle');
+  });
+
+  it('sends no queued request once the record stops taking events', async () => {
+    const view = renderHarness();
+
+    fireEvent.focus(input('Trigger'));
+    fireEvent.focus(input('Target'));
+    await waitForCalls(1);
+    autoReply = () => ok(emptyResponse());
+    const queue = events().drain();
+    view.rerender({ active: false });
+
+    await settle(0, ok(emptyResponse()), queue);
+
+    expect(calls).toHaveLength(1);
+  });
+
+  it('shows an error diagnostic as a notice and keeps the effects before it', async () => {
+    const error: Diagnostic = {
+      severity: 'error',
+      form: 'Synthetic',
+      line: 3,
+      command: 'ASSIGN',
+      message: 'Unknown field X.',
+    };
+    renderHarness();
+
+    fireEvent.focus(input('Trigger'));
+    await waitForCalls(1);
+    await settle(0, ok({ ...emptyResponse(), disabled: ['Target'], diagnostics: [error] }));
+
+    expect(diagnosticNotice(error)).toContain('line 3');
+    expect(within(screen.getByRole('status')).getByText(diagnosticNotice(error))).toBeTruthy();
+    expect(input('Target').disabled).toBe(true);
+
+    fireEvent.focus(input('Trigger'));
+    await waitForCalls(2);
+    await settle(1, ok({ ...emptyResponse(), diagnostics: [{ ...error, severity: 'warning' }] }));
+
+    expect(screen.getAllByRole('status')).toHaveLength(1);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
+    expect(screen.queryByRole('status')).toBeNull();
+  });
+
+  it.each([
+    {
+      kind: 'a 500 problem',
+      outcome: (): Outcome => internalError(),
+      error: new ApiError({ status: 500, code: 'internal_error', detail: 'An unexpected error occurred.' }),
+    },
+    {
+      kind: 'no response',
+      outcome: (): Outcome => new TypeError('fetch failed'),
+      error: new ApiError({ status: 0, code: 'network_error', detail: NETWORK_DETAIL, network: true }),
+    },
+  ])('shows a notice, changes nothing and still drains when the call fails with $kind', async ({ outcome, error }) => {
+    renderHarness({ initialDrafts: { Trigger: 'typed', Choice: 'B' }, initialOverrides: { Amount: false } });
+
+    fireEvent.focus(input('Trigger'));
+    await waitForCalls(1);
+    let drained = false;
+    const queue = events()
+      .drain()
+      .then(() => {
+        drained = true;
+      });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(drained).toBe(false);
+
+    await settle(0, outcome(), queue);
+
+    expect(drained).toBe(true);
+    const message = fieldEventFailureNotice(error);
+    expect(message.startsWith('Check code could not run')).toBe(true);
+    expect(within(screen.getByRole('status')).getByText(message)).toBeTruthy();
+    expect(input('Trigger').value).toBe('typed');
+    expect(select('Choice').value).toBe('B');
+    expect(input('Amount').disabled).toBe(true);
+    expect(input('Target').disabled).toBe(false);
+    expect(dirtyNames()).toBe('');
+    expect(queueState()).toBe('idle');
+  });
+
+  it.each([
+    { draft: 'abc', expected: 0, reason: 'not a number' },
+    { draft: '42', expected: 0, reason: 'out of range' },
+    { draft: '7', expected: 1, reason: 'valid' },
+  ])('raises FieldAfter on blur of a number holding $draft ($reason) only when valid', async ({ draft, expected }) => {
+    autoReply = () => ok(emptyResponse());
+    renderHarness();
+
+    fireEvent.change(input('Amount'), { target: { value: draft } });
+    fireEvent.blur(input('Amount'));
+    await settleQueue();
+
+    const after = sent('FieldAfter');
+    expect(after).toHaveLength(expected);
+    for (const request of after) {
+      expect(request.fieldName).toBe('Amount');
+      expect(request.values.Amount).toBe(Number(draft));
+    }
+  });
+
+  it('raises FieldAfter on blur of an empty required field, as the required gate runs at save', async () => {
+    autoReply = () => ok(emptyResponse());
+    renderHarness();
+
+    fireEvent.blur(input('Needed'));
+    await settleQueue();
+
+    expect(sent('FieldAfter')).toMatchObject([{ fieldName: 'Needed', values: { Needed: null } }]);
+  });
+
+  it('raises FieldClick once for a checkbox click, carrying the toggled value', async () => {
+    autoReply = () => ok(emptyResponse());
+    renderHarness();
+
+    const flag = screen.getByRole('checkbox', { name: 'Flag' });
+    fireEvent.click(flag);
+    await settleQueue();
+
+    expect(sent('FieldClick')).toMatchObject([{ fieldName: 'Flag', values: { Flag: true } }]);
+    expect(flag).toHaveProperty('checked', true);
+  });
+
+  it('raises FieldClick for a click on the legal-values select itself, not an option click or a change', async () => {
+    autoReply = () => ok(emptyResponse());
+    renderHarness({ initialDrafts: { Choice: 'A' } });
+    const choice = select('Choice');
+
+    fireEvent.click(choice);
+    await settleQueue();
+    expect(sent('FieldClick')).toMatchObject([{ fieldName: 'Choice', values: { Choice: 'A' } }]);
+
+    fireEvent.click(within(choice).getByRole('option', { name: 'B' }));
+    await settleQueue();
+    expect(sent('FieldClick')).toHaveLength(1);
+
+    fireEvent.change(choice, { target: { value: 'B' } });
+    await settleQueue();
+    expect(sent('FieldClick')).toHaveLength(1);
+    expect(choice.value).toBe('B');
+  });
+
+  it('raises no event while the record is not active', async () => {
+    autoReply = () => ok(emptyResponse());
+    renderHarness({ active: false });
+
+    const controls = [input('Trigger'), screen.getByRole('checkbox', { name: 'Flag' }), select('Choice')];
+    for (const control of controls) {
+      fireEvent.focus(control);
+      fireEvent.click(control);
+      fireEvent.blur(control);
+    }
+    expect(queueState()).toBe('idle');
+    await settleQueue();
+
+    expect(calls).toHaveLength(0);
+  });
+});
