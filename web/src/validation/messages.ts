@@ -1,8 +1,10 @@
 import type { FieldDef } from '../api/contract';
+import { fieldTraits } from '../fields/fieldRegistry';
 
-// The client copy of src/EpiInfo.Domain/Validation/ValidationMessages.cs. Every finished sentence equals the
-// server's byte for byte, so client feedback never disagrees with the server. The server writes the plan
-// templates with positional items ({0}, {1}); here they carry named items, and the finished sentences match.
+// The six legacy templates keep the resource and server wording, including positional items ({0}, {1})
+// where present. The four supplemental templates use named items here and positional items in
+// ValidationMessages.cs. Finished sentences match the server's byte for byte except for date range bounds
+// whose patterns need the server's time zone; the client writes those bounds as YYYY-MM-DD.
 
 type MessageArg = string | number;
 
@@ -48,9 +50,9 @@ export const FindMessages = Object.freeze({
   TOO_LONG: 'The search value is too long.',
 } as const);
 
-/** Fills a template's {0} items from args, as ValidationMessages fills its templates with string.Format. */
+/** Fills positional items such as {0} from args, as ValidationMessages does with string.Format. */
 export function formatMessage(template: string, ...args: ReadonlyArray<MessageArg>): string;
-/** Fills a template's {name} items from values, as ValidationMessages fills its templates with string.Format. */
+/** Fills named items such as {prompt} from values; the server's corresponding templates use positional items. */
 export function formatMessage(template: string, values: Readonly<Record<string, MessageArg>>): string;
 export function formatMessage(
   template: string,
@@ -85,23 +87,16 @@ export function requiredMessage(field: FieldDef, pageName: string): string {
 
 /** The type-failure message of a data field, as ValidationMessages.TypeMessage. */
 export function typeMessage(field: FieldDef): string {
-  switch (field.fieldType) {
+  switch (fieldTraits(field.fieldType).typeMessage) {
     case 'number':
-    case 'option':
       return LegacyMessages.ENTER_VALID_NUMBER;
     case 'date':
       return LegacyMessages.ENTER_VALID_DATE;
-    case 'checkbox':
+    case 'boolean':
       return formatMessage(PlanMessages.CHECKBOX_TYPE, { prompt: promptOf(field) });
+    case 'none':
+      // The server throws for fields that hold no value. Use the text message if called for one here.
     case 'text':
-    case 'multiline':
-    case 'legalValues':
-      return formatMessage(PlanMessages.TEXT_TYPE, { prompt: promptOf(field) });
-    case 'label':
-    case 'group':
-    case 'unsupported':
-      // The server throws for these, which hold no value and are never validated. A feedback helper returns
-      // the text message instead, so a stray call can never break rendering.
       return formatMessage(PlanMessages.TEXT_TYPE, { prompt: promptOf(field) });
   }
 }

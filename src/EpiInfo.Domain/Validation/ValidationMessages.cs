@@ -12,9 +12,9 @@ namespace EpiInfo.Domain.Validation;
 /// </summary>
 /// <remarks>
 /// <para>
-/// The client's <c>web/src/validation/messages.ts</c> carries the same texts byte for byte. The client defers
-/// date range messages that need the server's time zone. Every format uses the invariant culture, whatever
-/// the current culture of the process.
+/// The client's <c>web/src/validation/messages.ts</c> carries the same texts byte for byte. For a date bound
+/// whose pattern needs the server's time zone, the client uses its <c>YYYY-MM-DD</c> text in the range message.
+/// Every format uses the invariant culture, whatever the current culture of the process.
 /// </para>
 /// <para>
 /// The six legacy texts are constants copied from <c>Epi.Core/SharedStrings.resx</c>, never read from a resource

@@ -1,4 +1,5 @@
 using System.Data.Common;
+using System.Diagnostics;
 using System.Globalization;
 using EpiInfo.Data.Sql;
 using EpiInfo.Domain.Exceptions;
@@ -11,8 +12,8 @@ namespace EpiInfo.Data.Tests;
 /// Database-free tests of the store's one failure rule: which failures become
 /// <see cref="DataStoreUnavailableException"/> (503) and which propagate unchanged (500). They cover the error
 /// numbers and classes, a refused connection on a closed loopback port and its error facts, a missing connection
-/// string, an open-time configuration error and entry cancellation. They also cover the session's connection policy
-/// and transaction workers.
+/// string, an open-time configuration error and entry cancellation. They also cover the session's connection policy,
+/// pool admission and transaction workers.
 /// </summary>
 /// <remarks>
 /// No test reads, asserts on or prints the text of a provider exception, which can quote statement text,
@@ -71,6 +72,26 @@ public sealed class SqlFailureClassifierTests
         var unavailable = Assert.IsType<DataStoreUnavailableException>(SqlFailureClassifier.Classify(timeout, duringOpen));
         Assert.Same(timeout, unavailable.InnerException);
         Assert.False(unavailable.OutcomeUnknown);
+    }
+
+    [Theory]
+    [InlineData(typeof(InvalidOperationException), 2000, true)]
+    [InlineData(typeof(InvalidOperationException), 2020, true)]
+    [InlineData(typeof(InvalidOperationException), 1950, true)]
+    [InlineData(typeof(InvalidOperationException), 1949, false)]
+    [InlineData(typeof(InvalidOperationException), 0, false)]
+    [InlineData(typeof(ObjectDisposedException), 2000, false)]
+    [InlineData(typeof(ArgumentException), 2000, false)]
+    [InlineData(typeof(TimeoutException), 2000, false)]
+    [InlineData(null, 2000, false)]
+    public void Provider_acquisition_timeout_requires_an_exact_type_at_the_connect_timeout_bound(
+        Type? failureType, int elapsedMilliseconds, bool expected)
+    {
+        Exception? failure = failureType == typeof(ObjectDisposedException)
+            ? new ObjectDisposedException("test connection")
+            : failureType is null ? null : (Exception)Activator.CreateInstance(failureType)!;
+
+        Assert.Equal(expected, SqlSession.IsProviderAcquisitionTimeout(failure, TimeSpan.FromMilliseconds(elapsedMilliseconds), 2));
     }
 
     [Theory]
@@ -417,6 +438,134 @@ public sealed class SqlFailureClassifierTests
 
         Assert.Equal("The SQL Server connection string is invalid.", failure.Message);
         Assert.Null(failure.InnerException);
+    }
+
+    [Theory]
+    [InlineData(1, 1, 30, 1)]
+    [InlineData(3, 15, 2, 2)]
+    public async Task Full_pool_waits_for_the_effective_connect_timeout_and_reuses_a_released_slot(
+        int capacity, int connectSeconds, int commandSeconds, int effectiveSeconds)
+    {
+        var builder = new SqlConnectionStringBuilder
+        {
+            DataSource = ClosedLoopbackDataSource,
+            ApplicationName = $"pool-admission-{Guid.NewGuid():N}",
+            MaxPoolSize = capacity,
+            ConnectTimeout = connectSeconds,
+        };
+        var admission = Assert.IsType<ConnectionAdmission>(AdmissionFor(builder.ConnectionString, commandSeconds));
+        var acquired = 0;
+        try
+        {
+            for (; acquired < capacity; acquired++)
+            {
+                await admission.EnterAsync(CancellationToken.None);
+            }
+
+            var timer = Stopwatch.StartNew();
+            var pending = admission.EnterAsync(CancellationToken.None);
+            Assert.False(pending.IsCompleted);
+            var timeout = await CaptureAsync<TimeoutException>(() => pending.WaitAsync(Watchdog));
+            Assert.InRange(timer.Elapsed.TotalSeconds, effectiveSeconds - 0.2, effectiveSeconds + 4);
+            AssertHoldsNoConnectionText(timeout.Message, ClosedLoopbackDataSource, builder.ApplicationName);
+
+            admission.Release();
+            acquired--;
+            await admission.EnterAsync(CancellationToken.None);
+            acquired++;
+        }
+        finally
+        {
+            for (var i = 0; i < acquired; i++)
+            {
+                admission.Release();
+            }
+        }
+    }
+
+    [Fact]
+    public void Pooling_disabled_bypasses_admission()
+    {
+        var builder = new SqlConnectionStringBuilder
+        {
+            DataSource = ClosedLoopbackDataSource,
+            ApplicationName = $"pool-admission-{Guid.NewGuid():N}",
+            Pooling = false,
+            MaxPoolSize = 1,
+        };
+
+        Assert.Null(AdmissionFor(builder.ConnectionString));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Pool_admission_shares_only_the_same_normalized_string(bool changeApplicationNameCase)
+    {
+        var appName = $"pool-admission-{Guid.NewGuid():N}";
+        var secondName = changeApplicationNameCase ? appName.ToUpperInvariant() : appName;
+        var first = Assert.IsType<ConnectionAdmission>(AdmissionFor($"Data Source={ClosedLoopbackDataSource};Application Name={appName}"));
+        var second = Assert.IsType<ConnectionAdmission>(AdmissionFor($"Server={ClosedLoopbackDataSource};Application Name={secondName}"));
+
+        Assert.Equal(!changeApplicationNameCase, ReferenceEquals(first, second));
+    }
+
+    [Theory]
+    [InlineData(10)]
+    [InlineData(int.MaxValue)]
+    public async Task Cancelling_a_queued_pool_wait_preserves_the_token_and_leaves_the_slot_available(int connectSeconds)
+    {
+        var builder = new SqlConnectionStringBuilder
+        {
+            DataSource = ClosedLoopbackDataSource,
+            ApplicationName = $"pool-admission-{Guid.NewGuid():N}",
+            MaxPoolSize = 1,
+            ConnectTimeout = connectSeconds,
+        };
+        var admission = Assert.IsType<ConnectionAdmission>(AdmissionFor(builder.ConnectionString, connectSeconds));
+        using var cancellation = new CancellationTokenSource();
+        await admission.EnterAsync(CancellationToken.None);
+        try
+        {
+            var pending = admission.EnterAsync(cancellation.Token);
+            Assert.False(pending.IsCompleted);
+            cancellation.Cancel();
+            var failure = await CaptureAsync<OperationCanceledException>(() => pending.WaitAsync(Watchdog));
+            Assert.Equal(cancellation.Token, failure.CancellationToken);
+        }
+        finally
+        {
+            admission.Release();
+        }
+
+        await admission.EnterAsync(CancellationToken.None).WaitAsync(Watchdog);
+        admission.Release();
+    }
+
+    [Fact]
+    public async Task An_open_failure_returns_the_slot_to_the_pool()
+    {
+        var builder = new SqlConnectionStringBuilder(ClosedPortConnectionString())
+        {
+            ApplicationName = $"pool-admission-{Guid.NewGuid():N}",
+            Pooling = true,
+            MaxPoolSize = 1,
+            ConnectTimeout = 1,
+        };
+        var session = new SqlSession(new DataStoreOptions { ConnectionString = builder.ConnectionString });
+        for (var i = 0; i < 2; i++)
+        {
+            var failure = await CaptureAsync<DataStoreUnavailableException>(() =>
+                session.WithConnectionAsync(_ => Task.CompletedTask, CancellationToken.None).WaitAsync(Watchdog));
+            // The second call must also reach SqlClient, not time out waiting for a leaked slot.
+            Assert.IsAssignableFrom<DbException>(failure.InnerException);
+        }
+    }
+
+    private static ConnectionAdmission? AdmissionFor(string connectionString, int commandTimeout = 30)
+    {
+        using var connection = new SqlConnection(SqlSession.NormalizeConnectionString(connectionString, commandTimeout));
+        return ConnectionAdmission.ForConnection(connection);
     }
 
     private static void WaitForRelease(ManualResetEventSlim release)

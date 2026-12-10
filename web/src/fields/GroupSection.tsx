@@ -59,14 +59,24 @@ export function groupFields(fields: readonly FieldDef[]): PageItem[] {
   return items;
 }
 
+// Metadata can repeat a stored field name. Count occurrences separately for each sibling list.
+function occurrenceKeys(): (name: string) => string {
+  const counts = new Map<string, number>();
+  return (name) => {
+    const occurrence = (counts.get(name) ?? 0) + 1;
+    counts.set(name, occurrence);
+    return `${name}:${occurrence}`;
+  };
+}
+
 // The one place a field is wired to the editor's handlers, shared by PageFields and GroupSection so the two agree.
-function renderField(field: FieldDef, handlers: FieldHandlers): JSX.Element {
+function renderField(field: FieldDef, handlers: FieldHandlers, key: string): JSX.Element {
   const { drafts, errors, isDisabled, onChange, onFieldFocus, onFieldBlur, onFieldClick } = handlers;
   const name = field.name;
 
   return (
     <FieldView
-      key={name}
+      key={key}
       field={field}
       draft={Object.hasOwn(drafts, name) ? drafts[name] : EMPTY_DRAFT}
       errors={Object.hasOwn(errors, name) ? errors[name] : undefined}
@@ -92,6 +102,7 @@ export function GroupSection({ group, members, ...handlers }: GroupSectionProps)
     ? <renderer.Heading field={group} prompt={fieldPrompt(group)} headingId={headingId} />
     : null;
 
+  const memberKey = occurrenceKeys();
   return (
     <section
       className="group-section"
@@ -99,22 +110,25 @@ export function GroupSection({ group, members, ...handlers }: GroupSectionProps)
       data-field={group.name}
     >
       {heading}
-      <div className="field-grid">{members.map((member) => renderField(member, handlers))}</div>
+      <div className="field-grid">{members.map((member) => renderField(member, handlers, memberKey(member.name)))}</div>
     </section>
   );
 }
 
 /** The fields of one page, in the order the definition gives, with each group drawn as a GroupSection. */
 export function PageFields({ page, ...handlers }: PageFieldsProps): JSX.Element {
+  const itemKey = occurrenceKeys();
   return (
     <div className="field-grid">
-      {groupFields(page.fields).map((item) =>
-        item.kind === 'field' ? (
-          renderField(item.field, handlers)
+      {groupFields(page.fields).map((item) => {
+        const field = item.kind === 'field' ? item.field : item.group;
+        const key = `${page.pageId}:${itemKey(field.name)}`;
+        return item.kind === 'field' ? (
+          renderField(item.field, handlers, key)
         ) : (
-          <GroupSection key={item.group.name} group={item.group} members={item.members} {...handlers} />
-        ),
-      )}
+          <GroupSection key={key} group={item.group} members={item.members} {...handlers} />
+        );
+      })}
     </div>
   );
 }

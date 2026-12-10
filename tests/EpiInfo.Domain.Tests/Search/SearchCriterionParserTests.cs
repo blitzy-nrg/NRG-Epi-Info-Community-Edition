@@ -57,14 +57,13 @@ public sealed class SearchCriterionParserTests
         Assert.Equal(pattern, Assert.IsType<string>(criterion.Operand));
     }
 
-    // Without %, * or ? the value is an exact equality operand, as supplied: a quote is removed only from a LIKE
-    // pattern, _ and [ alone make no wildcard search, and white space is a value, not an empty one.
+    // Without %, * or ? the trimmed value is an exact equality operand: a quote is removed only from a LIKE
+    // pattern, and _ and [ alone make no wildcard search.
     [Theory]
     [InlineData(FieldType.Text, "Smith")]
     [InlineData(FieldType.Text, "O'Brien")]
     [InlineData(FieldType.Text, "Sm_th")]
     [InlineData(FieldType.Text, "[A]")]
-    [InlineData(FieldType.Text, " ")]
     [InlineData(FieldType.LegalValues, "Smith")]
     [InlineData(FieldType.LegalValues, "O'Brien")]
     [InlineData(FieldType.LegalValues, "Sm_th")]
@@ -314,7 +313,7 @@ public sealed class SearchCriterionParserTests
         Assert.Equal(TimeSpan.Zero, date.TimeOfDay);
     }
 
-    // Only exactly YYYY-MM-DD naming a real date is an operand: no field pattern, no time, no padding.
+    // Only exactly YYYY-MM-DD naming a real date is an operand: no field pattern, time or space after the operator.
     [Theory]
     [InlineData("01-15-2012")]
     [InlineData("2012-02-30")]
@@ -323,7 +322,7 @@ public sealed class SearchCriterionParserTests
     [InlineData("2012-1-5")]
     [InlineData("2012/01/01")]
     [InlineData("2012-01-01T00:00:00")]
-    [InlineData(" 2012-01-01")]
+    [InlineData(">= 2012-01-01")]
     [InlineData("=2012-01-01")]
     [InlineData("abc")]
     [InlineData(">=")]
@@ -345,19 +344,63 @@ public sealed class SearchCriterionParserTests
         Assert.Equal(operand, Assert.IsType<bool>(criterion.Operand));
     }
 
-    // An empty checkbox criterion is invalid, and the value is matched exactly: no operator, no padding.
+    // An empty checkbox criterion is invalid, and the trimmed value must be a boolean word without an operator.
     [Theory]
     [InlineData(null)]
     [InlineData("")]
     [InlineData("yes")]
     [InlineData("1")]
     [InlineData(">=true")]
-    [InlineData(" true")]
-    [InlineData("false ")]
     public void CheckboxValueOtherThanTrueOrFalseIsRejected(string? value) =>
         Assert.Equal(ValidationMessages.CriteriaBoolean, Fail(FieldType.Checkbox, value));
 
     // ---- Shared parse contract ---------------------------------------------------------------------------------
+
+    public static TheoryData<FieldType, string, SearchOperator, object> PaddedValues => new()
+    {
+        { FieldType.Text, " Example ", SearchOperator.Equal, "Example" },
+        { FieldType.Text, " Exam* ", SearchOperator.Like, "Exam%" },
+        { FieldType.LegalValues, "\u00A0North  East\u2003", SearchOperator.Equal, "North  East" },
+        { FieldType.Multiline, "  abc  ", SearchOperator.Prefix255Equal, "abc" },
+        { FieldType.Number, " >=100 ", SearchOperator.GreaterOrEqual, 100.0 },
+        { FieldType.Option, " <>1 ", SearchOperator.NotEqual, (short)1 },
+        { FieldType.Date, " >=2012-01-01 ", SearchOperator.GreaterOrEqual, new DateTime(2012, 1, 1) },
+        { FieldType.Checkbox, " true ", SearchOperator.Equal, true },
+        { FieldType.Checkbox, "\tFALSE\n", SearchOperator.Equal, false },
+    };
+
+    [Theory]
+    [MemberData(nameof(PaddedValues))]
+    public void SurroundingWhiteSpaceIsTrimmedBeforeTheValueIsClassified(
+        FieldType type, string value, SearchOperator expectedOperator, object expectedOperand)
+    {
+        var criterion = Ok(type, value);
+
+        Assert.Equal(expectedOperator, criterion.Operator);
+        Assert.Equal(expectedOperand, criterion.Operand);
+    }
+
+    [Theory]
+    [InlineData(FieldType.Text, "   ", null)]
+    [InlineData(FieldType.LegalValues, "\t", null)]
+    [InlineData(FieldType.Multiline, " \r\n ", null)]
+    [InlineData(FieldType.Date, "\u00A0", null)]
+    [InlineData(FieldType.Number, "   ", ValidationMessages.CriteriaNumber)]
+    [InlineData(FieldType.Option, "\t", ValidationMessages.CriteriaWholeNumber)]
+    [InlineData(FieldType.Checkbox, " \r\n ", ValidationMessages.CriteriaBoolean)]
+    public void WhiteSpaceOnlyValueIsEmpty(FieldType type, string value, string? expectedError)
+    {
+        if (expectedError is not null)
+        {
+            Assert.Equal(expectedError, Fail(type, value));
+            return;
+        }
+
+        var criterion = Ok(type, value);
+
+        Assert.Equal(SearchOperator.IsNull, criterion.Operator);
+        Assert.Null(criterion.Operand);
+    }
 
     [Fact]
     public void CriteriaMessagesHaveTheContractTexts()
@@ -566,6 +609,7 @@ public sealed class SearchCriterionParserTests
     // Number, option and checkbox criteria have no empty form, unlike text, multiline and date criteria.
     [Theory]
     [InlineData("age", null, "Age", ValidationMessages.CriteriaNumber)]
+    [InlineData("age", " \t ", "Age", ValidationMessages.CriteriaNumber)]
     [InlineData("CHOICE", "", "Choice", ValidationMessages.CriteriaWholeNumber)]
     [InlineData("fever", null, "Fever", ValidationMessages.CriteriaBoolean)]
     [InlineData("Fever", "", "Fever", ValidationMessages.CriteriaBoolean)]
@@ -635,7 +679,7 @@ public sealed class SearchCriterionParserTests
     {
         var outcome = ValidateCriteria(
             new SearchCriterion("lastname", "Sm*th"),
-            new SearchCriterion("AGE", ">=5"),
+            new SearchCriterion("AGE", " >=100 "),
             new SearchCriterion("dateofinterview", null),
             new SearchCriterion("phonenumber", ">=555"),
             new SearchCriterion("notes", ""),
@@ -650,7 +694,7 @@ public sealed class SearchCriterionParserTests
             new[]
             {
                 new SearchCriterion("LastName", "Sm*th"),
-                new SearchCriterion("Age", ">=5"),
+                new SearchCriterion("Age", " >=100 "),
                 new SearchCriterion("DateofInterview", null),
                 new SearchCriterion("PhoneNumber", ">=555"),
                 new SearchCriterion("Notes", ""),

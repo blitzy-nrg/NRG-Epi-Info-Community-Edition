@@ -138,13 +138,16 @@ public sealed class FieldEventContractTests
     public static TheoryData<FieldType, string> SingleMistypedValueCases() => new()
     {
         { FieldType.Option, "\"1\"" },
+        { FieldType.Option, "32768" },
+        { FieldType.Option, "-32769" },
+        { FieldType.Option, "1e5" },
         { FieldType.Text, "{}" },
         { FieldType.Text, "[]" },
     };
 
     [Theory]
     [MemberData(nameof(SingleMistypedValueCases))]
-    public async Task A_string_option_or_an_object_or_array_text_value_is_a_type_failure(FieldType type, string token)
+    public async Task A_mistyped_value_or_unrepresentable_option_index_is_a_type_failure(FieldType type, string token)
     {
         var interpreter = new RecordingInterpreter();
         await using var host = await StartAsync(interpreter);
@@ -325,6 +328,38 @@ public sealed class FieldEventContractTests
         var call = Assert.Single(interpreter.Calls);
         Assert.Equal(checkbox.Name, call.FieldName);
         Assert.False(Assert.IsType<bool>(ValueOf(call, checkbox.Name)));
+    }
+
+    public static TheoryData<string, short?> AcceptedOptionValueCases() => new()
+    {
+        { "32767", 32767 },
+        { "-32768", -32768 },
+        { "null", null },
+    };
+
+    [Theory]
+    [MemberData(nameof(AcceptedOptionValueCases))]
+    public async Task A_smallint_option_index_or_null_is_passed_to_the_interpreter(string token, short? expected)
+    {
+        var interpreter = new RecordingInterpreter();
+        await using var host = await StartAsync(interpreter);
+        var option = TypedField(FieldType.Option).Name;
+        var nameToken = Quote(option);
+
+        using var response = await PostFieldEventAsync(
+            host, Body(Quote(FieldAfter), nameToken, $"{{{nameToken}:{token}}}"));
+
+        await ReadJsonAsync(response);
+        var call = Assert.Single(interpreter.Calls);
+        var value = ValueOf(call, option);
+        if (expected is short index)
+        {
+            Assert.Equal(index, Assert.IsType<short>(value));
+        }
+        else
+        {
+            Assert.Null(value);
+        }
     }
 
     // ---------------------------------------------------------------- a form with no program

@@ -62,35 +62,100 @@ export function fieldPrompt(field: Pick<FieldDef, 'name' | 'prompt'>): string {
   return prompt !== null && prompt.trim() !== '' ? prompt : name;
 }
 
+type FieldType = FieldDef['fieldType'];
+
+type FindOperand = Readonly<{
+  kind: 'text' | 'datalist' | 'number' | 'date' | 'optionSelect' | 'booleanSelect';
+  takesOperator: boolean;
+  initialOperand: '' | 'true';
+  emptyOperandBlocked: boolean;
+}>;
+
+type FieldTypeTraits = Readonly<{
+  valueFamily: 'none' | 'text' | 'number' | 'date' | 'boolean' | 'index';
+  emptyStringIsEmpty: boolean;
+  checksTextLength: boolean;
+  patternRule: 'none' | 'numberMask' | 'textMask' | 'dateParts';
+  rangeRule: 'none' | 'number' | 'date';
+  optionMembership: 'none' | 'index' | 'exact';
+  typeMessage: 'none' | 'text' | 'number' | 'date' | 'boolean';
+  find: FindOperand | null;
+}>;
+
+type FieldRegistration = Readonly<{ renderer: FieldRenderer; traits: FieldTypeTraits }>;
+
+const noValue: FieldTypeTraits = {
+  valueFamily: 'none',
+  emptyStringIsEmpty: false,
+  checksTextLength: false,
+  patternRule: 'none',
+  rangeRule: 'none',
+  optionMembership: 'none',
+  typeMessage: 'none',
+  find: null,
+};
+
+const findText: FindOperand = { kind: 'text', takesOperator: false, initialOperand: '', emptyOperandBlocked: false };
+const textValue: FieldTypeTraits = {
+  ...noValue, valueFamily: 'text', emptyStringIsEmpty: true, checksTextLength: true, typeMessage: 'text', find: findText,
+};
+
+/** Editor rendering, validation and Find share one entry per contract field type. */
+const registry: Readonly<Record<FieldType, FieldRegistration>> = {
+  label: { renderer: labelRenderer, traits: noValue },
+  group: { renderer: groupRenderer, traits: noValue },
+  text: { renderer: textRenderer, traits: { ...textValue, patternRule: 'textMask' } },
+  multiline: { renderer: multilineRenderer, traits: textValue },
+  number: {
+    renderer: numberRenderer,
+    traits: {
+      ...noValue,
+      valueFamily: 'number', patternRule: 'numberMask', rangeRule: 'number', typeMessage: 'number',
+      find: { kind: 'number', takesOperator: true, initialOperand: '', emptyOperandBlocked: true },
+    },
+  },
+  date: {
+    renderer: dateRenderer,
+    traits: {
+      ...noValue,
+      valueFamily: 'date', emptyStringIsEmpty: true, patternRule: 'dateParts', rangeRule: 'date', typeMessage: 'date',
+      find: { kind: 'date', takesOperator: true, initialOperand: '', emptyOperandBlocked: false },
+    },
+  },
+  checkbox: {
+    renderer: checkboxRenderer,
+    traits: {
+      ...noValue,
+      valueFamily: 'boolean', typeMessage: 'boolean',
+      find: { kind: 'booleanSelect', takesOperator: false, initialOperand: 'true', emptyOperandBlocked: false },
+    },
+  },
+  option: {
+    renderer: optionRenderer,
+    traits: {
+      ...noValue,
+      valueFamily: 'index', optionMembership: 'index', typeMessage: 'number',
+      find: { kind: 'optionSelect', takesOperator: true, initialOperand: '', emptyOperandBlocked: true },
+    },
+  },
+  legalValues: {
+    renderer: legalValuesRenderer,
+    traits: { ...textValue, optionMembership: 'exact', find: { ...findText, kind: 'datalist' } },
+  },
+  unsupported: { renderer: unsupportedRenderer, traits: noValue },
+};
+
+function registrationFor(type: FieldType): FieldRegistration {
+  // An unexpected runtime type still renders a placeholder and has no value to validate or search.
+  return Object.hasOwn(registry, type) ? registry[type] : registry.unsupported;
+}
+
+export function fieldTraits(type: FieldType): FieldTypeTraits {
+  return registrationFor(type).traits;
+}
+
 export function fieldRenderer(field: FieldDef): FieldRenderer {
-  switch (field.fieldType) {
-    case 'label':
-      return labelRenderer;
-    case 'group':
-      return groupRenderer;
-    case 'text':
-      return textRenderer;
-    case 'multiline':
-      return multilineRenderer;
-    case 'number':
-      return numberRenderer;
-    case 'date':
-      return dateRenderer;
-    case 'checkbox':
-      return checkboxRenderer;
-    case 'option':
-      return optionRenderer;
-    case 'legalValues':
-      return legalValuesRenderer;
-    case 'unsupported':
-      return unsupportedRenderer;
-    default: {
-      // New contract types must be mapped above; unexpected runtime values use the placeholder.
-      const unreachable: never = field.fieldType;
-      void unreachable;
-      return unsupportedRenderer;
-    }
-  }
+  return registrationFor(field.fieldType).renderer;
 }
 
 export function isGroupField(field: FieldDef): boolean {

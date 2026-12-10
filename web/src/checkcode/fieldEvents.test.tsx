@@ -77,12 +77,17 @@ const CHOICE = field(5, {
 const AMOUNT = field(6, { name: 'Amount', fieldType: 'number', validation: { lower: 0, upper: 10 } });
 const NEEDED = field(7, { name: 'Needed', fieldType: 'text', validation: { required: true } });
 const CAPTION = field(8, { name: 'Caption', fieldType: 'label' });
+const VISIT_DATE = field(9, {
+  name: 'VisitDate',
+  fieldType: 'date',
+  validation: { lower: '2011-01-15', upper: '2012-12-31', pattern: 'MM-DD-YYYY zzz' },
+});
 
 const PAGE = {
   pageId: 1,
   name: 'Page 1',
   position: 1,
-  fields: [TRIGGER, TARGET, LOCKED, FLAG, CHOICE, AMOUNT, NEEDED, CAPTION],
+  fields: [TRIGGER, TARGET, LOCKED, FLAG, CHOICE, AMOUNT, NEEDED, CAPTION, VISIT_DATE],
 };
 
 const definition: FormDefinition = {
@@ -94,7 +99,7 @@ const definition: FormDefinition = {
 };
 
 // Every data field of the definition: the label is not one.
-const DATA_FIELD_NAMES = ['Amount', 'Choice', 'Flag', 'Locked', 'Needed', 'Target', 'Trigger'];
+const DATA_FIELD_NAMES = ['Amount', 'Choice', 'Flag', 'Locked', 'Needed', 'Target', 'Trigger', 'VisitDate'];
 
 function emptyResponse(): FieldEventResponse {
   return { enabled: [], disabled: [], cleared: [], assigned: {}, dialogs: [], diagnostics: [] };
@@ -373,6 +378,7 @@ describe('buildFieldEventRequest', () => {
         Choice: null,
         Amount: null,
         Needed: null,
+        VisitDate: null,
       },
     });
   });
@@ -480,6 +486,7 @@ describe('useFieldEvents', () => {
       Target: null,
       Locked: null,
       Needed: null,
+      VisitDate: null,
     });
 
     await settle(0, ok(emptyResponse()));
@@ -784,6 +791,24 @@ describe('useFieldEvents', () => {
       expect(request.fieldName).toBe('Amount');
       expect(request.values.Amount).toBe(Number(draft));
     }
+  });
+
+  it.each([
+    { draft: '2013-01-01', valid: false },
+    { draft: '2012-12-31', valid: true },
+  ])('raises FieldAfter for $draft only when in range, even with a server-zone pattern', async ({ draft, valid }) => {
+    autoReply = () => ok(emptyResponse());
+    renderHarness();
+    const visit = input('VisitDate');
+
+    fireEvent.change(visit, { target: { value: draft } });
+    fireEvent.blur(visit);
+    await settleQueue();
+
+    expect(visit.value).toBe(draft);
+    expect(sentRequests()).toMatchObject(valid
+      ? [{ event: 'FieldAfter', fieldName: 'VisitDate', values: { VisitDate: draft } }]
+      : []);
   });
 
   it.each([

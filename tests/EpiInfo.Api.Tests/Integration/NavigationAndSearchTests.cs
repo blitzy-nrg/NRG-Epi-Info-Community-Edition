@@ -6,6 +6,10 @@ using System.Text.Json;
 using Dapper;
 using EpiInfo.Api.Errors;
 using EpiInfo.Api.Tests.Infrastructure;
+using EpiInfo.Data;
+using EpiInfo.Data.Metadata;
+using EpiInfo.Data.Records;
+using EpiInfo.Data.Sql;
 using EpiInfo.Domain.Contracts;
 using Microsoft.AspNetCore.WebUtilities;
 using Xunit;
@@ -30,9 +34,9 @@ namespace EpiInfo.Api.Tests.Integration;
 /// trailing-space rules alike for the API and the expected query.
 /// </para>
 /// <para>
-/// Tests create their own <c>it-</c> records through the API; seeded rows are only read.
-/// Table and column names come from the form definition (metadata) resolved to their catalog spelling and are
-/// bracket-quoted.
+/// Tests create their own <c>it-</c> records through the API. The ambiguity test inserts base rows only within
+/// a transaction that rolls back. Seeded rows are only read. Table and column names come from the form
+/// definition (metadata) resolved to their catalog spelling and are bracket-quoted.
 /// </para>
 /// </remarks>
 [Collection(IntegrationCollection.Name)]
@@ -216,6 +220,72 @@ public sealed class NavigationAndSearchTests
         Assert.Equal(0, record.GetProperty("recStatus").GetInt32());
         Assert.Equal(Ordinal(keys.All, id), record.GetProperty("position").GetInt32());
         Assert.Equal(keys.All.Count, record.GetProperty("count").GetInt32());
+    }
+
+    /// <summary>
+    /// SQL Server equality pads trailing spaces even under case-sensitive and binary collations. A single row
+    /// can be read by the trailing-space variant of its id, but two matching base rows are ambiguous.
+    /// Both base rows are rolled back, leaving no match.
+    /// </summary>
+    [Fact]
+    public async Task ReadByIdRejectsCollationEqualBaseRowsInARolledBackTransaction()
+    {
+        var id = $"it-{Guid.NewGuid():N}";
+        var variant = id + " ";
+        var session = new SqlSession(new DataStoreOptions { ConnectionString = fixture.Database.ConnectionString });
+
+        var (form, countSql) = await session.WithConnectionAsync(async runner =>
+        {
+            var loaded = await MetadataReader.LoadAsync(runner, fixture.ViewIds[CaseReport]);
+            var schema = loaded.Schema;
+            var idColumn = QuoteName(schema.GlobalRecordId.CatalogName);
+            var statusColumn = QuoteName(schema.RecStatus.CatalogName);
+            var keyColumn = QuoteName(schema.UniqueKey.CatalogName);
+            var insert = $"INSERT INTO {schema.BaseRef} ({idColumn}, {statusColumn})";
+            var count = $"SELECT COUNT(*) FROM {schema.BaseRef} WHERE {idColumn} = @id";
+
+            await runner.InTransactionAsync(IsolationLevel.Serializable, async transaction =>
+            {
+                var key = await transaction.ExecuteScalarAsync<int>(
+                    $"{insert} OUTPUT INSERTED.{keyColumn} VALUES (@id, @status)",
+                    new DbParameters().Add("id", id, DbType.String, schema.GlobalRecordId.Capacity)
+                        .Add("status", (short)1, DbType.Int16));
+                var record = await RecordReader.GetByIdAsync(transaction, loaded, variant);
+                Assert.NotNull(record);
+                Assert.Equal(id, record.GlobalRecordId);
+                Assert.Equal(key, record.UniqueKey);
+                Assert.Equal(1, record.RecStatus);
+
+                Assert.Equal(1, await transaction.ExecuteAsync(
+                    $"{insert} VALUES (@id, @status)",
+                    new DbParameters().Add("id", variant, DbType.String, schema.GlobalRecordId.Capacity)
+                        .Add("status", (short)0, DbType.Int16)));
+                var matches = await transaction.ExecuteScalarAsync<int>(count, new DbParameters().AddLookupText("id", id));
+                Assert.Equal(2, matches);
+
+                foreach (var spelling in new[] { id, variant })
+                {
+                    var failure = await Record.ExceptionAsync(() => RecordReader.GetByIdAsync(transaction, loaded, spelling));
+                    var error = Assert.IsType<InvalidOperationException>(failure);
+                    Assert.True(
+                        string.Equals(error.Message, "More than one base row has the record id.", StringComparison.Ordinal),
+                        "The ambiguity error did not have the fixed, redacted message.");
+                }
+
+                return TransactionResult.Rollback(matches);
+            });
+
+            return (loaded, count);
+        }, CancellationToken.None);
+
+        await using (var connection = await fixture.Database.OpenAsync())
+        {
+            Assert.Equal(0, await connection.QuerySingleAsync<int>(new CommandDefinition(
+                countSql, Parameters(("id", id, DbType.String)))));
+        }
+
+        Assert.Null(await session.WithConnectionAsync(
+            runner => RecordReader.GetByIdAsync(runner, form, id), CancellationToken.None));
     }
 
     /// <summary>
@@ -546,6 +616,37 @@ public sealed class NavigationAndSearchTests
         .Replace("%", @"\%", StringComparison.Ordinal)
         .Replace("_", @"\_", StringComparison.Ordinal)
         .Replace("[", @"\[", StringComparison.Ordinal) + "%";
+
+    /// <summary>
+    /// Padded Find text matches the same seeded last names as the unpadded value; whitespace alone matches NULL.
+    /// </summary>
+    [Theory]
+    [InlineData(" Example ", "Example")]
+    [InlineData("   ", null)]
+    public async Task PaddedLastNameSearchMatchesTheSameRowsAsItsUnpaddedValue(
+        string paddedValue, string? unpaddedValue)
+    {
+        await using var host = await StartHostAsync();
+        var form = await LoadFormAsync(host.Client, CaseReport);
+        Assert.Equal(TextType, form.Field(LastName).FieldType);
+
+        var column = form.Column(LastName);
+        var predicate = unpaddedValue is null ? $"{column} IS NULL" : $"{column} = @v";
+        var parameters = unpaddedValue is null
+            ? new DynamicParameters()
+            : Parameters(("v", unpaddedValue, DbType.String));
+        var expected = await ExpectedIdsAsync(form, predicate, parameters, includeDeleted: false);
+        Assert.NotEmpty(expected);
+        var comparison = unpaddedValue is null ? "IS NULL" : "equality";
+        output.WriteLine($"{form.Name}.{LastName} {comparison}: {expected.Count} expected match(es)");
+
+        var keys = await ReadOrderedKeysAsync(form);
+        foreach (var value in new[] { unpaddedValue, paddedValue })
+        {
+            var response = await SearchAsync(host.Client, form, null, new SearchCriterion(LastName, value));
+            AssertSearchMatches(response, expected, keys, includeDeleted: false, form);
+        }
+    }
 
     /// <summary>
     /// Each operator prefix (none for <c>=</c>) on a number or date operand matches what the same comparison matches

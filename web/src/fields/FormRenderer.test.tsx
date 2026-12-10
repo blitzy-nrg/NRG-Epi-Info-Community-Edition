@@ -351,6 +351,54 @@ describe('form renderer', () => {
     expect(billing.contains(screen.getByLabelText('Phone'))).toBe(false);
   });
 
+  it('keeps same-name field rows and group sections distinct through a page change', () => {
+    const repeatedPage: PageDef = {
+      ...page1,
+      fields: [
+        field({ name: 'Repeated', fieldType: 'unsupported', unsupported: true, unsupportedType: 'Image', tabIndex: 1 }),
+        field({ name: 'Repeated', fieldType: 'unsupported', unsupported: true, unsupportedType: 'Grid', tabIndex: 1 }),
+        field({ name: 'Repeated', fieldType: 'group', prompt: 'First group', tabIndex: 2 }),
+        field({ name: 'Member', fieldType: 'unsupported', unsupported: true, unsupportedType: 'Text', tabIndex: 3 }),
+        field({ name: 'Member', fieldType: 'unsupported', unsupported: true, unsupportedType: 'Number', tabIndex: 3 }),
+        field({ name: 'Repeated', fieldType: 'group', prompt: 'Second group', tabIndex: 4 }),
+        field({ name: 'SecondHeading', fieldType: 'label', prompt: 'Second group member', tabIndex: 5 }),
+      ],
+    };
+    const form = { ...definition, pages: [repeatedPage, page2], gridColumns: ['later'] };
+    const assertPage = (): void => {
+      const placeholders = screen.getAllByText(/^Unsupported field:/);
+      expect(placeholders.map((placeholder) => placeholder.textContent)).toEqual([
+        'Unsupported field: Image', 'Unsupported field: Grid', 'Unsupported field: Text', 'Unsupported field: Number',
+      ]);
+      const first = screen.getByRole('region', { name: 'First group' });
+      const second = screen.getByRole('region', { name: 'Second group' });
+      expect(screen.getAllByRole('region')).toEqual([first, second]);
+      expect(sectionOf(screen.getByRole('heading', { level: 2, name: 'First group' }))).toBe(first);
+      expect(sectionOf(screen.getByRole('heading', { level: 2, name: 'Second group' }))).toBe(second);
+      expect(placeholders.map((placeholder) => placeholder.closest('section'))).toEqual([null, null, first, first]);
+      expect(sectionOf(screen.getByRole('heading', { level: 3, name: 'Second group member' }))).toBe(second);
+    };
+
+    const consoleError = vi.spyOn(console, 'error');
+    try {
+      const { showPage } = renderForm({ form });
+      assertPage();
+
+      showPage(page2.pageId);
+      expect(screen.getByLabelText('Later field')).toBeTruthy();
+      expect(screen.queryAllByText(/^Unsupported field:/)).toHaveLength(0);
+      expect(screen.queryAllByRole('region')).toHaveLength(0);
+
+      showPage(repeatedPage.pageId);
+      assertPage();
+      expect(consoleError.mock.calls.filter(([message]) =>
+        typeof message === 'string' && message.includes('same key'),
+      )).toEqual([]);
+    } finally {
+      consoleError.mockRestore();
+    }
+  });
+
   it('groups fields positionally in groupFields', () => {
     const summary = (fields: readonly FieldDef[]): string[] =>
       groupFields(fields).map((item) =>

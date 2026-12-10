@@ -1,4 +1,5 @@
 import type { FieldDef, Scalar } from '../api/contract';
+import { fieldTraits } from '../fields/fieldRegistry';
 import {
   LegacyMessages,
   formatMessage,
@@ -9,10 +10,10 @@ import {
 } from './messages';
 
 // The client copy of the per-field rules of src/EpiInfo.Domain/Validation/RecordValidator.cs, for feedback before a
-// save; the server still enforces every rule. The client uses the server's messages in the same order and defers
-// date range messages that need the server's time zone. No locale API is used: number drafts pass a fixed grammar
-// before Number reads them, and dates are judged and formatted by integer arithmetic on their YYYY-MM-DD text,
-// never through a Date, which would bring in time zones and two-digit-year rules.
+// save; the server still enforces every rule. Messages follow the server's order, using YYYY-MM-DD for date bounds
+// whose pattern needs the server's time zone. No locale API is used: number drafts pass a fixed grammar before
+// Number reads them, and dates are judged and formatted by integer arithmetic on their YYYY-MM-DD text, never
+// through a Date, which would bring in time zones and two-digit-year rules.
 
 /**
  * What a field control holds, the value RecordValidator receives once validateField has typed it: the typed string
@@ -136,7 +137,7 @@ export function isEmptyDraft(field: FieldDef, draft: FieldDraft): boolean {
     return true;
   }
 
-  return draft === '' && (isTextFamily(field.fieldType) || field.fieldType === 'date');
+  return draft === '' && fieldTraits(field.fieldType).emptyStringIsEmpty;
 }
 
 /** Whether text is exactly YYYY-MM-DD naming a real date from 0001-01-01, as FieldValueCodec.TryParseIsoDate. */
@@ -167,23 +168,24 @@ function daysInMonth(year: number, month: number): number {
 }
 
 /** How a field's pattern is enforced, as FormDefinitionBuilder.ClassifyPattern. */
-export function classifyPattern(fieldType: FieldDef['fieldType'], pattern: string | null): PatternKind {
-  if (pattern === null || pattern === '' || !isDataType(fieldType)) {
+export function classifyPattern(fieldType: FieldType, pattern: string | null): PatternKind {
+  const traits = fieldTraits(fieldType);
+  if (pattern === null || pattern === '' || traits.valueFamily === 'none') {
     return 'none';
   }
 
-  switch (fieldType) {
-    case 'number':
+  switch (traits.patternRule) {
+    case 'numberMask':
       if (pattern === NONE_NUMBER_PATTERN) {
         return 'numberNoneLimit';
       }
 
       return isDigitCountPattern(pattern) ? 'numberDigits' : 'unenforced';
-    case 'text':
+    case 'textMask':
       return isTextDigitPattern(pattern) ? 'textDigits' : 'unenforced';
-    case 'date':
+    case 'dateParts':
       return hasEachDatePartOnce(pattern) ? 'dateParts' : 'unenforced';
-    default:
+    case 'none':
       return 'unenforced';
   }
 }
@@ -250,14 +252,6 @@ function hasEachDatePartOnce(pattern: string): boolean {
 
 function isLetterOrDigit(unit: string): boolean {
   return LETTER_OR_DIGIT.test(unit);
-}
-
-function isDataType(type: FieldType): boolean {
-  return type !== 'label' && type !== 'group' && type !== 'unsupported';
-}
-
-function isTextFamily(type: FieldType): boolean {
-  return type === 'text' || type === 'multiline' || type === 'legalValues';
 }
 
 // The invariant culture's names, which .NET's custom date format writes for MMM, MMMM, ddd and dddd.
@@ -350,7 +344,7 @@ function legacyDateFormat(pattern: string | null): string {
 
 // .NET's custom date format (DateTimeFormat.FormatCustomized) under the invariant culture, for an Unspecified
 // bound at midnight. K writes nothing; z runs need the server's time zone. Read the whole format so an invalid
-// specifier still produces an empty bound rather than deferring the message.
+// specifier still produces an empty bound rather than the bound's YYYY-MM-DD text.
 function formatCustomDate(date: CalendarDate, format: string, output: FormatOutput): DateFormatStatus {
   let i = 0;
   while (i < format.length) {
@@ -510,13 +504,16 @@ function dayOfWeek({ year, month, day }: CalendarDate): number {
 }
 
 /**
- * The range message of a number or date field, as ValidationMessages.Range, or null when either bound needs the
- * server's time zone.
+ * The range message of a number or date field, as ValidationMessages.Range. A date bound whose pattern needs
+ * the server's time zone is shown as its YYYY-MM-DD text instead.
  */
-export function rangeMessage(field: FieldDef): string | null {
-  const lower = formatBound(field, field.validation.lower);
-  const upper = formatBound(field, field.validation.upper);
-  return lower === null || upper === null ? null : formatMessage(LegacyMessages.VALUE_NOT_IN_RANGE, lower, upper);
+export function rangeMessage(field: FieldDef): string {
+  const { lower, upper } = field.validation;
+  return formatMessage(
+    LegacyMessages.VALUE_NOT_IN_RANGE,
+    formatBound(field, lower) ?? (typeof lower === 'string' ? lower : ''),
+    formatBound(field, upper) ?? (typeof upper === 'string' ? upper : ''),
+  );
 }
 
 // ValidationMessages.FormatBound: a number bound as its unsigned canonical decimal; a date bound with the field's
@@ -526,7 +523,7 @@ function formatBound(field: FieldDef, bound: number | string | null): string | n
     return '';
   }
 
-  switch (field.fieldType) {
+  switch (fieldTraits(field.fieldType).rangeRule) {
     case 'number':
       if (typeof bound !== 'number' || !Number.isFinite(bound)) {
         return '';
@@ -553,10 +550,10 @@ const NOT_AN_OPTION: DecodedDraft = { status: 'notAnOption' };
  * Validates one field's draft as RecordValidator.CheckField validates its value, and types the value to send.
  *
  * The checks run in the server's order: required, which alone is reported for an empty required field; then, for
- * a non-empty draft, type, which ends the checks when it fails; then length, range, pattern and options. If range
- * message bounds need the server's time zone, only the server's 400 reports that range failure. On an existing
- * record the caller passes the displayed value, the stored value overlaid with the edits, which is the value the
- * server's required gate judges for an edited field.
+ * a non-empty draft, type, which ends the checks when it fails; then length, range, pattern and options. Date range
+ * failures are reported even when bound formatting requires the server's time zone. On an existing record the caller
+ * passes the displayed value, the stored value overlaid with the edits, which is the value the server's required gate
+ * judges for an edited field.
  *
  * Label, group and unsupported fields hold no value, and a read-only field's value is never sent, because the server
  * drops it. They are returned unchecked with the draft as given. For a required read-only field the server
@@ -564,7 +561,7 @@ const NOT_AN_OPTION: DecodedDraft = { status: 'notAnOption' };
  * a save the server accepts, for example after check code cleared the field, so the server's own 400 reports it.
  */
 export function validateField(field: FieldDef, pageName: string, draft: FieldDraft): FieldCheck {
-  if (!isDataType(field.fieldType) || field.validation.readOnly) {
+  if (fieldTraits(field.fieldType).valueFamily === 'none' || field.validation.readOnly) {
     return { ok: true, value: draft };
   }
 
@@ -590,10 +587,7 @@ export function validateField(field: FieldDef, pageName: string, draft: FieldDra
   }
 
   if (!isInRange(field, value)) {
-    const message = rangeMessage(field);
-    if (message !== null) {
-      messages.push(message);
-    }
+    messages.push(rangeMessage(field));
   }
 
   const patternFailure = patternFailureOf(field, value, draft);
@@ -623,10 +617,8 @@ export function coerceFieldDraft(field: FieldDef, draft: FieldDraft): Scalar {
 }
 
 function decodeDraft(type: FieldType, draft: string | number | boolean): DecodedDraft {
-  switch (type) {
+  switch (fieldTraits(type).valueFamily) {
     case 'text':
-    case 'multiline':
-    case 'legalValues':
       return typeof draft === 'string' ? { status: 'value', value: draft } : TYPE_MISMATCH;
     case 'date':
       // ISO dates of four-digit years compare as text in calendar order.
@@ -637,7 +629,7 @@ function decodeDraft(type: FieldType, draft: string | number | boolean): Decoded
       const number = numberOf(draft);
       return number === null ? TYPE_MISMATCH : { status: 'value', value: number };
     }
-    case 'option': {
+    case 'index': {
       const index = numberOf(draft);
       if (index === null || !Number.isInteger(index)) {
         return TYPE_MISMATCH;
@@ -645,9 +637,9 @@ function decodeDraft(type: FieldType, draft: string | number | boolean): Decoded
 
       return index < OPTION_MIN || index > OPTION_MAX ? NOT_AN_OPTION : { status: 'value', value: index };
     }
-    case 'checkbox':
+    case 'boolean':
       return typeof draft === 'boolean' ? { status: 'value', value: draft } : TYPE_MISMATCH;
-    default:
+    case 'none':
       return TYPE_MISMATCH;
   }
 }
@@ -665,15 +657,17 @@ function numberOf(draft: string | number | boolean): number | null {
 // already includes the column's capacity.
 function exceedsMaxLength(field: FieldDef, value: string | number | boolean): boolean {
   const { maxLength } = field.validation;
-  return isTextFamily(field.fieldType) && maxLength !== null && typeof value === 'string' && value.length > maxLength;
+  return fieldTraits(field.fieldType).checksTextLength && maxLength !== null
+    && typeof value === 'string' && value.length > maxLength;
 }
 
 function isInRange(field: FieldDef, value: string | number | boolean): boolean {
-  if (field.fieldType === 'number' && typeof value === 'number') {
+  const { rangeRule } = fieldTraits(field.fieldType);
+  if (rangeRule === 'number' && typeof value === 'number') {
     return isInNumberRange(field, value);
   }
 
-  if (field.fieldType === 'date' && typeof value === 'string') {
+  if (rangeRule === 'date' && typeof value === 'string') {
     return isInDateRange(field, value);
   }
 
@@ -716,14 +710,16 @@ function patternFailureOf(
     return null;
   }
 
+  const kind = classifyPattern(field.fieldType, pattern);
   let fits: boolean;
-  switch (classifyPattern(field.fieldType, pattern)) {
+  switch (kind) {
     case 'numberDigits':
       fits = typeof value !== 'number' || fitsDigitPattern(pattern, value);
       break;
     case 'numberNoneLimit': {
-      // Legacy limits the text as typed, untrimmed. The server sees only the JSON number token, the String form of
-      // the number sent, which is never longer than a typed text within the limit.
+      // The client checks the untrimmed draft; the server checks the raw JSON token.
+      // JSON.stringify can produce a longer token than the draft, but a finite number's token
+      // is at most 25 characters, so it always fits the server's 39-character limit.
       const text = typeof draft === 'string' ? draft : String(draft);
       fits = text.length <= NONE_MASK_TEXT_LIMIT;
       break;
@@ -741,7 +737,7 @@ function patternFailureOf(
     return null;
   }
 
-  return field.fieldType === 'number' ? LegacyMessages.MAX_NONE_MASK_DIGITS_EXCEEDED : patternMessage(field);
+  return kind === 'textDigits' ? patternMessage(field) : LegacyMessages.MAX_NONE_MASK_DIGITS_EXCEEDED;
 }
 
 // The canonical decimal's integer digits (a lone 0 before the point counts as one) may not exceed the slots before
@@ -790,12 +786,12 @@ function fitsTextDigitPattern(pattern: string, text: string): boolean {
 // trimming or case folding. A field without an option list admits no value.
 function isAmongOptions(field: FieldDef, value: string | number | boolean): boolean {
   const options = field.options ?? [];
-  switch (field.fieldType) {
-    case 'option':
+  switch (fieldTraits(field.fieldType).optionMembership) {
+    case 'index':
       return options.some((option) => typeof option.value === 'number' && option.value === value);
-    case 'legalValues':
+    case 'exact':
       return options.some((option) => typeof option.value === 'string' && option.value === value);
-    default:
+    case 'none':
       return true;
   }
 }

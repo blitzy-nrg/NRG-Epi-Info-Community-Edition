@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { FindRecordDialog } from './FindRecordDialog';
 import { configureApi, resetApi } from '../api/client';
 import type { FetchLike } from '../api/client';
@@ -228,6 +228,156 @@ describe('FindRecordDialog', () => {
     expect(screen.getByRole('button', { name: 'Search' })).toHaveProperty('disabled', false);
   });
 
+  it('distinguishes duplicate prompts throughout Find without changing stored criterion names', async () => {
+    const duplicatePrompts: FormDefinition = {
+      viewId: 7,
+      name: 'Visits',
+      pages: [{
+        pageId: 73,
+        name: 'Details',
+        position: 1,
+        fields: [
+          field(73, 'FirstAge', 'number', 'Age', 1),
+          field(73, 'LastAge', 'number', 'Age', 2),
+          field(73, 'Place', 'text', 'Location', 3),
+          field(73, 'LocationHeading', 'label', 'Location', 4),
+        ],
+      }],
+      gridColumns: ['FirstAge', 'LastAge', 'Place'],
+      unsupportedCheckCode: [],
+    };
+    replies.push(problem(400, 'Bad Request', 'invalid_criteria', 'The search criteria are not valid.', {
+      LastAge: [FindMessages.NUMBER],
+    }));
+    render(<FindRecordDialog definition={duplicatePrompts} includeDeleted={false} onOpen={vi.fn()} onClose={vi.fn()} />);
+
+    expect(pickerOptions()).toEqual([
+      { value: 'FirstAge', text: 'Age (FirstAge)' },
+      { value: 'LastAge', text: 'Age (LastAge)' },
+      { value: 'Place', text: 'Location' },
+    ]);
+    addCriterion('FirstAge');
+    expect(pickerOptions()).toEqual([
+      { value: 'LastAge', text: 'Age (LastAge)' },
+      { value: 'Place', text: 'Location' },
+    ]);
+    addCriterion('LastAge');
+    addCriterion('Place');
+
+    for (const label of ['Age (FirstAge)', 'Age (LastAge)']) {
+      expect(screen.getByRole('spinbutton', { name: label })).toBe(screen.getByLabelText(label));
+      expect(screen.getByRole('combobox', { name: `${label} operator` })).not.toBeNull();
+      expect(screen.getByRole('button', { name: `Remove ${label}` })).not.toBeNull();
+    }
+    expect(screen.getByRole('textbox', { name: 'Location' })).not.toBeNull();
+    setControl('Age (FirstAge)', '20');
+    setControl('Age (LastAge) operator', '>=');
+    setControl('Age (LastAge)', '35');
+    setControl('Location', 'North');
+    clickSearch();
+
+    await screen.findByText(FindMessages.NUMBER);
+    expect(screen.getByRole('status').textContent).toBe('Age (LastAge): Enter a number.');
+    expect(calls).toEqual([{
+      url: SEARCH_URL,
+      method: 'POST',
+      body: {
+        criteria: [
+          { field: 'FirstAge', value: '20' },
+          { field: 'LastAge', value: '>=35' },
+          { field: 'Place', value: 'North' },
+        ],
+        includeDeleted: false,
+      },
+    }]);
+  });
+
+  it.each([
+    { collision: 'one authored prompt', extraFields: [] },
+    {
+      collision: 'a chain of authored prompts',
+      extraFields: [{
+        name: 'AgeAtReview',
+        prompt: 'Age (FirstAge) (AgeAtIntake)',
+        label: 'Age (FirstAge) (AgeAtIntake) (AgeAtReview)',
+      }],
+    },
+  ])('qualifies field names when generated labels collide with $collision', async ({ extraFields }) => {
+    const fields = [
+      { name: 'FirstAge', prompt: 'Age', label: 'Age (FirstAge)' },
+      { name: 'LastAge', prompt: 'Age', label: 'Age (LastAge)' },
+      { name: 'AgeAtIntake', prompt: 'Age (FirstAge)', label: 'Age (FirstAge) (AgeAtIntake)' },
+      ...extraFields,
+    ];
+    const promptCollision: FormDefinition = {
+      ...definition,
+      pages: [{
+        pageId: 73,
+        name: 'Details',
+        position: 1,
+        fields: fields.map(({ name, prompt }, index) => field(73, name, 'number', prompt, index + 1)),
+      }],
+      gridColumns: fields.map(({ name }) => name),
+    };
+    replies.push(problem(400, 'Bad Request', 'invalid_criteria', 'The search criteria are not valid.', {
+      AgeAtIntake: [FindMessages.NUMBER],
+    }));
+    render(<FindRecordDialog definition={promptCollision} includeDeleted={false} onOpen={vi.fn()} onClose={vi.fn()} />);
+
+    expect(pickerOptions()).toEqual(fields.map(({ name, label }) => ({ value: name, text: label })));
+    for (const { name } of fields) {
+      addCriterion(name);
+    }
+    for (const [index, { name, label }] of fields.entries()) {
+      const row = `[data-criterion="${name}"]`;
+      expect(screen.getByRole('spinbutton', { name: label }).closest(row)).not.toBeNull();
+      expect(screen.getByRole('combobox', { name: `${label} operator` }).closest(row)).not.toBeNull();
+      expect(screen.getByRole('button', { name: `Remove ${label}` }).closest(row)).not.toBeNull();
+      setControl(label, String(20 + index));
+    }
+    clickSearch();
+
+    await screen.findByText(FindMessages.NUMBER);
+    expect(screen.getByRole('status').textContent).toBe('Age (FirstAge) (AgeAtIntake): Enter a number.');
+    expect(calls).toEqual([{
+      url: SEARCH_URL,
+      method: 'POST',
+      body: {
+        criteria: fields.map(({ name }, index) => ({ field: name, value: String(20 + index) })),
+        includeDeleted: false,
+      },
+    }]);
+  });
+
+  it('uses the stored field name for a whitespace-only prompt in the picker, row and result header', async () => {
+    const blankPrompt: FormDefinition = {
+      viewId: 7,
+      name: 'Visits',
+      pages: [{
+        pageId: 73,
+        name: 'Details',
+        position: 1,
+        fields: [field(73, 'VisitReason', 'text', ' \t\n ', 1)],
+      }],
+      gridColumns: ['VisitReason'],
+      unsupportedCheckCode: [],
+    };
+    replies.push(ok({
+      items: [{ ...SMITH_MATCH, values: { VisitReason: 'Follow-up' } }],
+      total: 1,
+      truncated: false,
+    }));
+    render(<FindRecordDialog definition={blankPrompt} includeDeleted={false} onOpen={vi.fn()} onClose={vi.fn()} />);
+
+    expect(pickerOptions()).toEqual([{ value: 'VisitReason', text: 'VisitReason' }]);
+    addCriterion('VisitReason');
+    setControl('VisitReason', 'Follow-up');
+    expect(screen.getByRole('button', { name: 'Remove VisitReason' })).not.toBeNull();
+    clickSearch();
+
+    expect(await screen.findByRole('columnheader', { name: 'VisitReason' })).not.toBeNull();
+  });
+
   it('serialises each operand into its value string, in row order, with the includeDeleted prop', async () => {
     replies.push(ok(NO_MATCHES));
     renderDialog(true);
@@ -250,7 +400,7 @@ describe('FindRecordDialog', () => {
     setControl('Outcome', '1');
     clickSearch();
 
-    await screen.findByText('No records match.');
+    await screen.findByText('No records match.', { selector: 'p:not(.visually-hidden)' });
     expect(calls).toHaveLength(1);
     expect(calls[0].url).toBe(SEARCH_URL);
     expect(calls[0].method).toBe('POST');
@@ -286,7 +436,7 @@ describe('FindRecordDialog', () => {
       ],
       includeDeleted: false,
     });
-    await screen.findByText('No records match.');
+    await screen.findByText('No records match.', { selector: 'p:not(.visually-hidden)' });
   });
 
   it.each([
@@ -312,6 +462,134 @@ describe('FindRecordDialog', () => {
     expect(operand.hasAttribute('aria-invalid')).toBe(false);
     expect(screen.queryByText(FindMessages.NUMBER)).toBeNull();
     expect(status.textContent).toBe('');
+  });
+
+  it.each([
+    { edit: 'keyup with partial native input', event: 'keyUp', value: '', badInput: true },
+    { edit: 'blur with partial native input', event: 'blur', value: '', badInput: true },
+    { edit: 'change to a five-digit year', event: 'change', value: '10000-01-01', badInput: false },
+    { edit: 'change to a six-digit year', event: 'change', value: '100000-01-01', badInput: false },
+  ] as const)('blocks a date operand after $edit without posting', ({ event, value, badInput }) => {
+    const transport = vi.fn<FetchLike>(stub);
+    configureApi({ baseUrl: BASE, fetch: transport });
+    renderDialog();
+    addCriterion('OnsetDate');
+    const operand = screen.getByLabelText('OnsetDate');
+    Object.defineProperty(operand, 'validity', { value: { badInput } });
+
+    fireEvent[event](operand, { target: { value } });
+    expect(operand).toHaveProperty('value', value);
+    clickSearch();
+
+    const message = screen.getByText('Enter a date as YYYY-MM-DD.');
+    expect(message.closest('[data-criterion="OnsetDate"]')).toBe(operand.closest('[data-criterion]'));
+    expect(operand.getAttribute('aria-invalid')).toBe('true');
+    expect(operand.getAttribute('aria-describedby')).toBe(message.parentElement?.id);
+    expect(transport).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { correction: 'deliberately cleared', value: '', sent: null },
+    { correction: 'completed as a four-digit ISO date', value: '0001-01-01', sent: '>=0001-01-01' },
+  ])('submits an invalid date row once it is $correction', async ({ value, sent }) => {
+    replies.push(ok({ items: [SMITH_MATCH], total: 1, truncated: false }));
+    renderDialog();
+    addCriterion('OnsetDate');
+    setControl('OnsetDate operator', '>=');
+    const operand = screen.getByLabelText('OnsetDate');
+    let badInput = true;
+    Object.defineProperty(operand, 'validity', { get: () => ({ badInput }) });
+    fireEvent.keyUp(operand, { key: '1' });
+    clickSearch();
+    expect(operand.getAttribute('aria-invalid')).toBe('true');
+
+    badInput = false;
+    if (value === '') {
+      fireEvent.keyUp(operand, { key: 'Backspace' });
+    } else {
+      setControl('OnsetDate', value);
+    }
+    expect(operand.hasAttribute('aria-invalid')).toBe(false);
+    clickSearch();
+
+    await screen.findByRole('table', { name: 'Matching records' });
+    expect(calls).toEqual([{
+      url: SEARCH_URL,
+      method: 'POST',
+      body: { criteria: [{ field: 'OnsetDate', value: sent }], includeDeleted: false },
+    }]);
+  });
+
+  it('names empty and blank-labelled option choices without changing their values', async () => {
+    const choiceDefinition: FormDefinition = {
+      ...definition,
+      pages: [{
+        pageId: 81,
+        name: 'Details',
+        position: 1,
+        fields: [field(81, 'Outcome', 'option', 'Outcome', 1, [
+          { value: 0, label: '' },
+          { value: 1, label: ' \t ' },
+        ])],
+      }],
+      gridColumns: ['Outcome'],
+    };
+    replies.push(ok({ items: [SMITH_MATCH], total: 1, truncated: false }));
+    render(<FindRecordDialog definition={choiceDefinition} includeDeleted={false} onOpen={vi.fn()} onClose={vi.fn()} />);
+    addCriterion('Outcome');
+
+    expect(screen.getByRole('option', { name: 'No selection', selected: true })).toHaveProperty('value', '');
+    const first = screen.getByRole('option', { name: 'Option 1' });
+    expect(first).toHaveProperty('value', '0');
+    expect(screen.getByRole('option', { name: 'Option 2' })).toHaveProperty('value', '1');
+    setControl('Outcome operator', '<>');
+    setControl('Outcome', '0');
+    clickSearch();
+
+    await screen.findByRole('table', { name: 'Matching records' });
+    expect(calls).toEqual([{
+      url: SEARCH_URL,
+      method: 'POST',
+      body: { criteria: [{ field: 'Outcome', value: '<>0' }], includeDeleted: false },
+    }]);
+  });
+
+  it.each([
+    { kind: 'empty', labels: ['Option 2', '', 'No selection'] },
+    { kind: 'whitespace-only', labels: [' Option  2', ' \t ', 'No  selection'] },
+  ])('qualifies option names that collide with the $kind label fallback or the empty choice', async ({ labels }) => {
+    const choiceDefinition: FormDefinition = {
+      ...definition,
+      pages: [{
+        pageId: 81,
+        name: 'Details',
+        position: 1,
+        fields: [field(81, 'Outcome', 'option', 'Outcome', 1, labels.map((label, value) => ({ label, value })))],
+      }],
+      gridColumns: ['Outcome'],
+    };
+    replies.push(ok(NO_MATCHES));
+    render(<FindRecordDialog definition={choiceDefinition} includeDeleted={false} onOpen={vi.fn()} onClose={vi.fn()} />);
+    addCriterion('Outcome');
+
+    const operand = screen.getByRole('combobox', { name: 'Outcome' });
+    const choices = within(operand);
+    expect(choices.getAllByRole('option').map((option) => option.getAttribute('value'))).toEqual(['', '0', '1', '2']);
+    expect(choices.getByRole('option', { name: 'No selection' })).toHaveProperty('value', '');
+    expect(choices.getByRole('option', { name: 'Option 2 (0)' })).toHaveProperty('value', '0');
+    const fallback = choices.getByRole('option', { name: 'Option 2 (1)' });
+    expect(fallback).toHaveProperty('value', '1');
+    expect(choices.getByRole('option', { name: 'No selection (2)' })).toHaveProperty('value', '2');
+
+    fireEvent.change(operand, { target: { value: fallback.getAttribute('value') } });
+    clickSearch();
+
+    await screen.findByText('No records match.', { selector: 'p:not(.visually-hidden)' });
+    expect(calls).toEqual([{
+      url: SEARCH_URL,
+      method: 'POST',
+      body: { criteria: [{ field: 'Outcome', value: '1' }], includeDeleted: false },
+    }]);
   });
 
   it('shows a 400 message keyed by a field under that field row', async () => {
@@ -419,48 +697,6 @@ describe('FindRecordDialog', () => {
     });
   }
 
-  it.each(['rejects', 'returns a late response'] as const)(
-    'aborts a superseded search without changing the replacement when the old transport %s',
-    async (outcome) => {
-      let release = (): void => { throw new Error('The replacement search was not held.'); };
-      const hold = new Promise<void>((resolve) => { release = resolve; });
-      const lateResponse: FetchLike = ({ signal }) => new Promise((resolve) => {
-        signal.addEventListener('abort', () => {
-          resolve(new Response(JSON.stringify(NO_MATCHES), { headers: { 'Content-Type': 'application/json' } }));
-        }, { once: true });
-      });
-      const transport = vi.fn<FetchLike>()
-        .mockImplementationOnce(outcome === 'rejects' ? pendingUntilAborted : lateResponse)
-        .mockImplementationOnce(async (request) => {
-          await hold;
-          return stub(request);
-        });
-      configureApi({ baseUrl: BASE, fetch: transport });
-      replies.push(ok(NO_MATCHES));
-      renderDialog();
-      addCriterion('Surname');
-
-      const search = screen.getByRole('button', { name: 'Search' });
-      // Both clicks arrive before React commits the disabled state.
-      await act(async () => {
-        search.click();
-        search.click();
-      });
-
-      expect(transport.mock.calls.map(([request]) => [request.url, request.method, request.signal.aborted])).toEqual([
-        [SEARCH_URL, 'POST', true],
-        [SEARCH_URL, 'POST', false],
-      ]);
-      expect(screen.queryByRole('alert')).toBeNull();
-      expect(screen.queryByText('No records match.')).toBeNull();
-      expect(search).toHaveProperty('disabled', true);
-
-      release();
-      await screen.findByText('No records match.');
-      expect(search).toHaveProperty('disabled', false);
-    },
-  );
-
   it('aborts an in-flight search when the dialog unmounts', async () => {
     const transport = vi.fn<FetchLike>(pendingUntilAborted);
     configureApi({ baseUrl: BASE, fetch: transport });
@@ -475,18 +711,21 @@ describe('FindRecordDialog', () => {
     expect(request?.signal.aborted).toBe(true);
   });
 
-  it('reports no match without repeating the Notice announcement', async () => {
-    replies.push(ok(NO_MATCHES));
+  it('announces no match in the persistent status and also shows it without a live role', async () => {
+    const release = holdReply();
     renderDialog();
     const status = screen.getByRole('status');
 
     addCriterion('Surname');
     setControl('Surname', 'Nobody');
     clickSearch();
+    expect(status.textContent).toBe('Searching…');
+    release(ok(NO_MATCHES));
 
-    const noMatch = await screen.findByText('No records match.');
-    expect(noMatch.closest('[role="status"]')).not.toBeNull();
-    expect(status.textContent).toBe('');
+    const noMatch = await screen.findByText('No records match.', { selector: 'p:not(.visually-hidden)' });
+    expect(noMatch.closest('[role="status"], [role="alert"], [aria-live]')).toBeNull();
+    expect(screen.getByRole('status')).toBe(status);
+    expect(status.textContent).toBe('No records match.');
     expect(screen.queryByRole('table')).toBeNull();
 
     addCriterion('Febrile');
@@ -513,9 +752,11 @@ describe('FindRecordDialog', () => {
     setControl('Surname', 'Surname*');
     clickSearch();
 
-    const truncation = await screen.findByText('Showing the first 200 of 250 matches; refine the search.');
-    expect(truncation.getAttribute('role')).toBe('status');
-    expect(status.textContent).toBe('');
+    const message = 'Showing the first 200 of 250 matches; refine the search.';
+    const truncation = await screen.findByText(message, { selector: 'p:not(.visually-hidden)' });
+    expect(truncation.closest('[role="status"], [role="alert"], [aria-live]')).toBeNull();
+    expect(screen.getByRole('status')).toBe(status);
+    expect(status.textContent).toBe(message);
     expect(screen.getAllByRole('button', { name: 'Open' })).toHaveLength(200);
 
     fireEvent.click(screen.getByRole('button', { name: 'Remove Surname' }));
@@ -537,7 +778,7 @@ describe('FindRecordDialog', () => {
     if (row === null) {
       throw new Error('The Open button is not inside a table row.');
     }
-    expect(Array.from(row.cells, (cell) => cell.textContent)).toEqual(['3', 'Smith', '40', 'Open']);
+    expect(Array.from(row.cells, (cell) => cell.textContent)).toEqual(['3', '', 'Smith', '40', 'Open']);
     expect(screen.queryByText('No records match.')).toBeNull();
     expect(screen.getByRole('status').textContent).toBe('1 record matches.');
 
@@ -545,6 +786,32 @@ describe('FindRecordDialog', () => {
 
     expect(onOpen).toHaveBeenCalledTimes(1);
     expect(onOpen).toHaveBeenCalledWith(SMITH_MATCH);
+  });
+
+  it('marks only deleted matches in the Status column when deleted records are included', async () => {
+    const deleted: SearchResult = {
+      ...SMITH_MATCH,
+      globalRecordId: '00000000-0000-4000-8000-000000000002',
+      uniqueKey: 13,
+      recStatus: 0,
+      position: 4,
+      values: { Surname: 'Jones', AgeYears: 25 },
+    };
+    replies.push(ok({ items: [SMITH_MATCH, deleted], total: 2, truncated: false }));
+    renderDialog(true);
+
+    addCriterion('Surname');
+    setControl('Surname', '*');
+    clickSearch();
+
+    const status = await screen.findByRole('columnheader', { name: 'Status' });
+    expect(status.previousElementSibling?.textContent).toBe('Position');
+    const activeRow = screen.getByText('Smith').closest('tr');
+    const deletedRow = screen.getByText('Jones').closest('tr');
+    const badge = screen.getByText('Deleted', { selector: '.badge.badge--deleted' });
+    expect(activeRow?.cells[1].textContent).toBe('');
+    expect(badge.parentElement).toBe(deletedRow?.cells[1]);
+    expect(calls[0].body).toEqual({ criteria: [{ field: 'Surname', value: '*' }], includeDeleted: true });
   });
 
   it('announces progress and the match total through the same status region', async () => {
@@ -611,7 +878,7 @@ describe('FindRecordDialog', () => {
       AgeYears: [FindMessages.NUMBER],
     }));
 
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Search' })).toHaveProperty('disabled', false));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Search' }).hasAttribute('aria-disabled')).toBe(false));
     const operand = screen.getByLabelText('Age in years');
     expect(operand.hasAttribute('aria-invalid')).toBe(false);
     expect(operand.hasAttribute('aria-describedby')).toBe(false);
@@ -632,7 +899,7 @@ describe('FindRecordDialog', () => {
     setControl('Surname', 'Jones');
     release(problem(400, 'Bad Request', 'bad_request', detail));
 
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Search' })).toHaveProperty('disabled', false));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Search' }).hasAttribute('aria-disabled')).toBe(false));
     expect(screen.queryByText(detail)).toBeNull();
     expect(screen.queryByRole('alert')).toBeNull();
     expect(screen.getByRole('status').textContent).toBe('');
@@ -662,7 +929,7 @@ describe('FindRecordDialog', () => {
     replies.push(ok(NO_MATCHES));
     clickSearch();
     expect(screen.queryByRole('alert')).toBeNull();
-    await screen.findByText('No records match.');
+    await screen.findByText('No records match.', { selector: 'p:not(.visually-hidden)' });
   });
 });
 
@@ -672,6 +939,52 @@ describe('FindRecordDialog keyboard focus', () => {
     addCriterion('Surname');
     setControl('Surname', '*');
   }
+
+  it.each([
+    {
+      outcome: 'matches',
+      reply: ok({ items: [SMITH_MATCH], total: 1, truncated: false }),
+      feedback: () => screen.findByRole('table', { name: 'Matching records' }),
+    },
+    {
+      outcome: 'no match',
+      reply: ok(NO_MATCHES),
+      feedback: () => screen.findByText('No records match.', { selector: 'p:not(.visually-hidden)' }),
+    },
+    {
+      outcome: 'an error',
+      reply: problem(500, 'Internal Server Error', 'internal_error', 'The search could not be completed.'),
+      feedback: () => screen.findByRole('alert'),
+    },
+  ])('keeps focus on Search while busy and after $outcome and ignores repeated activation', async ({ reply, feedback }) => {
+    const transport = vi.fn<FetchLike>(stub);
+    configureApi({ baseUrl: BASE, fetch: transport });
+    const release = holdReply();
+    renderWithCriterion();
+    const search = screen.getByRole('button', { name: 'Search' });
+    search.focus();
+    expect(document.activeElement).toBe(search);
+
+    await act(async () => {
+      // The second activation arrives before React can publish the busy state.
+      search.click();
+      search.click();
+    });
+
+    expect(search).toHaveProperty('disabled', false);
+    expect(search.getAttribute('aria-disabled')).toBe('true');
+    expect(document.activeElement).toBe(search);
+    expect(transport).toHaveBeenCalledTimes(1);
+    fireEvent.click(search);
+    expect(transport).toHaveBeenCalledTimes(1);
+
+    release(reply);
+    await feedback();
+
+    expect(search.hasAttribute('aria-disabled')).toBe(false);
+    expect(document.activeElement).toBe(search);
+    expect(transport).toHaveBeenCalledTimes(1);
+  });
 
   async function searchWithResults(count: number): Promise<HTMLElement[]> {
     const items = Array.from({ length: count }, (_, index): SearchResult => ({
@@ -686,7 +999,7 @@ describe('FindRecordDialog keyboard focus', () => {
     clickSearch();
 
     if (truncated) {
-      await screen.findByText('Showing the first 200 of 250 matches; refine the search.');
+      await screen.findByText('Showing the first 200 of 250 matches; refine the search.', { selector: 'p:not(.visually-hidden)' });
     }
     const buttons = await screen.findAllByRole('button', { name: 'Open' });
     expect(buttons).toHaveLength(count);
@@ -770,6 +1083,48 @@ describe('RecordGrid', () => {
     return respond(200, body);
   }
 
+  function listPage(pageNumber: number, total: number): ListResponse {
+    const pageSize = 50;
+    const offset = (pageNumber - 1) * pageSize;
+    const items = Array.from({ length: Math.max(0, Math.min(pageSize, total - offset)) }, (_, index) => {
+      const ordinal = offset + index + 1;
+      return {
+        globalRecordId: `record-${ordinal}`,
+        uniqueKey: ordinal * 2,
+        recStatus: 1 as const,
+        values: { Surname: `Smith ${ordinal}` },
+      };
+    });
+    return { items, total, page: pageNumber, pageSize };
+  }
+
+  function expectListRequests(
+    transport: ReturnType<typeof vi.fn<FetchLike>>,
+    includeDeleted: boolean,
+    requests: { page: number; q?: string }[],
+  ): void {
+    expect(transport.mock.calls).toHaveLength(requests.length);
+    for (const [index, { page, q }] of requests.entries()) {
+      const request = transport.mock.calls[index][0];
+      const url = new URL(request.url);
+      expect(request.method).toBe('GET');
+      expect(`${url.origin}${url.pathname}`).toBe(`${BASE}/api/forms/7/records`);
+      expect(Object.fromEntries(url.searchParams)).toEqual({
+        page: String(page),
+        pageSize: '50',
+        includeDeleted: String(includeDeleted),
+        ...(q === undefined ? {} : { q }),
+      });
+    }
+  }
+
+  async function expectShownPage(summary: string, response: ListResponse): Promise<void> {
+    await screen.findByText(summary);
+    const rows = screen.getAllByRole('row').slice(1); // Skip the column headings.
+    expect(rows.map((row) => row.firstElementChild?.textContent))
+      .toEqual(response.items.map((item) => item.values.Surname));
+  }
+
   function heldResponse() {
     let finish: (response: Response) => void = () => { throw new Error('Request not held.'); };
     const promise = new Promise<Response>((resolve) => { finish = resolve; });
@@ -787,6 +1142,75 @@ describe('RecordGrid', () => {
       },
     };
   }
+
+  it.each([
+    { filter: 'blank', input: '   ', q: undefined, candidate: 51 },
+    { filter: 'non-blank', input: 'Smith ', q: 'Smith ', candidate: null },
+  ])('pages forward and back with a $filter q and opens the page-two row', async ({ input, q, candidate }) => {
+    const includeDeleted = true;
+    const first = listPage(1, 51);
+    const second = listPage(2, 51);
+    const transport = vi.fn<FetchLike>()
+      .mockResolvedValueOnce(respond(200, first))
+      .mockResolvedValueOnce(respond(200, first))
+      .mockResolvedValueOnce(respond(200, second))
+      .mockResolvedValueOnce(respond(200, first));
+    configureApi({ baseUrl: BASE, fetch: transport });
+    const { onOpen } = renderGrid(includeDeleted);
+
+    await expectShownPage('Page 1 of 2, 51 records', first);
+    const next = screen.getByRole('button', { name: 'Next page' });
+    const previous = screen.getByRole('button', { name: 'Previous page' });
+    expect(previous).toHaveProperty('disabled', true);
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search records' }), { target: { value: input } });
+    fireEvent.submit(screen.getByRole('search'));
+    await waitFor(() => {
+      expect(transport).toHaveBeenCalledTimes(2);
+      expect(next).toHaveProperty('disabled', false);
+    });
+
+    fireEvent.click(next);
+    await expectShownPage('Page 2 of 2, 51 records', second);
+    expect(next).toHaveProperty('disabled', true);
+    fireEvent.click(screen.getByRole('button', { name: 'Open' }));
+    expect(onOpen).toHaveBeenCalledTimes(1);
+    expect(onOpen).toHaveBeenCalledWith('record-51', candidate);
+
+    fireEvent.click(previous);
+    await expectShownPage('Page 1 of 2, 51 records', first);
+    expect(previous).toHaveProperty('disabled', true);
+    expectListRequests(transport, includeDeleted, [{ page: 1 }, { page: 1, q }, { page: 2, q }, { page: 1, q }]);
+  });
+
+  it('returns to the last real page when the total shrinks past the requested page', async () => {
+    const first = listPage(1, 101);
+    const second = listPage(2, 101);
+    // Page 3 used to exist; a plain decrement would still land past the new end.
+    const empty = listPage(3, 1);
+    const remaining = listPage(1, 1);
+    const transport = vi.fn<FetchLike>()
+      .mockResolvedValueOnce(respond(200, first))
+      .mockResolvedValueOnce(respond(200, second))
+      .mockResolvedValueOnce(respond(200, empty))
+      .mockResolvedValueOnce(respond(200, remaining));
+    configureApi({ baseUrl: BASE, fetch: transport });
+    renderGrid();
+
+    await expectShownPage('Page 1 of 3, 101 records', first);
+    const next = screen.getByRole('button', { name: 'Next page' });
+    fireEvent.click(next);
+    await expectShownPage('Page 2 of 3, 101 records', second);
+    fireEvent.click(next);
+    await expectShownPage('Page 3 of 1, 1 record', empty);
+    expect(screen.getByText('No records on this page.')).not.toBeNull();
+    expect(screen.queryByRole('button', { name: 'Open' })).toBeNull();
+    expect(next).toHaveProperty('disabled', true);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Previous page' }));
+    await expectShownPage('Page 1 of 1, 1 record', remaining);
+    expect(screen.queryByText('No records on this page.')).toBeNull();
+    expectListRequests(transport, false, [{ page: 1 }, { page: 2 }, { page: 3 }, { page: 1 }]);
+  });
 
   it.each([
     { outcome: 'succeeds', reply: () => page('Active', 1) },

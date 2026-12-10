@@ -155,9 +155,10 @@ public sealed record CriterionParse
 /// </summary>
 /// <remarks>
 /// <para>
-/// A value is empty when it is null or <c>""</c>; whitespace is not empty. Every parse uses the invariant culture,
-/// whatever the current culture, and nothing is trimmed except the surrounding whitespace that the number styles
-/// of number and option operands admit.
+/// The whole value is trimmed before classification, as in legacy <c>FindRecordDialog.SetFieldData</c>.
+/// Null and a value that is empty after trimming are empty criteria. The operand is not trimmed again after
+/// splitting off an operator; the number and option styles still admit surrounding whitespace. Every parse uses
+/// the invariant culture, whatever the current culture.
 /// </para>
 /// <para>
 /// The per-type behaviour follows legacy <c>FindRecordDialog</c> (its operator split in
@@ -182,9 +183,9 @@ public static class SearchCriterionParser
     /// <see cref="SearchOperator.Like"/>, with <c>*</c> replaced by <c>%</c>, <c>'</c> removed and <c>?</c> kept,
     /// failing with <see cref="ValidationMessages.CriteriaTooLong"/> when the pattern exceeds
     /// <see cref="LikePatterns.MaxPatternLength"/>. Any other value: <see cref="SearchOperator.Equal"/> with the
-    /// value unchanged, so <c>&gt;=555</c> on a phone field is the text <c>&gt;=555</c>.</description></item>
+    /// trimmed value, so <c>&gt;=555</c> on a phone field is the text <c>&gt;=555</c>.</description></item>
     /// <item><term><see cref="FieldType.Multiline"/></term><description>Empty: <see cref="SearchOperator.IsNull"/>.
-    /// Otherwise <see cref="SearchOperator.Prefix255Equal"/> with the value unchanged.</description></item>
+    /// Otherwise <see cref="SearchOperator.Prefix255Equal"/> with the trimmed value.</description></item>
     /// <item><term><see cref="FieldType.Number"/></term><description>An optional leading <c>&lt;=</c>,
     /// <c>&gt;=</c>, <c>&lt;&gt;</c>, <c>&gt;</c> or <c>&lt;</c> (otherwise <see cref="SearchOperator.Equal"/>),
     /// then a finite number; empty or unparsable: <see cref="ValidationMessages.CriteriaNumber"/>.</description></item>
@@ -201,7 +202,9 @@ public static class SearchCriterionParser
     /// nothing after it fails with its type's message.
     /// </remarks>
     /// <param name="type">The field's type.</param>
-    /// <param name="value">The criterion value as the request carries it, operator prefix included.</param>
+    /// <param name="value">
+    /// The raw criterion value, with any operator prefix included; surrounding whitespace is removed before parsing.
+    /// </param>
     /// <returns>The parsed criterion, or the failure message to report under the field's stored name.</returns>
     /// <exception cref="ArgumentException">
     /// <paramref name="type"/> is <see cref="FieldType.Label"/>, <see cref="FieldType.Group"/> or
@@ -209,35 +212,39 @@ public static class SearchCriterionParser
     /// as <c>unsupported_field</c> before parsing.
     /// </exception>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="type"/> is not a defined field type.</exception>
-    public static CriterionParse Parse(FieldType type, string? value) => type switch
+    public static CriterionParse Parse(FieldType type, string? value)
     {
-        FieldType.Text or FieldType.LegalValues =>
-            string.IsNullOrEmpty(value) ? IsNullCriterion : ParseText(value),
+        value = value?.Trim();
+        return type switch
+        {
+            FieldType.Text or FieldType.LegalValues =>
+                string.IsNullOrEmpty(value) ? IsNullCriterion : ParseText(value),
 
-        // A multiline value is a prefix equality even when it holds wildcards; legacy tested wildcards first.
-        FieldType.Multiline =>
-            string.IsNullOrEmpty(value) ? IsNullCriterion : Success(SearchOperator.Prefix255Equal, value),
+            // A multiline value is a prefix equality even when it holds wildcards; legacy tested wildcards first.
+            FieldType.Multiline =>
+                string.IsNullOrEmpty(value) ? IsNullCriterion : Success(SearchOperator.Prefix255Equal, value),
 
-        FieldType.Number => string.IsNullOrEmpty(value)
-            ? CriterionParse.Failure(ValidationMessages.CriteriaNumber)
-            : ParseNumber(value),
+            FieldType.Number => string.IsNullOrEmpty(value)
+                ? CriterionParse.Failure(ValidationMessages.CriteriaNumber)
+                : ParseNumber(value),
 
-        FieldType.Option => string.IsNullOrEmpty(value)
-            ? CriterionParse.Failure(ValidationMessages.CriteriaWholeNumber)
-            : ParseOption(value),
+            FieldType.Option => string.IsNullOrEmpty(value)
+                ? CriterionParse.Failure(ValidationMessages.CriteriaWholeNumber)
+                : ParseOption(value),
 
-        FieldType.Date =>
-            string.IsNullOrEmpty(value) ? IsNullCriterion : ParseDate(value),
+            FieldType.Date =>
+                string.IsNullOrEmpty(value) ? IsNullCriterion : ParseDate(value),
 
-        FieldType.Checkbox => string.IsNullOrEmpty(value)
-            ? CriterionParse.Failure(ValidationMessages.CriteriaBoolean)
-            : ParseCheckbox(value),
+            FieldType.Checkbox => string.IsNullOrEmpty(value)
+                ? CriterionParse.Failure(ValidationMessages.CriteriaBoolean)
+                : ParseCheckbox(value),
 
-        FieldType.Label or FieldType.Group or FieldType.Unsupported =>
-            throw new ArgumentException("Fields of this type cannot be searched.", nameof(type)),
+            FieldType.Label or FieldType.Group or FieldType.Unsupported =>
+                throw new ArgumentException("Fields of this type cannot be searched.", nameof(type)),
 
-        _ => throw new ArgumentOutOfRangeException(nameof(type), "The field type is not defined."),
-    };
+            _ => throw new ArgumentOutOfRangeException(nameof(type), "The field type is not defined."),
+        };
+    }
 
     /// <summary>
     /// Parses a criterion value that the API has already validated, for the store that builds the predicate.
@@ -322,7 +329,7 @@ public static class SearchCriterionParser
     }
 
     // The two-character operators are tested before > and <, in legacy ParseComparisonType's order, so that
-    // "<=5" is never read as "<" with the operand "=5". The operand is the untrimmed remainder.
+    // "<=5" is never read as "<" with the operand "=5". The remainder is not trimmed again.
     private static (SearchOperator Operator, string Operand) SplitOperator(string value)
     {
         if (value.StartsWith("<=", StringComparison.Ordinal))

@@ -60,10 +60,10 @@ public sealed class FieldEventService
     /// <para>
     /// Each <c>values</c> entry is resolved ignoring case. A label, group, unsupported or system name is dropped,
     /// as on writes; a data field's value is decoded to the CLR type of its column family. The first failing
-    /// category is reported, with all of its keys: a mistyped value (400 <c>bad_request</c>, key <c>values</c>,
-    /// one message per field), then an unknown name among the values or the <c>fieldName</c> (400
-    /// <c>unknown_field</c>, each name as supplied), then a <c>fieldName</c> that names a label, group,
-    /// unsupported or system field (400 <c>unsupported_field</c>).
+    /// category is reported, with all of its keys: a mistyped value, including an integral option value outside
+    /// the <c>smallint</c> range (400 <c>bad_request</c>, key <c>values</c>, one message per field), then an unknown
+    /// name among the values or the <c>fieldName</c> (400 <c>unknown_field</c>, each name as supplied), then a
+    /// <c>fieldName</c> that names a label, group, unsupported or system field (400 <c>unsupported_field</c>).
     /// </para>
     /// <para>
     /// The interpreter receives every data field of the form, so an omitted field is null and never an error, and
@@ -107,16 +107,15 @@ public sealed class FieldEventService
 
                 case { Class: FieldClass.Data, Field: { } field }:
                     var result = FieldValueCodec.Decode(field.FieldType, input);
-                    if (result.Status == DecodeStatus.TypeMismatch)
+                    if (result.Status is DecodeStatus.TypeMismatch or DecodeStatus.NotAnOption)
                     {
+                        // An integral option value outside smallint cannot be any option's index and has no value
+                        // of the column's type, so reject it here instead of passing it to check code as null.
                         // The message names the field and its expected type, never the value supplied.
                         typeMessages.Add($"{resolution.StoredName}: {ValidationMessages.TypeMessage(field)}");
                     }
                     else
                     {
-                        // An integral option value outside the smallint range is no option's index. It is not a
-                        // request-shape error here, and it carries no CLR value, so the interpreter sees it as
-                        // missing, exactly as an empty value.
                         decoded[resolution.StoredName] = result.Value;
                     }
 

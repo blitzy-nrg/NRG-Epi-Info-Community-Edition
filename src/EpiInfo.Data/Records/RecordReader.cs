@@ -82,6 +82,8 @@ internal static class RecordReader
 
     private const string MissingRecordId = "A stored record has no GlobalRecordId.";
 
+    private const string AmbiguousRecordId = "More than one base row has the record id.";
+
     private const string NoDataFields = "The form has no data fields to read.";
 
     private const string PatternTooLong =
@@ -106,17 +108,18 @@ internal static class RecordReader
     }
 
     /// <summary>
-    /// Builds statement 1 of a read by id: the first base row, in <c>UniqueKey</c> order, whose
-    /// <c>GlobalRecordId</c> equals <c>@id</c>, with its own-status position and count.
+    /// Builds statement 1 of a read by id: up to two base rows in <c>UniqueKey</c> order whose
+    /// <c>GlobalRecordId</c> equals <c>@id</c>, each with its own-status position and count.
     /// </summary>
     /// <remarks>
-    /// The position and count subqueries scan the whole base table, so under Serializable this statement takes
-    /// the base-table locks before any page table is touched. The id comparison follows the column collation.
+    /// The position and count subqueries read only the base table, so under Serializable this statement takes
+    /// the base-table locks before any page table is touched. The id comparison follows the column collation;
+    /// a second match is enough to refuse the id.
     /// </remarks>
     /// <param name="schema">The form's schema.</param>
     /// <returns>
-    /// The statement text, with result columns <c>[UniqueKey]</c>, <c>[RecStatus]</c>, <c>[GlobalRecordId]</c>,
-    /// <c>[Position]</c> and <c>[Count]</c>.
+    /// The statement text, returning zero, one or two rows with result columns <c>[UniqueKey]</c>,
+    /// <c>[RecStatus]</c>, <c>[GlobalRecordId]</c>, <c>[Position]</c> and <c>[Count]</c>.
     /// </returns>
     /// <exception cref="ArgumentNullException"><paramref name="schema"/> is null.</exception>
     internal static string BuildByIdBase(FormSchema schema)
@@ -124,7 +127,7 @@ internal static class RecordReader
         ArgumentNullException.ThrowIfNull(schema);
 
         return $"""
-            SELECT TOP (1) {BaseRowColumns(schema)}
+            SELECT TOP (2) {BaseRowColumns(schema)}
             FROM {schema.BaseRef} AS {BaseAlias}
             WHERE {FormSchema.QualifiedColumn(BaseAlias, schema.GlobalRecordId)} = @{IdParameter}
             ORDER BY {FormSchema.QualifiedColumn(BaseAlias, schema.UniqueKey)}
@@ -320,11 +323,13 @@ internal static class RecordReader
     /// <param name="loaded">The form's metadata, read earlier in the same call.</param>
     /// <param name="globalRecordId">The caller-supplied id, bound unbounded so it is never truncated.</param>
     /// <returns>
-    /// The record, whose <see cref="RecordDto.GlobalRecordId"/> is the stored id, or null when no base row has
-    /// this id.
+    /// The sole matching record, whose <see cref="RecordDto.GlobalRecordId"/> is the stored id, or null when
+    /// no base row matches. An id that matches multiple base rows is refused.
     /// </returns>
     /// <exception cref="ArgumentNullException">An argument is null.</exception>
-    /// <exception cref="InvalidOperationException">A stored key, status or value does not fit its field.</exception>
+    /// <exception cref="InvalidOperationException">
+    /// More than one base row matches the id, or a stored key, status or value does not fit its field.
+    /// </exception>
     internal static async Task<RecordDto?> GetByIdAsync(SqlCommandRunner runner, LoadedForm loaded, string globalRecordId)
     {
         ArgumentNullException.ThrowIfNull(runner);
@@ -467,11 +472,16 @@ internal static class RecordReader
             });
     }
 
-    // Statement 1 by id, then the page rows: base-table locks are always taken before any page table is read.
+    // Statement 1 by id, then the page rows only for a unique match, with the base-table locks already held.
     private static async Task<RecordDto?> ReadByIdAsync(SqlCommandRunner runner, FormSchema schema, string globalRecordId)
     {
         var parameters = new DbParameters().AddLookupText(IdParameter, globalRecordId);
         var rows = await runner.QueryRowsAsync(BuildByIdBase(schema), parameters);
+        if (rows.Count > 1)
+        {
+            throw new InvalidOperationException(AmbiguousRecordId);
+        }
+
         return rows.Count == 0 ? null : await CompleteRecordAsync(runner, schema, rows[0]);
     }
 

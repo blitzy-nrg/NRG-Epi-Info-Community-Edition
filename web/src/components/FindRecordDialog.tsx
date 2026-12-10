@@ -1,7 +1,9 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { api, ApiError } from '../api/client';
 import type { FieldDef, FormDefinition, Scalar, SearchRequest, SearchResponse, SearchResult } from '../api/contract';
-import { FindMessages, promptOf } from '../validation/messages';
+import { fieldPrompt, fieldTraits } from '../fields/fieldRegistry';
+import { FindMessages } from '../validation/messages';
+import { isRealIsoDate } from '../validation/validateField';
 import { useModalFocus } from './ConfirmDialog';
 import { ConnectionBanner } from './ConnectionBanner';
 import { Notice } from './Notice';
@@ -21,12 +23,11 @@ type Operator = '=' | '<' | '<=' | '>' | '>=' | '<>';
 
 const OPERATORS: readonly Operator[] = ['=', '<', '<=', '>', '>=', '<>'];
 
-/** The field types Find offers: every data field type. Labels, groups and unsupported fields hold no value. */
-type SearchableType = 'text' | 'multiline' | 'number' | 'date' | 'checkbox' | 'option' | 'legalValues';
-type SearchableField = FieldDef & { fieldType: SearchableType };
-
 /** One criterion row; each field appears in at most one row. */
-type Criterion = { field: SearchableField; operator: Operator; operand: string };
+type Criterion = { field: FieldDef; operator: Operator; operand: string };
+
+// Only a date row writes this marker; the native input displays its own partial segments.
+const INVALID_DATE_OPERAND = 'invalid-date';
 
 type SearchOutcome = (
   | { kind: 'results'; response: SearchResponse }
@@ -41,64 +42,74 @@ const NO_MATCH = 'No records match.';
 const STALE_RESULTS = 'The criteria have changed; search again to update the results.';
 const SEARCH_FAILED = 'The search failed; try again.';
 
-function isSearchable(field: FieldDef): field is SearchableField {
-  switch (field.fieldType) {
-    case 'text':
-    case 'multiline':
-    case 'number':
-    case 'date':
-    case 'checkbox':
-    case 'option':
-    case 'legalValues':
-      return true;
-    case 'label':
-    case 'group':
-    case 'unsupported':
-      return false;
-  }
-}
-
-/** Number, option and date operands take a comparison operator; text, legal values and checkboxes do not. */
-function takesOperator(type: SearchableType): boolean {
-  return type === 'number' || type === 'option' || type === 'date';
+function isSearchable(field: FieldDef): boolean {
+  return fieldTraits(field.fieldType).find !== null;
 }
 
 function isOperator(value: string): value is Operator {
   return OPERATORS.some((operator) => operator === value);
 }
 
+/** Qualify colliding display names once per entry, until no further collision can be resolved. */
+function disambiguateNames(entries: readonly { base: string; qualifier?: string }[]): string[] {
+  const names = entries.map(({ base }) => base);
+  while (true) {
+    // Controls collapse whitespace when presenting their labels; keep the authored text in the output.
+    const displayNames = names.map((name) => name.trim().replace(/\s+/g, ' '));
+    const counts = new Map<string, number>();
+    for (const name of displayNames) {
+      counts.set(name, (counts.get(name) ?? 0) + 1);
+    }
+    let changed = false;
+    for (const [index, { base, qualifier }] of entries.entries()) {
+      if (qualifier !== undefined && names[index] === base && (counts.get(displayNames[index]) ?? 0) > 1) {
+        names[index] = `${base} (${qualifier})`;
+        changed = true;
+      }
+    }
+    if (!changed) {
+      return names;
+    }
+  }
+}
+
 /**
- * The criterion's `value` string. The server parses the operator prefix (none for `=`) and owns every other
- * rule; an empty operand is sent as null, which the server reads as "empty" (IS NULL for text and dates).
+ * The criterion's `value` string after local validation. The server parses the operator prefix (none for `=`)
+ * and builds the predicate; for text and dates an empty operand sends null (IS NULL).
  * Text is sent exactly as typed: wildcards and the legacy " or " text stay part of the value.
  */
 function serialise(row: Criterion): string | null {
-  if (row.field.fieldType === 'checkbox') {
+  const find = fieldTraits(row.field.fieldType).find;
+  if (find?.kind === 'booleanSelect') {
     return row.operand;
   }
   if (row.operand === '') {
     return null;
   }
-  if (takesOperator(row.field.fieldType) && row.operator !== '=') {
+  if (find?.takesOperator && row.operator !== '=') {
     return row.operator + row.operand;
   }
   return row.operand;
 }
 
-/** The local block: an empty number or option operand cannot be searched and is not sent. */
-function isBlocked(row: Criterion): boolean {
-  return (row.field.fieldType === 'number' || row.field.fieldType === 'option') && row.operand === '';
+/** The local error for a missing number or option, or for a date that cannot be sent as YYYY-MM-DD. */
+function blockedMessage(row: Criterion): string | null {
+  const find = fieldTraits(row.field.fieldType).find;
+  if (row.operand === '') {
+    return find?.emptyOperandBlocked ? FindMessages.NUMBER : null;
+  }
+  return find?.kind === 'date' && !isRealIsoDate(row.operand) ? FindMessages.DATE : null;
 }
 
-function initialOperand(field: SearchableField): string {
-  return field.fieldType === 'checkbox' ? 'true' : '';
+function initialOperand(field: FieldDef): string {
+  return fieldTraits(field.fieldType).find?.initialOperand ?? '';
 }
 
 /**
  * The first field not yet chosen at or after `from` in searchable order, wrapping to the start; `''` when
  * every field is chosen. A name that is not in the list starts the scan at the first field.
  */
-function nextAvailable(searchable: readonly SearchableField[], rows: readonly Criterion[], from: string): string {
+function nextAvailable(searchable: readonly FieldDef[], rows: readonly Criterion[], from: string): string {
   const chosen = new Set(rows.map((row) => row.field.name));
   const start = Math.max(0, searchable.findIndex((field) => field.name === from));
   const ordered = [...searchable.slice(start), ...searchable.slice(0, start)];
@@ -113,7 +124,7 @@ function formatCell(field: FieldDef | undefined, value: Scalar | undefined): str
   if (typeof value === 'boolean') {
     return value ? 'true' : 'false';
   }
-  if (field !== undefined && field.fieldType === 'option' && field.options !== null) {
+  if (field !== undefined && fieldTraits(field.fieldType).optionMembership === 'index' && field.options !== null) {
     const match = field.options.find((option) => String(option.value) === String(value));
     if (match !== undefined) {
       return match.label;
@@ -164,17 +175,16 @@ type RowChange = Partial<Pick<Criterion, 'operator' | 'operand'>>;
 /** The invalid state of a row's operand control, present only while the row has messages. */
 type InvalidAttributes = { 'aria-invalid'?: 'true'; 'aria-describedby'?: string };
 
-/** The operand control of one row; the field-type switch here is Find's own operand mapping. */
+/** Render the operand control selected by the registry. */
 function renderOperand(
   row: Criterion,
   controlId: string,
   invalid: InvalidAttributes,
   onOperand: (operand: string) => void,
-): JSX.Element {
+): JSX.Element | null {
   const { field } = row;
-  switch (field.fieldType) {
+  switch (fieldTraits(field.fieldType).find?.kind) {
     case 'text':
-    case 'multiline':
       return (
         <input
           type="text"
@@ -185,7 +195,7 @@ function renderOperand(
           {...invalid}
         />
       );
-    case 'legalValues': {
+    case 'datalist': {
       const listId = `${controlId}-options`;
       return (
         <>
@@ -218,18 +228,36 @@ function renderOperand(
           {...invalid}
         />
       );
-    case 'date':
+    case 'date': {
+      function reconcileDate(input: HTMLInputElement): void {
+        const value = input.value !== '' ? input.value : input.validity.badInput ? INVALID_DATE_OPERAND : '';
+        if (value !== row.operand) {
+          onOperand(value);
+        }
+      }
+
       return (
         <input
           type="date"
           id={controlId}
           className="field-control"
-          value={row.operand}
-          onChange={(event) => onOperand(event.target.value)}
+          value={row.operand === INVALID_DATE_OPERAND ? '' : row.operand}
+          onChange={(event) => reconcileDate(event.currentTarget)}
+          onKeyUp={(event) => reconcileDate(event.currentTarget)}
+          onBlur={(event) => reconcileDate(event.currentTarget)}
           {...invalid}
         />
       );
-    case 'option':
+    }
+    case 'optionSelect': {
+      const options = field.options ?? [];
+      const [emptyName, ...optionNames] = disambiguateNames([
+        { base: 'No selection' },
+        ...options.map(({ label, value }, index) => ({
+          base: label.trim() === '' ? `Option ${index + 1}` : label,
+          qualifier: String(value),
+        })),
+      ]);
       return (
         <select
           id={controlId}
@@ -238,15 +266,16 @@ function renderOperand(
           onChange={(event) => onOperand(event.target.value)}
           {...invalid}
         >
-          <option value="" />
-          {(field.options ?? []).map((option) => (
+          <option value="">{emptyName}</option>
+          {options.map((option, index) => (
             <option key={String(option.value)} value={String(option.value)}>
-              {option.label}
+              {optionNames[index]}
             </option>
           ))}
         </select>
       );
-    case 'checkbox':
+    }
+    case 'booleanSelect':
       return (
         <select
           id={controlId}
@@ -259,11 +288,14 @@ function renderOperand(
           <option value="false">false</option>
         </select>
       );
+    case undefined:
+      return null;
   }
 }
 
 type CriterionRowProps = {
   row: Criterion;
+  label: string;
   /** Unique within the document; the row's control, list and message ids derive from it. */
   id: string;
   messages: readonly string[];
@@ -271,9 +303,8 @@ type CriterionRowProps = {
   onRemove: () => void;
 };
 
-function CriterionRow({ row, id, messages, onChange, onRemove }: CriterionRowProps): JSX.Element {
+function CriterionRow({ row, label, id, messages, onChange, onRemove }: CriterionRowProps): JSX.Element {
   const { field } = row;
-  const prompt = promptOf(field);
   const controlId = `${id}-value`;
   const messagesId = `${id}-messages`;
   const hasMessages = messages.length > 0;
@@ -282,12 +313,12 @@ function CriterionRow({ row, id, messages, onChange, onRemove }: CriterionRowPro
   return (
     <div className={hasMessages ? 'field field--invalid' : 'field'} data-criterion={field.name}>
       <label htmlFor={controlId} className="field-label">
-        {prompt}
+        {label}
       </label>
-      {takesOperator(field.fieldType) ? (
+      {fieldTraits(field.fieldType).find?.takesOperator ? (
         <select
           id={`${id}-operator`}
-          aria-label={`${prompt} operator`}
+          aria-label={`${label} operator`}
           className="field-control"
           value={row.operator}
           onChange={(event) => {
@@ -314,7 +345,7 @@ function CriterionRow({ row, id, messages, onChange, onRemove }: CriterionRowPro
           ))}
         </div>
       ) : null}
-      <button type="button" className="button" aria-label={`Remove ${prompt}`} onClick={onRemove}>
+      <button type="button" className="button" aria-label={`Remove ${label}`} onClick={onRemove}>
         Remove
       </button>
     </div>
@@ -323,9 +354,9 @@ function CriterionRow({ row, id, messages, onChange, onRemove }: CriterionRowPro
 
 /**
  * Find a record by field values (legacy FindRecordDialog). Each supported data field can be chosen once; the
- * server combines the criteria with AND, parses every operand and returns at most 200 matches in UniqueKey
- * order. Only an empty number or option operand is blocked here. Open hands the chosen result to the caller,
- * which locates the record with the result's position as its candidate ordinal.
+ * server combines the criteria with AND, parses the submitted operands and returns at most 200 matches in
+ * UniqueKey order. Empty number or option operands and invalid dates are blocked locally. Open hands the chosen
+ * result to the caller, which locates the record with the result's position as its candidate ordinal.
  */
 export function FindRecordDialog({ definition, includeDeleted, onOpen, onClose }: FindRecordDialogProps): JSX.Element {
   const titleId = useId();
@@ -343,6 +374,11 @@ export function FindRecordDialog({ definition, includeDeleted, onOpen, onClose }
         .filter(isSearchable),
     [definition],
   );
+  const labelsByName = useMemo(() => {
+    const names = disambiguateNames(searchable.map((field) => ({ base: fieldPrompt(field), qualifier: field.name })));
+    return new Map(searchable.map((field, index) => [field.name, names[index]]));
+  }, [searchable]);
+  const labelOf = (field: FieldDef): string => labelsByName.get(field.name) ?? fieldPrompt(field);
   const fieldsByName = useMemo(() => {
     const byName = new Map<string, FieldDef>();
     for (const page of definition.pages) {
@@ -379,6 +415,8 @@ export function FindRecordDialog({ definition, includeDeleted, onOpen, onClose }
   const rowErrors = validation?.rowErrors ?? {};
   const aboveRows = validation?.aboveRows ?? [];
   const response = currentOutcome?.kind === 'results' ? currentOutcome.response : null;
+  const noMatch = response?.items.length === 0;
+  const truncation = response?.truncated ? `Showing the first 200 of ${response.total} matches; refine the search.` : null;
   const staleResults = outcome?.kind === 'results' && currentOutcome === null;
   // A connection failure still offers Retry for the exact request, even after the criteria change.
   const connectionFailure = outcome?.kind === 'connection' ? outcome : null;
@@ -388,12 +426,16 @@ export function FindRecordDialog({ definition, includeDeleted, onOpen, onClose }
     status = 'Searching…';
   } else if (staleResults) {
     status = STALE_RESULTS;
-  } else if (response !== null && response.items.length > 0 && !response.truncated) {
+  } else if (truncation !== null) {
+    status = truncation;
+  } else if (noMatch) {
+    status = NO_MATCH;
+  } else if (response !== null) {
     status = response.total === 1 ? '1 record matches.' : `${response.total} records match.`;
   } else if (validation !== null) {
     status = rows.flatMap(({ field }) => {
       const messages = messagesFor(rowErrors, field.name);
-      return messages.length === 0 ? [] : [`${promptOf(field)}: ${messages.join(' ')}`];
+      return messages.length === 0 ? [] : [`${labelOf(field)}: ${messages.join(' ')}`];
     }).join(' ');
   }
 
@@ -446,11 +488,17 @@ export function FindRecordDialog({ definition, includeDeleted, onOpen, onClose }
   }
 
   function search(): void {
-    const blocked = rows.filter(isBlocked);
+    if (searching || activeSearch.current !== null) {
+      return;
+    }
+    const blocked = rows.flatMap((row): [string, string[]][] => {
+      const message = blockedMessage(row);
+      return message === null ? [] : [[row.field.name, [message]]];
+    });
     if (blocked.length > 0) {
       setOutcome({
         kind: 'validation',
-        rowErrors: Object.fromEntries(blocked.map((row): [string, string[]] => [row.field.name, [FindMessages.NUMBER]])),
+        rowErrors: Object.fromEntries(blocked),
         aboveRows: [],
         revision,
       });
@@ -469,7 +517,7 @@ export function FindRecordDialog({ definition, includeDeleted, onOpen, onClose }
   // Repeats the stored request exactly, whatever the rows hold now.
   function retry(): void {
     const sent = lastSearch.current;
-    if (sent !== null && !searching) {
+    if (sent !== null && !searching && activeSearch.current === null) {
       void send(sent);
     }
   }
@@ -500,7 +548,7 @@ export function FindRecordDialog({ definition, includeDeleted, onOpen, onClose }
         >
           {available.map((field) => (
             <option key={field.name} value={field.name}>
-              {promptOf(field)}
+              {labelOf(field)}
             </option>
           ))}
         </select>
@@ -520,6 +568,7 @@ export function FindRecordDialog({ definition, includeDeleted, onOpen, onClose }
           <CriterionRow
             key={row.field.name}
             row={row}
+            label={labelOf(row.field)}
             id={`${rowIdBase}-row${index}`}
             messages={messagesFor(rowErrors, row.field.name)}
             onChange={(change) => updateRow(row.field.name, change)}
@@ -529,7 +578,8 @@ export function FindRecordDialog({ definition, includeDeleted, onOpen, onClose }
         <button
           type="button"
           className="button button--primary"
-          disabled={rows.length === 0 || searching}
+          disabled={rows.length === 0}
+          aria-disabled={searching ? 'true' : undefined}
           onClick={search}
         >
           Search
@@ -542,10 +592,8 @@ export function FindRecordDialog({ definition, includeDeleted, onOpen, onClose }
         ) : null}
         {outcome?.kind === 'notice' ? <Notice tone="error" message={outcome.message} /> : null}
         {staleResults ? <p>{STALE_RESULTS}</p> : null}
-        {response !== null && response.items.length === 0 ? <Notice message={NO_MATCH} /> : null}
-        {response?.truncated ? (
-          <p role="status">{`Showing the first 200 of ${response.total} matches; refine the search.`}</p>
-        ) : null}
+        {noMatch ? <div className="notice"><p>{NO_MATCH}</p></div> : null}
+        {truncation !== null ? <p>{truncation}</p> : null}
         {response !== null && response.items.length > 0 ? (
           <div className="table-scroll">
             <table className="record-grid">
@@ -553,11 +601,12 @@ export function FindRecordDialog({ definition, includeDeleted, onOpen, onClose }
               <thead>
                 <tr>
                   <th scope="col">Position</th>
+                  <th scope="col">Status</th>
                   {definition.gridColumns.map((name) => {
                     const field = fieldsByName.get(name);
                     return (
                       <th key={name} scope="col">
-                        {field === undefined ? name : promptOf(field)}
+                        {field === undefined ? name : fieldPrompt(field)}
                       </th>
                     );
                   })}
@@ -570,6 +619,7 @@ export function FindRecordDialog({ definition, includeDeleted, onOpen, onClose }
                 {response.items.map((item) => (
                   <tr key={item.globalRecordId}>
                     <td>{item.position}</td>
+                    <td>{item.recStatus === 0 ? <span className="badge badge--deleted">Deleted</span> : null}</td>
                     {definition.gridColumns.map((name) => (
                       <td key={name}>
                         {formatCell(

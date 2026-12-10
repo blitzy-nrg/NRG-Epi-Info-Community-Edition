@@ -150,7 +150,8 @@ public static class SearchCriteriaValidator
     /// <param name="index">The index over the form's definition.</param>
     /// <param name="criteria">
     /// The request's criteria in supplied order, each field name as the caller sent it and each value the raw
-    /// criterion text, operator prefix included; null and <c>""</c> both mean an empty value.
+    /// criterion text, operator prefix included. The parser trims the value as in legacy
+    /// <c>FindRecordDialog.SetFieldData</c>, so null, <c>""</c> and whitespace-only values are empty.
     /// </param>
     /// <returns>
     /// Success with one <see cref="SearchCriterion"/> per supplied criterion, in supplied order, whose field is the

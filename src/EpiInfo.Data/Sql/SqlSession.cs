@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Data;
 using System.Data.Common;
 using System.Data.SqlTypes;
+using System.Diagnostics;
 using System.Globalization;
 using Dapper;
 using EpiInfo.Domain.Exceptions;
@@ -17,10 +18,20 @@ namespace EpiInfo.Data.Sql;
 /// <para>
 /// Every reader and writer runs its SQL through the <see cref="SqlCommandRunner"/> this class hands out:
 /// none opens a connection, begins a transaction or catches a provider exception itself. Each call gets
-/// its own <see cref="SqlConnection"/>, disposed when the call ends. The shared session caches only the
-/// successfully normalized connection string. After an attempt to begin a transaction at a non-default
+/// its own <see cref="SqlConnection"/>, disposed when the call ends. The session caches the successfully
+/// normalized connection settings and their admission gate. After an attempt to begin a transaction at a non-default
 /// isolation level, the runner restores Read Committed before reuse. If the reset fails while the connection
 /// is open, the runner attempts to clear its pool so the connection is discarded on close.
+/// </para>
+/// <para>
+/// Pooled acquisition has two steps. Sessions using the same normalized pooled connection string share
+/// an admission gate with one slot per <c>Max Pool Size</c>. This cancellable wait raises
+/// <see cref="TimeoutException"/> at the effective <c>Connect Timeout</c>; a slot is held until disposal.
+/// Unpooled connections bypass admission. SqlClient can still time out in its own pool wait after admission,
+/// reporting <see cref="InvalidOperationException"/>. The session translates this into a
+/// <see cref="TimeoutException"/> only for that exact type from the provider open after validation and
+/// admission, at the effective <c>Connect Timeout</c> bound and without cancellation. It never inspects
+/// provider text and passes open-time configuration errors through unchanged.
 /// </para>
 /// <para>
 /// The pool defaults to <c>Pool Blocking Period=NeverBlock</c>, so cached failures do not delay recovery.
@@ -64,8 +75,11 @@ namespace EpiInfo.Data.Sql;
 /// </exception>
 internal sealed class SqlSession(DataStoreOptions options)
 {
+    // Allow a few timer ticks for SqlClient's millisecond wait to expire before the Stopwatch bound.
+    private const int ProviderPoolWaitToleranceMilliseconds = 50;
+
     private readonly DataStoreOptions _options = ValidateOptions(options);
-    private string? _effectiveConnectionString;
+    private EffectiveConnectionSettings? _effectiveConnection;
 
     private static DataStoreOptions ValidateOptions(DataStoreOptions options)
     {
@@ -87,7 +101,8 @@ internal sealed class SqlSession(DataStoreOptions options)
     /// <returns>The value the work returned.</returns>
     /// <exception cref="DataStoreUnavailableException">
     /// No connection string is configured (raised before any connection is attempted), the server could
-    /// not be reached or refused the connection, or a command failed for an availability reason.
+    /// not be reached or refused the connection, connection acquisition timed out, or a command failed
+    /// for an availability reason.
     /// </exception>
     /// <exception cref="OperationCanceledException"><paramref name="ct"/> was cancelled.</exception>
     internal async Task<T> WithConnectionAsync<T>(Func<SqlCommandRunner, Task<T>> work, CancellationToken ct)
@@ -101,12 +116,42 @@ internal sealed class SqlSession(DataStoreOptions options)
             throw SqlFailureClassifier.MissingConnectionString();
         }
 
-        var connection = CreateConnection(connectionString, ct);
+        SqlConnection? connection = null;
+        ConnectionAdmission? acquiredAdmission = null;
         try
         {
             try
             {
-                await connection.OpenAsync(ct);
+                var settings = Volatile.Read(ref _effectiveConnection);
+                if (settings is null)
+                {
+                    var normalized = NormalizeConnectionString(connectionString, _options.CommandTimeoutSeconds);
+                    connection = new SqlConnection(normalized);
+                    settings = new EffectiveConnectionSettings(
+                        normalized, connection.ConnectionTimeout, ConnectionAdmission.ForConnection(connection));
+                    Interlocked.CompareExchange(ref _effectiveConnection, settings, null);
+                }
+                else
+                {
+                    connection = new SqlConnection(settings.ConnectionString);
+                }
+
+                if (settings.Admission is { } admission)
+                {
+                    await admission.EnterAsync(ct);
+                    acquiredAdmission = admission;
+                }
+
+                var openStarted = Stopwatch.GetTimestamp();
+                try
+                {
+                    await connection.OpenAsync(ct);
+                }
+                catch (InvalidOperationException ex) when (!ct.IsCancellationRequested
+                    && IsProviderAcquisitionTimeout(ex, Stopwatch.GetElapsedTime(openStarted), settings.ConnectTimeoutSeconds))
+                {
+                    throw new TimeoutException("Timed out waiting for a SQL Server connection from the provider pool.", ex);
+                }
             }
             catch (Exception ex)
             {
@@ -136,7 +181,20 @@ internal sealed class SqlSession(DataStoreOptions options)
         }
         finally
         {
-            await ReleaseConnectionQuietlyAsync(connection);
+            if (connection is not null)
+            {
+                await ReleaseConnectionQuietlyAsync(connection);
+            }
+
+            // Return the connection to SqlClient before the next caller can claim the slot.
+            try
+            {
+                acquiredAdmission?.Release();
+            }
+            catch (Exception ex)
+            {
+                ReportCleanupFailure(_options.RollbackFailureSink, ex);
+            }
         }
     }
 
@@ -226,34 +284,6 @@ internal sealed class SqlSession(DataStoreOptions options)
         return WithConnectionAsync(runner => runner.ExecuteAsync(commandText), ct);
     }
 
-    // Keep validation per call, and translate configuration errors like failures during OpenAsync.
-    private SqlConnection CreateConnection(string connectionString, CancellationToken ct)
-    {
-        try
-        {
-            var cached = Volatile.Read(ref _effectiveConnectionString);
-            if (cached is not null)
-            {
-                return new SqlConnection(cached);
-            }
-
-            var normalized = NormalizeConnectionString(connectionString, _options.CommandTimeoutSeconds);
-            var connection = new SqlConnection(normalized);
-            Interlocked.CompareExchange(ref _effectiveConnectionString, normalized, null);
-            return connection;
-        }
-        catch (Exception ex)
-        {
-            var replacement = Translate(ex, duringOpen: true, ct);
-            if (replacement is null)
-            {
-                throw;
-            }
-
-            throw replacement;
-        }
-    }
-
     /// <summary>Returns the effective provider settings without opening a connection.</summary>
     /// <param name="connectionString">The configured string, never included in diagnostics.</param>
     /// <param name="commandTimeoutSeconds">The validated upper bound on provider waits.</param>
@@ -300,6 +330,16 @@ internal sealed class SqlSession(DataStoreOptions options)
         return builder.ConnectionString;
     }
 
+    /// <summary>Tests whether a provider open failure is SqlClient's pool-acquisition timeout.</summary>
+    /// <remarks>
+    /// Applies only to an uncancelled provider open after validation and admission. SqlClient reports an
+    /// expired pending open as exactly <see cref="InvalidOperationException"/> at the effective connect
+    /// timeout, whereas open-time configuration errors fail before the wait. No provider text is read.
+    /// </remarks>
+    internal static bool IsProviderAcquisitionTimeout(Exception? ex, TimeSpan elapsed, int connectTimeoutSeconds) =>
+        ex?.GetType() == typeof(InvalidOperationException)
+        && elapsed >= TimeSpan.FromSeconds(connectTimeoutSeconds) - TimeSpan.FromMilliseconds(ProviderPoolWaitToleranceMilliseconds);
+
     // Returns null when the caught exception itself must propagate, so the caller rethrows it with `throw;`
     // and keeps its stack trace; otherwise returns the exception to throw in its place.
     private static Exception? Translate(Exception ex, bool duringOpen, CancellationToken ct)
@@ -317,6 +357,71 @@ internal sealed class SqlSession(DataStoreOptions options)
         var classified = SqlFailureClassifier.Classify(ex, duringOpen);
         return ReferenceEquals(classified, ex) ? null : classified;
     }
+
+    private sealed class EffectiveConnectionSettings(string connectionString, int connectTimeoutSeconds, ConnectionAdmission? admission)
+    {
+        internal string ConnectionString { get; } = connectionString;
+        internal int ConnectTimeoutSeconds { get; } = connectTimeoutSeconds;
+        internal ConnectionAdmission? Admission { get; } = admission;
+    }
+}
+
+/// <summary>Limits concurrent sessions using the same SqlClient connection pool.</summary>
+internal sealed class ConnectionAdmission
+{
+    private static readonly ConcurrentDictionary<string, ConnectionAdmission> Pools = new(StringComparer.Ordinal);
+
+    private readonly SemaphoreSlim _slots;
+    private readonly long _timeoutMilliseconds;
+
+    private ConnectionAdmission(int maxPoolSize, int connectTimeoutSeconds)
+    {
+        _slots = new SemaphoreSlim(maxPoolSize, maxPoolSize);
+        _timeoutMilliseconds = connectTimeoutSeconds * 1_000L;
+    }
+
+    /// <summary>Gets the gate for an unopened connection created with validated, normalized options.</summary>
+    /// <returns>The shared gate, or null when pooling is disabled.</returns>
+    internal static ConnectionAdmission? ForConnection(SqlConnection connection)
+    {
+        var connectionString = connection.ConnectionString;
+        if (Pools.TryGetValue(connectionString, out var admission))
+        {
+            return admission;
+        }
+
+        var settings = new SqlConnectionStringBuilder(connectionString);
+        return settings.Pooling
+            ? Pools.GetOrAdd(connectionString, static (_, options) =>
+                new ConnectionAdmission(options.MaxPoolSize, options.ConnectTimeout), settings)
+            : null;
+    }
+
+    /// <summary>Takes one slot, waiting at most the effective connect timeout.</summary>
+    /// <exception cref="TimeoutException">The pool was still full when the wait expired.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="ct"/> was cancelled.</exception>
+    internal async Task EnterAsync(CancellationToken ct)
+    {
+        // The provider takes whole seconds, but the semaphore accepts at most Int32.MaxValue milliseconds.
+        var remaining = _timeoutMilliseconds;
+        while (remaining > int.MaxValue)
+        {
+            if (await _slots.WaitAsync(int.MaxValue, ct))
+            {
+                return;
+            }
+
+            remaining -= int.MaxValue;
+        }
+
+        if (!await _slots.WaitAsync((int)remaining, ct))
+        {
+            throw new TimeoutException("Timed out waiting for a SQL Server connection pool slot.");
+        }
+    }
+
+    /// <summary>Returns one acquired slot after its connection has been disposed.</summary>
+    internal void Release() => _slots.Release();
 }
 
 /// <summary>

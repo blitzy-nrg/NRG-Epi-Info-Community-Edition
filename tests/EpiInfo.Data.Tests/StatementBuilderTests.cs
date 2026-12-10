@@ -996,11 +996,11 @@ public sealed class StatementBuilderTests
     }
 
     [Fact]
-    public void The_read_by_id_takes_the_base_row_with_its_own_status_position_over_UniqueKey()
+    public void The_read_by_id_takes_up_to_two_base_rows_with_their_own_status_positions_over_UniqueKey()
     {
         var sql = Normalize(RecordReader.BuildByIdBase(Synth().Schema));
 
-        Assert.StartsWith("SELECT TOP (1) b.[GlobalRecordId] AS [GlobalRecordId]", sql, StringComparison.Ordinal);
+        Assert.StartsWith("SELECT TOP (2) b.[GlobalRecordId] AS [GlobalRecordId]", sql, StringComparison.Ordinal);
         Assert.Contains("FROM [dbo].[Synth] AS b WHERE b.[GlobalRecordId] = @id", sql, StringComparison.Ordinal);
         Assert.Contains(
             "(SELECT COUNT(*) FROM [dbo].[Synth] AS c WHERE c.[UniqueKey] <= b.[UniqueKey] "

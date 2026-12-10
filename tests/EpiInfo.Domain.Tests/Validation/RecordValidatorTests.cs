@@ -31,6 +31,8 @@ public class RecordValidatorTests
 
     private static readonly (FormIndex Index, FormDefinition Definition) Form = BuildForm();
 
+    private static readonly FormIndex RequiredForm = BuildRequiredForm();
+
     private static readonly Lazy<XElement> ResxRoot = new(LoadResx);
 
     // ---- Message texts -------------------------------------------------------------------------------------------
@@ -307,6 +309,54 @@ public class RecordValidatorTests
     }
 
     // ---- Required ------------------------------------------------------------------------------------------------
+
+    // When supplied, the required keys are sent in reverse page/tab order.
+    public static TheoryData<bool, string[]> MissingRequiredFieldCases => new()
+    {
+        { false, ["Notes=\"Intake note\""] },
+        {
+            false,
+            ["Consent=null", "VisitDate=null", "ParticipantAge=null", "ParticipantName=\"\"", "Notes=\"Intake note\""]
+        },
+        { true, ["Consent=null", "VisitDate=null", "ParticipantAge=null", "ParticipantName=null"] },
+    };
+
+    [Theory]
+    [MemberData(nameof(MissingRequiredFieldCases))]
+    public void EveryMissingRequiredFieldIsReportedWithItsExactTextInPageThenTabOrder(bool asUpdate, string[] entries)
+    {
+        var values = Entries(entries);
+        var outcome = asUpdate
+            ? RecordValidator.ValidateUpdate(RequiredForm, values, Stored(
+                ("ParticipantName", "Smith"), ("ParticipantAge", 30.0), ("VisitDate", "2020-01-15"),
+                ("Consent", true), ("Notes", "Intake note")))
+            : RecordValidator.ValidateCreate(RequiredForm, values);
+
+        (string Key, string Message)[] expected =
+        [
+            ("ParticipantName",
+                "ParticipantName is a required field (page Intake). Please fill in this field before attempting to "
+                + "leave the record, save data, or close the form."),
+            ("ParticipantAge",
+                "Age at visit is a required field (page Intake). Please fill in this field before attempting to "
+                + "leave the record, save data, or close the form."),
+            ("VisitDate",
+                "Visit date is a required field (page Follow-up). Please fill in this field before attempting to "
+                + "leave the record, save data, or close the form."),
+            ("Consent",
+                "Consent received is a required field (page Follow-up). Please fill in this field before attempting to "
+                + "leave the record, save data, or close the form."),
+        ];
+
+        Assert.Equal("validation_failed", outcome.Code);
+        Assert.Equal(expected.Select(error => error.Key), outcome.Errors.Select(error => error.Key));
+        foreach (var (key, message) in expected)
+        {
+            Assert.Equal(message, Assert.Single(ErrorsFor(outcome, key)));
+        }
+
+        Assert.Empty(outcome.Values);
+    }
 
     [Fact]
     public void RequiredFieldWithoutAPromptIsNamedByItsFieldNameAndPage()
@@ -825,6 +875,32 @@ public class RecordValidatorTests
             ["LastName", "PhoneNumber", "Zip", "Age", "UseDays", "BigNumber", "StateIDNumber", "Ill"];
         var definition = new FormDefinition(99, "ValidationForm", pages, gridColumns, Array.Empty<Diagnostic>());
         return (new FormIndex(definition), definition);
+    }
+
+    private static FormIndex BuildRequiredForm()
+    {
+        // The definition is in position order, which is deliberately not page id order.
+        const int intakePage = 20;
+        const int followUpPage = 10;
+
+        PageDef[] pages =
+        [
+            new(intakePage, "Intake", 0,
+            [
+                Field("ParticipantName", FieldType.Text, null, 3, intakePage, Rules(required: true)),
+                Field("Notes", FieldType.Text, "Notes", 5, intakePage),
+                Field("ParticipantAge", FieldType.Number, "Age at visit", 9, intakePage, Rules(required: true)),
+            ]),
+            new(followUpPage, "Follow-up", 1,
+            [
+                Field("VisitDate", FieldType.Date, "Visit date", 1, followUpPage, Rules(required: true)),
+                Field("Consent", FieldType.Checkbox, "Consent received", 6, followUpPage, Rules(required: true)),
+            ]),
+        ];
+
+        string[] gridColumns = ["ParticipantName", "Notes", "ParticipantAge", "VisitDate", "Consent"];
+        var definition = new FormDefinition(100, "RequiredValidationForm", pages, gridColumns, []);
+        return new FormIndex(definition);
     }
 
     private static FieldDef Field(

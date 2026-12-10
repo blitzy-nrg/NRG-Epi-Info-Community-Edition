@@ -1,6 +1,8 @@
 using System.Data;
 using System.Diagnostics;
 using System.Globalization;
+using System.Net;
+using System.Net.Sockets;
 using EpiInfo.Api.Tests.Infrastructure;
 using EpiInfo.Data;
 using EpiInfo.Data.Sql;
@@ -162,6 +164,172 @@ public sealed class CommandTimeoutTests
         Assert.False(failure.Message.Contains(connectionString, StringComparison.Ordinal), "The exception message holds the connection string.");
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FullPoolTimesOutBeforeRunningWorkAndRecovers(bool holderFails)
+    {
+        var builder = new SqlConnectionStringBuilder(_fixture.Database.ConnectionString)
+        {
+            ApplicationName = $"pool-admission-{Guid.NewGuid():N}",
+            Pooling = true,
+            MinPoolSize = 0,
+            MaxPoolSize = 1,
+            ConnectTimeout = ShortTimeoutSeconds,
+        };
+        var options = new DataStoreOptions { ConnectionString = builder.ConnectionString };
+        var holder = new SqlSession(options);
+        var contender = new SqlSession(options);
+        var acquired = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var holderError = new InvalidOperationException("The test ended the holding call with a work failure.");
+        var holding = Record.ExceptionAsync(() => holder.WithConnectionAsync(async _ =>
+        {
+            acquired.SetResult();
+            await release.Task;
+            if (holderFails)
+            {
+                throw holderError;
+            }
+        }, CancellationToken.None));
+
+        Exception? holderFailure;
+        try
+        {
+            var started = await Task.WhenAny(acquired.Task, holding).WaitAsync(CommandWatchdog);
+            Assert.True(ReferenceEquals(acquired.Task, started), "The holding call failed before acquiring a connection.");
+            var workRan = false;
+            var timer = Stopwatch.StartNew();
+            var failure = await Record.ExceptionAsync(() => contender.WithConnectionAsync(_ =>
+            {
+                workRan = true;
+                return Task.CompletedTask;
+            }, CancellationToken.None)).WaitAsync(CommandWatchdog);
+            timer.Stop();
+            _output.WriteLine($"Pool admission finished in {timer.Elapsed.TotalSeconds:F2} s.");
+
+            Assert.False(workRan);
+            if (failure is not DataStoreUnavailableException unavailable)
+            {
+                Assert.Fail($"Expected an unavailable failure; got {failure?.GetType().Name ?? "no failure"}.");
+                return;
+            }
+
+            Assert.False(unavailable.OutcomeUnknown);
+            Assert.True(unavailable.InnerException?.GetType() == typeof(TimeoutException),
+                "The cause was not a typed pool-admission timeout.");
+            Assert.InRange(timer.Elapsed.TotalSeconds, 0.8, 5);
+        }
+        finally
+        {
+            release.SetResult();
+            holderFailure = await holding.WaitAsync(CommandWatchdog);
+        }
+
+        Assert.True(ReferenceEquals(holderFails ? holderError : null, holderFailure),
+            $"The holding call ended with an unexpected outcome ({holderFailure?.GetType().Name ?? "no failure"}).");
+        var recovery = await Record.ExceptionAsync(() => contender.WithConnectionAsync(async runner =>
+        {
+            Assert.Equal(1, await runner.ExecuteScalarAsync<int>("SELECT 1"));
+        }, CancellationToken.None)).WaitAsync(CommandWatchdog);
+        Assert.True(recovery is null, $"The pool did not recover: {recovery?.GetType().Name}.");
+    }
+
+    [Fact]
+    public async Task StalledPoolReplenishmentTimesOutAfterAdmissionAndRecovers()
+    {
+        const int connectTimeoutSeconds = 2;
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var builder = new SqlConnectionStringBuilder(
+            _fixture.Database.ProxiedConnectionString(port, connectTimeoutSeconds, pooling: true))
+        {
+            ApplicationName = $"pool-replenishment-{Guid.NewGuid():N}",
+            MaxPoolSize = 3,
+            MinPoolSize = 3,
+        };
+        var options = new DataStoreOptions { ConnectionString = builder.ConnectionString };
+        var contender = new SqlSession(options);
+        var firstAcquired = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondAcquired = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondLoginStalled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var thirdLoginStalled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resumeSecondLogin = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resumePool = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var shutdown = new CancellationTokenSource();
+        var proxy = RelayPoolConnectionsAsync(listener, _fixture.Database.ProxyTarget(),
+            (secondLoginStalled, resumeSecondLogin.Task), (thirdLoginStalled, resumePool.Task), shutdown.Token);
+
+        Task<Exception?> HoldAsync(TaskCompletionSource acquired) => Record.ExceptionAsync(() =>
+            new SqlSession(options).WithConnectionAsync(async _ =>
+            {
+                acquired.SetResult();
+                await release.Task;
+            }, shutdown.Token));
+
+        var firstHolder = HoldAsync(firstAcquired);
+        Task<Exception?>? secondHolder = null;
+        try
+        {
+            try
+            {
+                var firstReady = await Task.WhenAny(firstAcquired.Task, firstHolder).WaitAsync(CommandWatchdog);
+                Assert.True(ReferenceEquals(firstAcquired.Task, firstReady), "The first holding call did not acquire a connection.");
+                await secondLoginStalled.Task.WaitAsync(CommandWatchdog);
+
+                // The background pool fill is opening its second connection. Queue both callers before releasing
+                // that login, so the third physical login starts after the contender's pool deadline is set.
+                secondHolder = HoldAsync(secondAcquired);
+                var workRan = false;
+                var timer = Stopwatch.StartNew();
+                var pending = Record.ExceptionAsync(() => contender.WithConnectionAsync(_ =>
+                {
+                    workRan = true;
+                    return Task.CompletedTask;
+                }, shutdown.Token));
+                resumeSecondLogin.SetResult();
+                var secondReady = await Task.WhenAny(secondAcquired.Task, secondHolder, pending).WaitAsync(CommandWatchdog);
+                Assert.True(ReferenceEquals(secondAcquired.Task, secondReady), "The second holding call did not acquire a connection before the contender finished.");
+                var stalled = await Task.WhenAny(thirdLoginStalled.Task, pending).WaitAsync(CommandWatchdog);
+                Assert.True(ReferenceEquals(thirdLoginStalled.Task, stalled), "The third physical connection did not reach the proxy.");
+                var failure = await pending.WaitAsync(TimeSpan.FromSeconds(6));
+                timer.Stop();
+                _output.WriteLine($"Provider pool wait finished in {timer.Elapsed.TotalSeconds:F2} s.");
+
+                Assert.False(workRan);
+                var unavailable = Assert.IsType<DataStoreUnavailableException>(failure, exactMatch: true);
+                Assert.False(unavailable.OutcomeUnknown);
+                var timeout = Assert.IsType<TimeoutException>(unavailable.InnerException, exactMatch: true);
+                Assert.IsType<InvalidOperationException>(timeout.InnerException, exactMatch: true);
+                Assert.InRange(timer.Elapsed.TotalSeconds, 1.9, 6);
+            }
+            finally
+            {
+                resumeSecondLogin.TrySetResult();
+                resumePool.SetResult();
+                release.SetResult();
+                Task<Exception?>[] holders = secondHolder is null ? [firstHolder] : [firstHolder, secondHolder];
+                foreach (var failure in await Task.WhenAll(holders).WaitAsync(CommandWatchdog))
+                {
+                    Assert.True(failure is null, $"The holding call failed with {failure?.GetType().Name}.");
+                }
+            }
+
+            var recovery = await Record.ExceptionAsync(() => contender.WithConnectionAsync(async runner =>
+            {
+                Assert.Equal(1, await runner.ExecuteScalarAsync<int>("SELECT 1"));
+            }, shutdown.Token)).WaitAsync(CommandWatchdog);
+            Assert.True(recovery is null, $"The pool did not recover: {recovery?.GetType().Name}.");
+        }
+        finally
+        {
+            await shutdown.CancelAsync();
+            await proxy.WaitAsync(CommandWatchdog);
+        }
+    }
+
     [Fact]
     public async Task StalledBeginTimesOutBeforeRunningWorkWithKnownOutcome()
     {
@@ -229,6 +397,60 @@ public sealed class CommandTimeoutTests
         RecordDuration("Rollback", timer);
         Assert.True(ReferenceEquals(primary, failure), $"The work failure was replaced by {failure?.GetType().Name}.");
         Assert.Equal(typeof(SqlException).FullName, Assert.Single(suppressed));
+    }
+
+    // Unlike the single-connection transaction proxy, these relays keep both holders connected at once.
+    private static async Task RelayPoolConnectionsAsync(
+        TcpListener listener,
+        (string Host, int Port) target,
+        (TaskCompletionSource Stalled, Task Resume) secondLogin,
+        (TaskCompletionSource Stalled, Task Resume) thirdAndLaterLogins,
+        CancellationToken ct)
+    {
+        var relays = new List<Task>();
+        try
+        {
+            while (true)
+            {
+                var client = await listener.AcceptTcpClientAsync(ct);
+                relays.Add(RelayAsync(client, relays.Count + 1));
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            await Task.WhenAll(relays);
+        }
+
+        async Task RelayAsync(TcpClient client, int connectionNumber)
+        {
+            using var downstream = client;
+            using var upstream = new TcpClient();
+            using var relay = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            try
+            {
+                if (connectionNumber > 1)
+                {
+                    var login = connectionNumber == 2 ? secondLogin : thirdAndLaterLogins;
+                    login.Stalled.TrySetResult();
+                    await login.Resume.WaitAsync(ct);
+                }
+
+                await upstream.ConnectAsync(target.Host, target.Port, ct);
+                var fromClient = downstream.GetStream().CopyToAsync(upstream.GetStream(), relay.Token);
+                var fromServer = upstream.GetStream().CopyToAsync(downstream.GetStream(), relay.Token);
+                await Task.WhenAny(fromClient, fromServer);
+                await relay.CancelAsync();
+                await Task.WhenAll(fromClient, fromServer);
+            }
+            catch (OperationCanceledException) when (relay.IsCancellationRequested)
+            {
+                // One side disconnected, or the test ended.
+            }
+            catch (IOException)
+            {
+                // SqlClient can reset the stalled socket when its open times out.
+            }
+        }
     }
 
     private SqlSession CreateSession(SqlProxy proxy, Action<string>? rollbackFailureSink = null) =>

@@ -15,8 +15,8 @@ import {
 } from './validateField';
 import type { FieldCheck } from './validateField';
 
-// The client mirrors the server's per-field rules (src/EpiInfo.Domain/Validation/RecordValidator.cs) and defers
-// date range errors when only the server can format their bounds.
+// The client mirrors the server's per-field rules (src/EpiInfo.Domain/Validation/RecordValidator.cs) and uses
+// YYYY-MM-DD bounds in range messages when the pattern needs the server's time zone.
 
 type FieldType = FieldDef['fieldType'];
 
@@ -517,15 +517,12 @@ describe('validateField: date range', () => {
   const interview = makeField({ fieldType: 'date', name: 'Interview', prompt: 'Interview date', validation: bounds });
 
   it.each([
-    ['MM-DD-YYYY zzz', { ok: true, value: '2013-01-01' }],
-    ['MM-DD-YYYY', {
-      ok: false,
-      messages: ['Value is not in the given range. Minimum Range: 01-15-2011  Maximum Range: 12-31-2012'],
-    }],
-  ] as const)('checks an out-of-range draft locally only when the bounds can be formatted: %s', (pattern, expected) => {
+    ['MM-DD-YYYY zzz', 'Value is not in the given range. Minimum Range: 2011-01-15  Maximum Range: 2012-12-31'],
+    ['MM-DD-YYYY', 'Value is not in the given range. Minimum Range: 01-15-2011  Maximum Range: 12-31-2012'],
+  ] as const)('rejects an out-of-range draft locally with pattern %s', (pattern, message) => {
     const field = makeField({ fieldType: 'date', validation: { ...bounds, pattern } });
 
-    expect(validateField(field, PAGE, '2013-01-01')).toEqual(expected);
+    expect(validateField(field, PAGE, '2013-01-01')).toEqual({ ok: false, messages: [message] });
   });
 
   it('accepts a date within the bounds', () => {
@@ -606,14 +603,18 @@ describe('validateField: date range', () => {
   });
 
   it.each(['YYYY-MM-DD z', 'YYYY-MM-DD zz', 'YYYY-MM-DD zzz', '%z', 'U'])(
-    'defers bound text and the range message for pattern %j',
+    'uses ISO bound text in the range message for server-zone pattern %j',
     (pattern) => {
       const lowerOnly = makeField({ fieldType: 'date', validation: { ...bounds, pattern, upper: null } });
       const upperOnly = makeField({ fieldType: 'date', validation: { ...bounds, pattern, lower: null } });
 
       expect(formatDateWithPattern(bounds.lower, pattern)).toBeNull();
-      expect(rangeMessage(lowerOnly)).toBeNull();
-      expect(rangeMessage(upperOnly)).toBeNull();
+      expect(rangeMessage(lowerOnly)).toBe(
+        'Value is not in the given range. Minimum Range: 2011-01-15  Maximum Range: ',
+      );
+      expect(rangeMessage(upperOnly)).toBe(
+        'Value is not in the given range. Minimum Range:   Maximum Range: 2012-12-31',
+      );
     },
   );
 
