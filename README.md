@@ -35,6 +35,12 @@ The Windows Forms data entry workflow (`Epi.Windows.Enter`) is re-implemented as
 - .NET SDK 10.0.4xx. `global.json` pins `10.0.400` with `rollForward: latestPatch`, which selects the newest installed 10.0.4xx patch and never leaves the 10.0.4xx band. On a clean machine, install it with the [dotnet-install script](https://learn.microsoft.com/dotnet/core/tools/dotnet-install-script): `./dotnet-install.sh --channel 10.0.4xx` (`./dotnet-install.ps1 -Channel 10.0.4xx` on Windows).
 - Node.js 22.
 - `curl`.
+- A checkout without line-ending conversion (`core.autocrlf` set to `false` or `input`). `web/openapi/openapi.json` and `web/src/api/schema.d.ts` are committed with LF line endings, and `npm run lint` compares them byte for byte against freshly generated files. Clone with `git clone -c core.autocrlf=false <repository URL>`. To repair an existing checkout, save any local edits to those two files first, then run from the repository root:
+
+  ```bash
+  git config core.autocrlf false
+  rm web/openapi/openapi.json web/src/api/schema.d.ts && git checkout -- web/openapi/openapi.json web/src/api/schema.d.ts
+  ```
 
 Port 5000 must be free before the smoke test and the documented start.
 
@@ -52,6 +58,8 @@ Port 5000 must be free before the smoke test and the documented start.
 The API listens only on `http://127.0.0.1:5000`, set in `src/EpiInfo.Api/appsettings.json`. It refuses to start with any other binding: a URL whose host is not `127.0.0.1`, a `Kestrel:Endpoints` section, or any `HTTP_PORTS` or `HTTPS_PORTS` value (including the `ASPNETCORE_` and `DOTNET_` forms). Another loopback port is chosen with `Urls=http://127.0.0.1:<port>`.
 
 ### Clean-checkout sequence
+
+Read [`testdata/README.md`](testdata/README.md) before choosing either Step 1 database path.
 
 Run the blocks below in order, in one `bash` shell that starts and ends at the repository root. Step 1 runs `set -euo pipefail`, so every command must exit 0 and the first failure stops the sequence. The commands name `EpiInfo.Web.sln` because the root also holds `Epi Info 7.sln`, so a bare `dotnet build` fails with MSB1011.
 
@@ -122,7 +130,7 @@ To use the application afterwards, start the API with `dotnet run --project src/
 Notes:
 
 - The `99_verify` gate fails unless all nine rows show `ok = 1`. It is valid only directly after a load, because the records the tests create raise the totals it checks, so rerunning the sequence reruns the loader first. Reset the database with `docker compose -f testdata/docker-compose.yml run --rm -T db-init`, or with `testdata/init.sh`.
-- `cs_quote` encloses the password in double quotes and doubles each embedded double quote, the form `SqlConnectionStringBuilder` writes, so `;`, `'` and `"` in the password are taken literally.
+- `cs_quote` encloses the password in double quotes and doubles each embedded double quote, the form `SqlConnectionStringBuilder` writes, so `;`, `'` and `"` in the password are taken literally; `sa_pw_quoted` holds the quoted value so `Password=${sa_pw_quoted}` expands only a shell variable, with no password text in the export.
 - On a Linux host without the browser's system libraries, run `npx playwright install --with-deps chromium` as root instead of the plain install.
 - `npm run e2e` starts the API itself (`dotnet run --project ../src/EpiInfo.Api/EpiInfo.Api.csproj --no-launch-profile`) with `ConnectionStrings__EpiInfo` on the port of `E2E_BASE_URL`, serves the built `web/dist` (so `npm run build` comes first), and fails if that port is already in use.
 - The tests that need no database run with `dotnet test EpiInfo.Web.sln --filter "Category!=Integration"`. Integration tests fail, never skip, when the database is unreachable, and their message names `SQL_HOST`.
@@ -137,7 +145,11 @@ The image holds the API and the built client. It is built from the committed tre
 
 ```bash
 git archive --format=tar HEAD | docker build -t epiinfo-data-entry -
-docker run --rm --network host -e ConnectionStrings__EpiInfo="$ConnectionStrings__EpiInfo" epiinfo-data-entry
+docker run --rm --network host \
+  -e TZ="$(readlink /etc/localtime | sed 's|.*/zoneinfo/*||')" \
+  -e ConnectionStrings__EpiInfo="$ConnectionStrings__EpiInfo" epiinfo-data-entry
 ```
+
+The API uses its local time (`DateTime.Now`) for save stamps; the image defaults to UTC, so the command sets `TZ` from the host's `/etc/localtime` symlink to match stamps from `dotnet run` on that host. If `/etc/localtime` is not a symlink into a `zoneinfo` directory, pass an IANA name instead (for example, `-e TZ=Europe/Berlin`); without `TZ` the stamps are UTC, and mounting the host's `/etc/localtime` does not change the zone .NET uses in this image.
 
 The image keeps the `127.0.0.1:5000` binding, so it needs host networking: Docker Engine on Linux, or Docker Desktop 4.34 or later with host networking enabled. Then open `http://127.0.0.1:5000`.

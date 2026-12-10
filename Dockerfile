@@ -9,8 +9,14 @@
 # Run with host networking:
 #
 #   docker run --rm --network host \
+#     -e TZ="$(readlink /etc/localtime | sed 's|.*/zoneinfo/*||')" \
 #     -e ConnectionStrings__EpiInfo="Server=<host>,<port>;Database=EpiRehearsal;User Id=<user>;Password=<password>;TrustServerCertificate=True" \
 #     epiinfo-data-entry
+#
+# Save stamps use the API's local DateTime.Now (UTC in this image without TZ). Reading the host's
+# /etc/localtime link into TZ makes stamps match dotnet run on that host. If the file is not a link
+# into zoneinfo, pass an IANA name (e.g. -e TZ=Europe/Berlin); mounting /etc/localtime does not
+# change the zone .NET uses in this image.
 #
 # The API listens only on 127.0.0.1 (appsettings.json: http://127.0.0.1:5000), and LoopbackGuard
 # refuses any other binding. Inside a bridged container that address is unreachable from the
@@ -33,13 +39,18 @@ RUN npm run build
 # API: the SDK in the 10.0.4xx band that global.json (10.0.400, latestPatch) accepts. The
 # repository layout is kept, because Directory.Packages.props enables central package versions
 # only for projects whose directory relative to it starts with src/ or tests/.
+# Copy the restore manifests first so source edits do not invalidate the restore layer.
 FROM mcr.microsoft.com/dotnet/sdk:10.0.404-noble AS build
 ENV DOTNET_CLI_TELEMETRY_OPTOUT=1 \
     DOTNET_NOLOGO=1
 WORKDIR /repo
 COPY global.json Directory.Packages.props ./
-COPY src/ src/
+COPY src/EpiInfo.Api/EpiInfo.Api.csproj src/EpiInfo.Api/
+COPY src/EpiInfo.Domain/EpiInfo.Domain.csproj src/EpiInfo.Domain/
+COPY src/EpiInfo.Data/EpiInfo.Data.csproj src/EpiInfo.Data/
+COPY src/EpiInfo.CheckCode/EpiInfo.CheckCode.csproj src/EpiInfo.CheckCode/
 RUN dotnet restore src/EpiInfo.Api/EpiInfo.Api.csproj
+COPY src/ src/
 RUN dotnet publish src/EpiInfo.Api/EpiInfo.Api.csproj -c Release --no-restore -o /app
 
 # Runtime. /app is the content root, so the published appsettings.json supplies the listen URL.
