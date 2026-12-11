@@ -101,6 +101,12 @@ export function RecordGrid({
   const [loading, setLoading] = useState(true);
   const debounce = useRef<number | null>(null);
   const tableScroll = useRef<HTMLDivElement>(null);
+  const searchInput = useRef<HTMLInputElement>(null);
+  const previousPageButton = useRef<HTMLButtonElement>(null);
+  const nextPageButton = useRef<HTMLButtonElement>(null);
+  const retryButton = useRef<HTMLButtonElement>(null);
+  const pendingFocus = useRef<HTMLButtonElement | null>(null);
+  const movedFocus = useRef<Element | null>(null);
 
   const fieldsByName = useMemo(() => {
     const fields = new Map<string, FieldDef>();
@@ -151,6 +157,17 @@ export function RecordGrid({
     [],
   );
 
+  useEffect(() => {
+    const trackFocus = (event: FocusEvent): void => {
+      const control = pendingFocus.current;
+      if (control !== null && event.target instanceof Element && event.target !== control) {
+        movedFocus.current = event.target;
+      }
+    };
+    document.addEventListener('focusin', trackFocus);
+    return () => document.removeEventListener('focusin', trackFocus);
+  }, []);
+
   const cancelDebounce = (): void => {
     if (debounce.current !== null) {
       window.clearTimeout(debounce.current);
@@ -181,6 +198,8 @@ export function RecordGrid({
   };
 
   const retry = (): void => {
+    pendingFocus.current = retryButton.current;
+    movedFocus.current = null;
     setRetries((count) => count + 1);
   };
 
@@ -191,6 +210,34 @@ export function RecordGrid({
       tableScroll.current.scrollTop = 0;
     }
   }, [shown]);
+
+  // Wait for the outcome to re-enable the buttons or remove Retry. Leave focus elsewhere alone.
+  useLayoutEffect(() => {
+    const control = pendingFocus.current;
+    if (loading || control === null) {
+      return;
+    }
+
+    pendingFocus.current = null;
+    const moved = movedFocus.current;
+    movedFocus.current = null;
+    const active = document.activeElement;
+    if (active !== null && active !== document.body && active !== control) {
+      return;
+    }
+    // A control the user moved to may still own the next step even while disabled.
+    if (moved?.isConnected) {
+      return;
+    }
+
+    const previous = previousPageButton.current;
+    const next = nextPageButton.current;
+    const search = searchInput.current;
+    const candidates = control === previous || control === next ? [control, previous, next, search] : [control, search];
+    const target = candidates.find((candidate) => candidate !== null && candidate.isConnected && !candidate.matches(':disabled'));
+    // Let focus scroll the target out from under the sticky toolbar.
+    target?.focus();
+  }, [loading]);
 
   const response = shown === null ? null : shown.response;
   const items = response === null ? [] : response.items;
@@ -208,8 +255,10 @@ export function RecordGrid({
 
   // Paging moves from the page shown, which differs from the last request only after a failure, and keeps
   // the q of the rows shown. A new object always sends a request, so a failed page can be asked for again.
-  const goToPage = (page: number): void => {
+  const goToPage = (page: number, control: HTMLButtonElement): void => {
     if (shown !== null) {
+      pendingFocus.current = control;
+      movedFocus.current = null;
       setQuery({ q: shown.q, page });
     }
   };
@@ -227,6 +276,7 @@ export function RecordGrid({
           Search records
         </label>
         <input
+          ref={searchInput}
           id={searchId}
           type="search"
           value={queryText}
@@ -252,7 +302,7 @@ export function RecordGrid({
         </p>
       </div>
       {failureView?.kind === 'connection' ? (
-        <ConnectionBanner detail={failureView.detail} onRetry={retry} busy={loading} />
+        <ConnectionBanner detail={failureView.detail} onRetry={retry} busy={loading} retryButtonRef={retryButton} />
       ) : null}
       {failureView?.kind === 'notice' ? <Notice tone="error" message={failureView.message} /> : null}
       <div className="table-scroll" ref={tableScroll}>
@@ -312,24 +362,26 @@ export function RecordGrid({
           : `Page ${String(response.page)} of ${String(pageCount)}, ${recordCountText(response.total)}`}
       </p>
       <button
+        ref={previousPageButton}
         type="button"
         className="button"
         disabled={response === null || loading || response.page <= 1}
-        onClick={() => {
+        onClick={(event) => {
           if (response !== null) {
-            goToPage(Math.min(response.page - 1, pageCount));
+            goToPage(Math.min(response.page - 1, pageCount), event.currentTarget);
           }
         }}
       >
         Previous page
       </button>
       <button
+        ref={nextPageButton}
         type="button"
         className="button"
         disabled={response === null || loading || response.page >= pageCount}
-        onClick={() => {
+        onClick={(event) => {
           if (response !== null) {
-            goToPage(response.page + 1);
+            goToPage(response.page + 1, event.currentTarget);
           }
         }}
       >
