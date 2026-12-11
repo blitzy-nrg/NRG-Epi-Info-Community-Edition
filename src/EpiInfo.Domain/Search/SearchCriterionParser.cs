@@ -180,10 +180,12 @@ public static class SearchCriterionParser
     /// <listheader><term>Field type</term><description>Outcome</description></listheader>
     /// <item><term><see cref="FieldType.Text"/>, <see cref="FieldType.LegalValues"/></term><description>Empty:
     /// <see cref="SearchOperator.IsNull"/>. A value containing <c>%</c>, <c>*</c> or <c>?</c>:
-    /// <see cref="SearchOperator.Like"/>, with <c>*</c> replaced by <c>%</c>, <c>'</c> removed and <c>?</c> kept,
-    /// failing with <see cref="ValidationMessages.CriteriaTooLong"/> when the pattern exceeds
-    /// <see cref="LikePatterns.MaxPatternLength"/>. Any other value: <see cref="SearchOperator.Equal"/> with the
-    /// trimmed value, so <c>&gt;=555</c> on a phone field is the text <c>&gt;=555</c>.</description></item>
+    /// <see cref="SearchOperator.Like"/>, with <c>*</c> replaced by <c>%</c>, <c>'</c> removed and <c>?</c> kept.
+    /// A pattern exceeding <see cref="LikePatterns.MaxPatternLength"/> fails with
+    /// <see cref="ValidationMessages.CriteriaTooLong"/>; otherwise a pattern holding U+0000 fails with
+    /// <see cref="ValidationMessages.CriteriaUnsupportedCharacter"/>. Any other value:
+    /// <see cref="SearchOperator.Equal"/> with the trimmed value, so <c>&gt;=555</c> on a phone field is the text
+    /// <c>&gt;=555</c>.</description></item>
     /// <item><term><see cref="FieldType.Multiline"/></term><description>Empty: <see cref="SearchOperator.IsNull"/>.
     /// Otherwise <see cref="SearchOperator.Prefix255Equal"/> with the trimmed value.</description></item>
     /// <item><term><see cref="FieldType.Number"/></term><description>An optional leading <c>&lt;=</c>,
@@ -278,9 +280,17 @@ public static class SearchCriterionParser
         }
 
         var pattern = value.Replace('*', '%').Replace("'", string.Empty, StringComparison.Ordinal);
-        return pattern.Length > LikePatterns.MaxPatternLength
-            ? CriterionParse.Failure(ValidationMessages.CriteriaTooLong)
-            : Success(SearchOperator.Like, pattern);
+        if (pattern.Length > LikePatterns.MaxPatternLength)
+        {
+            return CriterionParse.Failure(ValidationMessages.CriteriaTooLong);
+        }
+
+        if (LikePatterns.HasUnsupportedCharacter(pattern))
+        {
+            return CriterionParse.Failure(ValidationMessages.CriteriaUnsupportedCharacter);
+        }
+
+        return Success(SearchOperator.Like, pattern);
     }
 
     private static CriterionParse ParseNumber(string value)
@@ -389,6 +399,20 @@ public static class LikePatterns
     /// <returns>True when the list is not filtered.</returns>
     public static bool IsBlank([NotNullWhen(false)] string? q) => string.IsNullOrWhiteSpace(q);
 
+    /// <summary>Whether <paramref name="value"/> holds a character that cannot appear in a LIKE pattern.</summary>
+    /// <remarks>
+    /// SQL Server does not support U+0000 in a <c>LIKE</c> pattern under Windows collations.
+    /// See <see href="https://learn.microsoft.com/en-us/sql/t-sql/language-elements/like-transact-sql">LIKE (Transact-SQL)</see>.
+    /// </remarks>
+    /// <param name="value">The text to use in a LIKE pattern.</param>
+    /// <returns>True when <paramref name="value"/> contains U+0000.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="value"/> is null.</exception>
+    public static bool HasUnsupportedCharacter(string value)
+    {
+        ArgumentNullException.ThrowIfNull(value);
+        return value.Contains('\0');
+    }
+
     /// <summary>Builds the contains pattern for a non-blank <c>q</c>.</summary>
     /// <remarks>
     /// <para>
@@ -400,6 +424,10 @@ public static class LikePatterns
     /// <para>
     /// The query-parameter reader maps false to 400 <c>bad_request</c> under the key <c>q</c>. The record reader
     /// binds the pattern as <c>DbType.String</c> with size -1, so it is never truncated.
+    /// </para>
+    /// <para>
+    /// Only the length is checked here. Once it passes, both readers also reject a <paramref name="q"/> for which
+    /// <see cref="HasUnsupportedCharacter"/> is true, so a too-long value is always reported as too long.
     /// </para>
     /// </remarks>
     /// <param name="q">The <c>q</c> query value, as received; it is not trimmed.</param>

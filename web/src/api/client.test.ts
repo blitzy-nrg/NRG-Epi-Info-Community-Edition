@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
 import type { Mock } from 'vitest';
 import { ApiError, api, configureApi, createApi, isUncertainSave, resetApi } from './client';
 import type { Api, FetchLike, RequestOptions } from './client';
@@ -1208,5 +1208,176 @@ describe('the shared api', () => {
     resetApi();
     expect(api).toBe(shared);
     expect(Object.isFrozen(api)).toBe(true);
+  });
+});
+
+describe('Vite loopback proxy', () => {
+  type Host = string | boolean | undefined;
+  type Options = {
+    host?: Host;
+    port?: number;
+    middlewareMode?: boolean;
+    ws?: boolean;
+    hmr?: false | { port?: number; host?: string; server?: object };
+  };
+  type ProxyRequest = { socket: { remoteAddress?: string }; headers: { host?: string } };
+  type ProxyResponse = {
+    statusCode: number;
+    setHeader: (name: string, value: string) => void;
+    end: (body: string) => void;
+  };
+  type Middleware = (req: ProxyRequest, res: ProxyResponse, next: () => void) => void;
+  type Server = {
+    config: { server: Options; preview: Options };
+    middlewares: { use: (middleware: Middleware) => void };
+  };
+  type Hook = (server: Server) => void;
+  type Plugin = { name: string; configureServer?: Hook; configurePreviewServer?: Hook };
+  type ConfigModule = {
+    default: {
+      plugins: Plugin[];
+      server: Options & { proxy: Record<string, { target: string }> };
+      preview?: Options;
+    };
+  };
+  type Mode = 'server' | 'preview';
+
+  const loopbackHosts = ['127.0.0.1', '::1'];
+  const rejectedHosts = [undefined, false, true, 'localhost', '', '0.0.0.0', '::', '192.168.1.10', 'example.test'];
+  const listenerError = (option: string) =>
+    `Invalid ${option}: Vite listens on 127.0.0.1 or ::1 only because it forwards /api and /health to the loopback-only API.`;
+
+  let config: ConfigModule['default'];
+  beforeAll(async () => {
+    // In jsdom, Node's TextEncoder returns bytes from a different realm than
+    // Uint8Array. esbuild checks that the realms match when Vite is imported.
+    const originalTextEncoder = globalThis.TextEncoder;
+    globalThis.TextEncoder = class extends originalTextEncoder {
+      override encode(input?: string) {
+        return new Uint8Array(super.encode(input));
+      }
+    };
+    try {
+      ({ default: config } = await vi.importActual<ConfigModule>('../../vite.config.js'));
+    } finally {
+      globalThis.TextEncoder = originalTextEncoder;
+    }
+  });
+
+  function fakeServer(mode: Mode, options: Options = {}) {
+    const use = vi.fn<Server['middlewares']['use']>();
+    const resolvedOptions = { host: '127.0.0.1', ...options };
+    return { config: { server: {}, preview: {}, [mode]: resolvedOptions }, middlewares: { use } };
+  }
+
+  function configure(mode: Mode, server: Server) {
+    const [plugin] = config.plugins;
+    const hook = mode === 'server' ? plugin?.configureServer : plugin?.configurePreviewServer;
+    if (plugin?.name !== 'loopback-only-dev-server' || !hook) {
+      throw new Error('Expected the loopback guard as the first Vite plugin');
+    }
+    hook(server);
+  }
+
+  function request(mode: Mode, remoteAddress: string | undefined, host: string | undefined) {
+    const server = fakeServer(mode);
+    configure(mode, server);
+    const [[guard]] = server.middlewares.use.mock.calls;
+    const res = { statusCode: 200, setHeader: vi.fn(), end: vi.fn() };
+    const next = vi.fn();
+    guard({ socket: { remoteAddress }, headers: host === undefined ? {} : { host } }, res, next);
+    return { res, next };
+  }
+
+  it('defaults to IPv4 loopback and lets preview inherit the host', () => {
+    expect(config.server.host).toBe('127.0.0.1');
+    expect(config.preview?.host).toBeUndefined();
+  });
+
+  describe.each(['server', 'preview'] as const)('%s loopback guard', (mode) => {
+    it.each(rejectedHosts)('refuses bind host %j before registering middleware', (host) => {
+      const server = fakeServer(mode, { host });
+      expect(() => configure(mode, server)).toThrow(new Error(listenerError(`${mode}.host`)));
+      expect(server.middlewares.use).not.toHaveBeenCalled();
+    });
+
+    it.each(loopbackHosts)('installs the guard for bind host %j', (host) => {
+      const server = fakeServer(mode, { host });
+      configure(mode, server);
+      expect(server.middlewares.use).toHaveBeenCalledTimes(1);
+      expect(server.middlewares.use.mock.lastCall?.[0]).toBeTypeOf('function');
+    });
+
+    it.each([
+      ['192.168.1.20', 'localhost:5173'],
+      [undefined, 'localhost:5173'],
+      ['::ffff:192.168.1.20', 'localhost:5173'],
+      ['127.0.0.1', '192.168.1.10:5173'],
+      ['127.0.0.1', '0.0.0.0:5173'],
+      ['127.0.0.1', 'example.test'],
+      ['127.0.0.1', undefined],
+      ['127.0.0.1', 'localhost:'],
+      ['127.0.0.1', 'localhost:5173, example.test'],
+      ['127.0.0.1', 'localhost.'],
+      ['127.0.0.1', '127.0.0.2:5173'],
+      ['::1', '::1'],
+      ['::1', '[::]:5173'],
+    ])('denies peer %j with authority %j', (remoteAddress, host) => {
+      const { res, next } = request(mode, remoteAddress, host);
+      expect(res.statusCode).toBe(403);
+      expect(res.setHeader.mock.calls).toEqual([['Content-Type', 'text/plain; charset=utf-8']]);
+      expect(res.end.mock.calls).toEqual([['Forbidden: this server only accepts loopback requests.']]);
+      expect(next).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['127.0.0.1', 'localhost:5173'],
+      ['127.0.0.1', '127.0.0.1:5173'],
+      ['::1', '[::1]:5173'],
+      ['::ffff:127.0.0.1', 'LOCALHOST:5173'],
+      ['127.7.8.9', 'localhost'],
+      ['::ffff:127.7.8.9', '127.0.0.1'],
+      ['::1', '[::1]'],
+    ])('passes peer %j with authority %j without writing a response', (remoteAddress, host) => {
+      const { res, next } = request(mode, remoteAddress, host);
+      expect(next.mock.calls).toEqual([[]]);
+      expect(res.statusCode).toBe(200);
+      expect(res.setHeader).not.toHaveBeenCalled();
+      expect(res.end).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('dev HMR listener', () => {
+    it.each([
+      { port: 5173, hmr: { port: 5174 } },
+      { port: 5173, hmr: { port: 5174, host: '0.0.0.0' } },
+      { port: 5173, hmr: { port: 5174, host: 'localhost' } },
+      { middlewareMode: true },
+      { middlewareMode: true, port: 5173, hmr: { port: 5173 } },
+      { middlewareMode: true, hmr: { host: 'localhost' } },
+    ] satisfies Options[])('refuses standalone HMR without a numeric loopback host (%j)', (options) => {
+      const server = fakeServer('server', options);
+      expect(() => configure('server', server)).toThrow(new Error(listenerError('server.hmr.host')));
+      expect(server.middlewares.use).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ...loopbackHosts.map((host) => ({ port: 5173, hmr: { port: 5174, host } })),
+      ...loopbackHosts.map((host) => ({ middlewareMode: true, hmr: { host } })),
+      { port: 5173, hmr: { port: 5173 } },
+      { port: 5173, hmr: { port: 0 } },
+      { port: 5173, hmr: { port: 5174, server: {} } },
+      { middlewareMode: true, ws: false, hmr: false },
+    ] satisfies Options[])('allows local, shared, supplied or disabled HMR (%j)', (options) => {
+      const server = fakeServer('server', options);
+      configure('server', server);
+      expect(server.middlewares.use).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it('keeps the API and health proxies pointed at IPv4 loopback', () => {
+    const { proxy } = config.server;
+    expect(proxy['/api'].target).toBe('http://127.0.0.1:5000');
+    expect(proxy['^\\/health(?:[?#]|$)'].target).toBe('http://127.0.0.1:5000');
   });
 });

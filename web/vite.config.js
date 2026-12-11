@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { isIPv4 } from 'node:net';
 import path from 'node:path';
 import { defineConfig } from 'vitest/config';
 
@@ -60,10 +61,54 @@ function configurePreviewServer(server) {
   redactApiQueries(server);
 }
 
+const loopbackBindHosts = new Set(['127.0.0.1', '::1']);
+const loopbackAuthority = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]+)?$/i;
+
+function requireLoopbackBind(host, option) {
+  if (!loopbackBindHosts.has(host)) {
+    throw new Error(`Invalid ${option}: Vite listens on 127.0.0.1 or ::1 only because it forwards /api and /health to the loopback-only API.`);
+  }
+}
+
+function isLoopbackPeer(address = '') {
+  const ipv4 = address.replace(/^::ffff:/i, '');
+  return address === '::1' || (ipv4.startsWith('127.') && isIPv4(ipv4));
+}
+
+function requireLoopbackRequest(req, res, next) {
+  // Vite accepts IP-literal Host headers. Check the original authority before
+  // changeOrigin rewrites it to the trusted API host, and trust only the socket peer.
+  const host = req.headers.host;
+  if (isLoopbackPeer(req.socket.remoteAddress) && typeof host === 'string' && loopbackAuthority.test(host)) {
+    return next();
+  }
+  res.statusCode = 403;
+  res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+  res.end('Forbidden: this server only accepts loopback requests.');
+}
+
 // Build output stays at the default `dist/`, the directory the API serves
 // (Client:DistPath) and the container image copies.
 export default defineConfig({
   plugins: [{
+    name: 'loopback-only-dev-server',
+    configureServer(server) {
+      const { host, hmr, middlewareMode, port, ws } = server.config.server;
+      requireLoopbackBind(host, 'server.host');
+      // Without an HTTP server to share, Vite's standalone HMR listener uses
+      // hmr.host directly and defaults to all interfaces.
+      const standaloneHmr = ws !== false && !hmr?.server &&
+        (middlewareMode || (hmr?.port && hmr.port !== port));
+      if (standaloneHmr) {
+        requireLoopbackBind(hmr?.host, 'server.hmr.host');
+      }
+      server.middlewares.use(requireLoopbackRequest);
+    },
+    configurePreviewServer(server) {
+      requireLoopbackBind(server.config.preview.host, 'preview.host');
+      server.middlewares.use(requireLoopbackRequest);
+    },
+  }, {
     name: 'redact-api-proxy-queries',
     configureServer: redactApiQueries,
     configurePreviewServer,
@@ -76,6 +121,9 @@ export default defineConfig({
     jsxImportSource: 'react',
   },
   server: {
+    // A numeric address avoids OS hostname resolution at bind time.
+    // Vite preview inherits server.host unless preview.host is set.
+    host: '127.0.0.1',
     proxy: {
       [apiProxyPrefix]: {
         target: apiProxyTarget,

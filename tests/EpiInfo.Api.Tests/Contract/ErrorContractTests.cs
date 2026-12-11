@@ -340,13 +340,15 @@ public sealed class ErrorContractTests
     [InlineData('a', 3997, "_")]
     [InlineData('é', 3999, "")]
     [InlineData('中', 3999, "")]
-    public async Task The_fake_list_rejects_q_whose_escaped_pattern_exceeds_the_limit(char character, int length, string suffix)
+    [InlineData('\0', 1, "")]
+    public async Task The_fake_list_rejects_q_that_cannot_form_a_valid_like_pattern(char character, int length, string suffix)
     {
         var store = new FakeDataStore();
         var q = new string(character, length) + suffix;
 
-        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
             store.ListRecordsAsync(WithRecords, q, includeDeleted: false, page: 1, pageSize: 50, CancellationToken.None));
+        Assert.Equal("The list filter is not a valid LIKE pattern and must be rejected before the store is called.", exception.Message);
     }
 
     [Fact]
@@ -572,6 +574,25 @@ public sealed class ErrorContractTests
         var data = new TheoryData<string, string?, string, string>
         {
             { $"{RecordsPath(WithRecords)}?q={Uri.EscapeDataString(new string('%', 2000))}", null, "q", QueryParameters.QTooLongMessage },
+            { $"{RecordsPath(WithRecords)}?q={Uri.EscapeDataString("\0")}", null, "q", QueryParameters.QUnsupportedCharacterMessage },
+            {
+                $"{RecordsPath(WithRecords)}?q={Uri.EscapeDataString(new string('a', 3999) + '\0')}",
+                null,
+                "q",
+                QueryParameters.QTooLongMessage
+            },
+            {
+                $"{RecordsPath(WithRecords)}?q={Uri.EscapeDataString(new string('a', 3996) + "_\0")}",
+                null,
+                "q",
+                QueryParameters.QTooLongMessage
+            },
+            {
+                $"{RecordsPath(WithRecords)}?q={Uri.EscapeDataString(new string('a', 3997) + '\0')}",
+                null,
+                "q",
+                QueryParameters.QUnsupportedCharacterMessage
+            },
             { SearchPath(Typed), $$$"""{"criteria":[{"field":"{{{field}}}","value":[]}]}""", "criteria", RequestShape.CriteriaMessage },
             {
                 SearchPath(Typed),
@@ -601,6 +622,7 @@ public sealed class ErrorContractTests
 
         var problem = await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status400BadRequest, "bad_request");
         ProblemAssert.AssertErrors(problem, (key, [message]));
+        Assert.Empty(store.Calls);
         AssertNoWrite(store, before);
     }
 
@@ -859,6 +881,16 @@ public sealed class ErrorContractTests
                 $$$"""{"criteria":[{"field":"{{{text}}}","value":"a"},{"field":"{{{text.ToLowerInvariant()}}}","value":"b"}]}""",
                 text,
                 ValidationMessages.CriteriaDuplicate
+            },
+            {
+                $$$"""{"criteria":[{"field":"{{{text.ToLowerInvariant()}}}","value":"Sm*\u0000"}]}""",
+                text,
+                ValidationMessages.CriteriaUnsupportedCharacter
+            },
+            {
+                $$$"""{"criteria":[{"field":"{{{text.ToLowerInvariant()}}}","value":"{{{new string('a', 3999)}}}*\u0000"}]}""",
+                text,
+                ValidationMessages.CriteriaTooLong
             },
         };
 

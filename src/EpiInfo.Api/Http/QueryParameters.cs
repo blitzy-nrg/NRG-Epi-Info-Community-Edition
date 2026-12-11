@@ -81,6 +81,9 @@ public static class QueryParameters
     /// </summary>
     public const string QTooLongMessage = "The search text is too long.";
 
+    /// <summary>The <c>q</c> message for a value holding U+0000, which <c>LIKE</c> does not support.</summary>
+    public const string QUnsupportedCharacterMessage = "The search text contains an unsupported character.";
+
     /// <summary>The <c>q</c> message for the key given more than once.</summary>
     public const string QRepeatedMessage = "q must be given at most once.";
 
@@ -197,8 +200,9 @@ public static class QueryParameters
     /// <summary>Reads the query of <c>GET .../records</c>.</summary>
     /// <remarks>
     /// <c>page</c> may be any 32-bit integer of at least 1; a page past the end is valid input, and the store owns the
-    /// offset arithmetic. A blank <c>q</c> applies no filter. A non-blank <c>q</c> is rejected, never shortened, when
-    /// its escaped contains pattern would exceed <see cref="LikePatterns.MaxPatternLength"/>.
+    /// offset arithmetic. A blank <c>q</c> applies no filter. For a non-blank <c>q</c>, first reject an escaped
+    /// contains pattern exceeding <see cref="LikePatterns.MaxPatternLength"/>, then reject U+0000 in a pattern
+    /// that fits. Both errors use the key <c>q</c>.
     /// </remarks>
     /// <param name="query">The request's query collection.</param>
     /// <returns>The checked filter, flag and paging values, with defaults for absent keys.</returns>
@@ -325,6 +329,11 @@ public static class QueryParameters
         if (!LikePatterns.TryBuildContains(value, out _))
         {
             return QTooLongMessage;
+        }
+
+        if (LikePatterns.HasUnsupportedCharacter(value))
+        {
+            return QUnsupportedCharacterMessage;
         }
 
         q = value;

@@ -12,8 +12,9 @@ namespace EpiInfo.Domain.Validation;
 /// </summary>
 /// <remarks>
 /// <para>
-/// The client's <c>web/src/validation/messages.ts</c> carries the same texts byte for byte. For a date bound
-/// whose pattern needs the server's time zone, the client uses its <c>YYYY-MM-DD</c> text in the range message.
+/// The client's <c>web/src/validation/messages.ts</c> carries the texts of the checks it repeats byte for byte. For
+/// a date bound whose pattern needs the server's time zone, the client uses its <c>YYYY-MM-DD</c> text in the range
+/// message.
 /// Every format uses the invariant culture, whatever the current culture of the process.
 /// </para>
 /// <para>
@@ -98,6 +99,9 @@ public static class ValidationMessages
 
     /// <summary><c>invalid_criteria</c>: a <c>LIKE</c> pattern longer than SQL Server accepts.</summary>
     public const string CriteriaTooLong = "The search value is too long.";
+
+    /// <summary><c>invalid_criteria</c>: a <c>LIKE</c> pattern holding U+0000, which SQL Server does not support.</summary>
+    public const string CriteriaUnsupportedCharacter = "The search value contains an unsupported character.";
 
     /// <summary><c>invalid_criteria</c> under the key <c>criteria</c>: an empty criteria list.</summary>
     public const string CriteriaRequired = "Enter at least one search criterion.";

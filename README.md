@@ -177,6 +177,7 @@ Cleanup is best-effort: it normally soft-deletes the sample records, leaving `Re
 ### Development loop
 
 This is not part of the clean-checkout sequence. With `ConnectionStrings__EpiInfo` exported, run `dotnet run --project src/EpiInfo.Api/EpiInfo.Api.csproj` at the repository root and, in a second shell, `npm run dev` in `web/`. Vite serves on its default port (5173) and proxies `/api` and the exact `/health` path to `http://127.0.0.1:5000`; the client calls relative `/api/...` URLs and `/health`. After an API contract change, run `npm run api:generate` in `web/` to regenerate the committed `web/openapi/openapi.json` and `web/src/api/schema.d.ts`.
+The development and preview servers bind to `127.0.0.1` by default without changing Vite's default ports; only `--host 127.0.0.1` or `--host ::1` is accepted, and any other `--host`, `server.host` or `preview.host` value (including `localhost`) stops startup before listening; requests get HTTP 403 before proxying if the peer is not on loopback or the `Host` header does not name `localhost`, `127.0.0.1` or `[::1]`.
 
 In `web/`, `npm run lint` runs three stages in order and stops at the first failure:
 

@@ -591,8 +591,8 @@ public sealed class FakeDataStore : IDataStore
 
     /// <inheritdoc />
     /// <exception cref="InvalidOperationException">
-    /// The contains pattern for a nonblank <paramref name="q"/> would exceed
-    /// <see cref="LikePatterns.MaxPatternLength"/> UTF-16 code units after escaping and adding the surrounding <c>%</c>.
+    /// The escaped, wrapped pattern of a nonblank <paramref name="q"/> exceeds
+    /// <see cref="LikePatterns.MaxPatternLength"/> UTF-16 code units or, if it fits, holds U+0000.
     /// </exception>
     public Task<ListResponse> ListRecordsAsync(
         int viewId, string? q, bool includeDeleted, int page, int pageSize, CancellationToken ct) =>
@@ -609,10 +609,10 @@ public sealed class FakeDataStore : IDataStore
                 {
                     q = null;
                 }
-                else if (!LikePatterns.TryBuildContains(q, out _))
+                else if (!LikePatterns.TryBuildContains(q, out _) || LikePatterns.HasUnsupportedCharacter(q))
                 {
                     throw new InvalidOperationException(
-                        "The list filter exceeds the LIKE pattern limit and must be rejected before the store is called.");
+                        "The list filter is not a valid LIKE pattern and must be rejected before the store is called.");
                 }
 
                 var set = form.SetOf(includeDeleted);

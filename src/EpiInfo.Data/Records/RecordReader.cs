@@ -86,8 +86,8 @@ internal static class RecordReader
 
     private const string NoDataFields = "The form has no data fields to read.";
 
-    private const string PatternTooLong =
-        "The list filter exceeds the LIKE pattern limit and must be rejected before the store is called.";
+    private const string PatternRejected =
+        "The list filter is not a valid LIKE pattern and must be rejected before the store is called.";
 
     private static readonly IReadOnlyDictionary<string, object?> NoValues =
         new ReadOnlyDictionary<string, object?>(new Dictionary<string, object?>(StringComparer.Ordinal));
@@ -426,8 +426,8 @@ internal static class RecordReader
     /// <exception cref="ArgumentNullException"><paramref name="runner"/> or <paramref name="loaded"/> is null.</exception>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="page"/> or <paramref name="pageSize"/> is below 1.</exception>
     /// <exception cref="InvalidOperationException">
-    /// The pattern of <paramref name="q"/> exceeds the <c>LIKE</c> limit, which the API rejects before calling the
-    /// store; the runner is already inside a transaction; or a stored key, status or value does not fit its field.
+    /// The pattern of <paramref name="q"/> exceeds the <c>LIKE</c> limit or, if it fits, holds U+0000;
+    /// the runner is already inside a transaction; or a stored key, status or value does not fit its field.
     /// </exception>
     internal static async Task<ListResponse> ListAsync(
         SqlCommandRunner runner, LoadedForm loaded, string? q, bool includeDeleted, int page, int pageSize)
@@ -440,9 +440,9 @@ internal static class RecordReader
         string? pattern = null;
         if (!LikePatterns.IsBlank(q))
         {
-            if (!LikePatterns.TryBuildContains(q, out var contains))
+            if (!LikePatterns.TryBuildContains(q, out var contains) || LikePatterns.HasUnsupportedCharacter(q))
             {
-                throw new InvalidOperationException(PatternTooLong);
+                throw new InvalidOperationException(PatternRejected);
             }
 
             pattern = contains;

@@ -55,6 +55,25 @@ public sealed class SearchCriterionParserTests
         Assert.Equal(pattern, Assert.IsType<string>(criterion.Operand));
     }
 
+    public static TheoryData<FieldType, string> WildcardValuesContainingNul => new()
+    {
+        { FieldType.Text, "Sm*\0" },
+        { FieldType.LegalValues, "\0%" },
+        { FieldType.LegalValues, "a?\0" },
+        { FieldType.Text, "*\0" + new string('a', 3998) },
+    };
+
+    [Theory]
+    [MemberData(nameof(WildcardValuesContainingNul))]
+    public void LikePatternContainingNulIsRejected(FieldType type, string value) =>
+        Assert.Equal(ValidationMessages.CriteriaUnsupportedCharacter, Fail(type, value));
+
+    [Theory]
+    [InlineData(FieldType.Text)]
+    [InlineData(FieldType.LegalValues)]
+    public void LikePatternLengthTakesPrecedenceOverNul(FieldType type) =>
+        Assert.Equal(ValidationMessages.CriteriaTooLong, Fail(type, new string('a', 3999) + "*\0"));
+
     // Without %, * or ? the trimmed value is an exact equality operand: a quote is removed only from a LIKE
     // pattern, and _ and [ alone make no wildcard search.
     [Theory]
@@ -62,9 +81,11 @@ public sealed class SearchCriterionParserTests
     [InlineData(FieldType.Text, "O'Brien")]
     [InlineData(FieldType.Text, "Sm_th")]
     [InlineData(FieldType.Text, "[A]")]
+    [InlineData(FieldType.Text, "a\0b")]
     [InlineData(FieldType.LegalValues, "Smith")]
     [InlineData(FieldType.LegalValues, "O'Brien")]
     [InlineData(FieldType.LegalValues, "Sm_th")]
+    [InlineData(FieldType.LegalValues, "a\0b")]
     public void OtherTextOrLegalValueIsAnEqualityWithTheValueUnchanged(FieldType type, string value)
     {
         var criterion = Ok(type, value);
@@ -160,6 +181,7 @@ public sealed class SearchCriterionParserTests
     [InlineData("50%?")]
     [InlineData("O'Brien")]
     [InlineData(">=5")]
+    [InlineData("a*\0b")]
     public void MultilineValueIsAPrefixEqualityWithTheValueUnchanged(string value)
     {
         var criterion = Ok(FieldType.Multiline, value);
@@ -396,6 +418,7 @@ public sealed class SearchCriterionParserTests
         Assert.Equal("Enter a date as YYYY-MM-DD.", ValidationMessages.CriteriaDate);
         Assert.Equal("Enter true or false.", ValidationMessages.CriteriaBoolean);
         Assert.Equal("The search value is too long.", ValidationMessages.CriteriaTooLong);
+        Assert.Equal("The search value contains an unsupported character.", ValidationMessages.CriteriaUnsupportedCharacter);
         Assert.Equal("Unknown field.", ValidationMessages.UnknownField);
         Assert.Equal("The field type is not supported here.", ValidationMessages.UnsupportedFieldHere);
     }
@@ -415,6 +438,7 @@ public sealed class SearchCriterionParserTests
     [InlineData(FieldType.Option, "32768")]
     [InlineData(FieldType.Date, "01-15-2012")]
     [InlineData(FieldType.Checkbox, "yes-sentinel")]
+    [InlineData(FieldType.Text, "Sm*\0")]
     public void ParseValidatedThrowsForAValueThatDoesNotParse(FieldType type, string value)
     {
         var exception = Assert.Throws<InvalidOperationException>(
@@ -452,6 +476,19 @@ public sealed class SearchCriterionParserTests
     [InlineData("%")]
     public void NonBlankQFilters(string q) => Assert.False(LikePatterns.IsBlank(q));
 
+    [Theory]
+    [InlineData("\0", true)]
+    [InlineData("a\0b", true)]
+    [InlineData("", false)]
+    [InlineData("50%_[x]\\y", false)]
+    [InlineData("\u2400", false)]
+    public void UnsupportedLikeCharacterIsOnlyNul(string value, bool expected) =>
+        Assert.Equal(expected, LikePatterns.HasUnsupportedCharacter(value));
+
+    [Fact]
+    public void UnsupportedLikeCharacterCheckRejectsNull() =>
+        Assert.Throws<ArgumentNullException>("value", () => LikePatterns.HasUnsupportedCharacter(null!));
+
     // \, %, _ and [ are prefixed with \ for ESCAPE '\'; every other character, ] * ? and ' included, is kept as
     // typed, nothing is trimmed, and one % is added at each end.
     [Theory]
@@ -479,6 +516,16 @@ public sealed class SearchCriterionParserTests
         var pattern = BuildContains(new string('a', 3996) + "_");
 
         Assert.Equal("%" + new string('a', 3996) + @"\_%", pattern);
+        Assert.Equal(4000, pattern.Length);
+    }
+
+    [Fact]
+    public void ContainsPatternThatFitsKeepsNulForTheCallerToReject()
+    {
+        var letters = new string('a', 3995);
+        var pattern = BuildContains(letters + "_\0");
+
+        Assert.Equal("%" + letters + "\\_\0%", pattern);
         Assert.Equal(4000, pattern.Length);
     }
 
@@ -650,6 +697,16 @@ public sealed class SearchCriterionParserTests
         var outcome = ValidateCriteria(new SearchCriterion("lastname", "*" + new string('a', 4000)));
 
         AssertFailure(outcome, OutcomeCodes.InvalidCriteria, ("LastName", [ValidationMessages.CriteriaTooLong]));
+    }
+
+    [Theory]
+    [InlineData(3998, ValidationMessages.CriteriaUnsupportedCharacter)]
+    [InlineData(3999, ValidationMessages.CriteriaTooLong)]
+    public void LikePatternContainingNulIsInvalidUnderTheStoredName(int letters, string message)
+    {
+        var outcome = ValidateCriteria(new SearchCriterion("lastname", new string('a', letters) + "*\0"));
+
+        AssertFailure(outcome, OutcomeCodes.InvalidCriteria, ("LastName", [message]));
     }
 
     [Fact]
