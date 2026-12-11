@@ -362,6 +362,116 @@ public sealed class TransactionalSaveTests(IntegrationFixture fixture) : IDispos
     }
 
     [Fact]
+    public async Task CommitRejectedByFullQueueRollsBackWithKnownOutcomeAndNoAudit()
+    {
+        var ct = CancellationToken.None;
+        var tables = await ReadFormTablesAsync(ct);
+        var audit = new List<WriteAudit>();
+        using var saveCancellation = new CancellationTokenSource();
+        using var fillerCancellation = new CancellationTokenSource();
+        using var releaseWorkers = new ManualResetEventSlim();
+        using var workersOccupied = new CountdownEvent(SqlTransactionWorker.WorkerCount);
+        var laneFilled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task[] blockers = [];
+        Task[] fillers = [];
+        string? recordId = null;
+
+        var store = new SqlServerDataStore(new DataStoreOptions
+        {
+            ConnectionString = _connectionString,
+            AuditSink = audit.Add,
+            WriteObserver = step =>
+            {
+                if (!string.Equals(step.Table, tables.Pages[^1].Table, StringComparison.OrdinalIgnoreCase))
+                {
+                    return;
+                }
+
+                // Begin has finished. Fill the lane before the last insert and read-back let the save try to commit.
+                recordId = step.GlobalRecordId;
+                blockers = [.. Enumerable.Range(0, SqlTransactionWorker.WorkerCount).Select(_ =>
+                    SqlTransactionWorker.RunAsync(() =>
+                    {
+                        workersOccupied.Signal();
+                        if (!releaseWorkers.Wait(CommitWatchdog))
+                        {
+                            throw new TimeoutException("The test did not release the transaction worker.");
+                        }
+                    }, ct))];
+                if (!workersOccupied.Wait(CommitWatchdog))
+                {
+                    throw new TimeoutException("The test could not occupy the transaction workers.");
+                }
+
+                fillers = [.. Enumerable.Range(0, SqlTransactionWorker.QueueCapacity).Select(_ =>
+                    SqlTransactionWorker.RunAsync(static () =>
+                        throw new InvalidOperationException("A filler ran before it was cancelled."), fillerCancellation.Token))];
+                laneFilled.SetResult();
+            },
+        });
+        var (values, marker) = await MarkedValuesAsync(store, tables, bothPages: true);
+        var before = await ReadSnapshotAsync(tables, ct);
+        var save = store.CreateRecordAsync(tables.ViewId, values, saveCancellation.Token);
+        Exception? primaryFailure = null;
+        try
+        {
+            await Task.WhenAny(laneFilled.Task, save).WaitAsync(CommitWatchdog);
+            Assert.True(laneFilled.Task.IsCompletedSuccessfully, "The save ended before the ordinary lane was filled.");
+            using var queueWatchdog = new CancellationTokenSource(CommitWatchdog);
+            // With the workers occupied and the ordinary lane full, the save's next queue entry is its rollback.
+            while (SqlTransactionWorker.QueuedCount == SqlTransactionWorker.QueueCapacity && !save.IsCompleted)
+            {
+                await Task.Delay(10, queueWatchdog.Token);
+            }
+
+            Assert.Equal(SqlTransactionWorker.QueueCapacity + 1, SqlTransactionWorker.QueuedCount);
+            await fillerCancellation.CancelAsync();
+            Assert.All(fillers, filler => Assert.True(filler.IsCanceled));
+            Assert.Equal(1, SqlTransactionWorker.QueuedCount);
+            releaseWorkers.Set();
+
+            var failure = Assert.IsType<DataStoreUnavailableException>(
+                await Record.ExceptionAsync(() => save).WaitAsync(CommitWatchdog));
+            Assert.False(failure.OutcomeUnknown);
+            Assert.IsType<SqlTransactionQueueFullException>(failure.InnerException);
+            Assert.NotNull(recordId);
+            Assert.Empty(audit);
+
+            await using var connection = await _fixture.Database.OpenAsync(ct);
+            foreach (var table in tables.AllTables)
+            {
+                Assert.Equal(0, await connection.ExecuteScalarAsync<int>(new CommandDefinition(
+                    $"SELECT COUNT(*) FROM {Quote(table)} WHERE [GlobalRecordId] = @id", new { id = recordId })));
+            }
+        }
+        catch (Exception failure)
+        {
+            primaryFailure = failure;
+            throw;
+        }
+        finally
+        {
+            try
+            {
+                await fillerCancellation.CancelAsync();
+            }
+            finally
+            {
+                releaseWorkers.Set();
+            }
+
+            await saveCancellation.CancelAsync();
+            await Record.ExceptionAsync(() => save).WaitAsync(CommitWatchdog);
+            await Task.WhenAll(blockers).WaitAsync(CommitWatchdog);
+            if (recordId is not null)
+            {
+                // The helper only soft-deletes if the test's marked base row exists.
+                await SoftDeleteTestRecordAsync(tables, before, marker, recordId, primaryFailure);
+            }
+        }
+    }
+
+    [Fact]
     public async Task CancellationAfterCommitStartsReturnsAcknowledgedResult()
     {
         var ct = CancellationToken.None;
@@ -425,6 +535,75 @@ public sealed class TransactionalSaveTests(IntegrationFixture fixture) : IDispos
         {
             await SoftDeleteTestRecordAsync(tables, before, marker, record.GlobalRecordId, primaryFailure);
         }
+    }
+
+    [Fact]
+    public async Task RejectedSerializableBeginSendsNothingToSqlServer()
+    {
+        using var cancellation = new CancellationTokenSource();
+        await CreateSession().WithConnectionAsync(async runner =>
+        {
+            var connection = runner.Connection;
+            connection.StatisticsEnabled = true;
+            connection.ResetStatistics();
+
+            using var releaseWorkers = new ManualResetEventSlim();
+            var workersOccupied = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var workersRemaining = SqlTransactionWorker.WorkerCount;
+            var blockers = Enumerable.Range(0, workersRemaining).Select(_ => SqlTransactionWorker.RunAsync(() =>
+            {
+                if (Interlocked.Decrement(ref workersRemaining) == 0)
+                {
+                    workersOccupied.SetResult();
+                }
+
+                if (!releaseWorkers.Wait(CommitWatchdog))
+                {
+                    throw new TimeoutException("The test did not release the transaction worker.");
+                }
+            }, CancellationToken.None)).ToArray();
+
+            Task begin = Task.CompletedTask;
+            try
+            {
+                await workersOccupied.Task.WaitAsync(CommitWatchdog);
+                Assert.Equal(0, SqlTransactionWorker.QueuedCount);
+                var fillers = Enumerable.Range(0, SqlTransactionWorker.QueueCapacity).Select(_ =>
+                    SqlTransactionWorker.RunAsync(static () =>
+                        throw new InvalidOperationException("A filler ran before it was cancelled."), cancellation.Token)).ToArray();
+                Assert.Equal(SqlTransactionWorker.QueueCapacity, SqlTransactionWorker.QueuedCount);
+
+                var leasesBefore = SqlTransactionWorker.LiveTransactionCount;
+                var workRan = false;
+                begin = runner.InTransactionAsync(IsolationLevel.Serializable, _ =>
+                {
+                    workRan = true;
+                    return Task.FromResult(TransactionResult.Rollback(1));
+                });
+                var failure = Assert.IsType<DataStoreUnavailableException>(
+                    await Record.ExceptionAsync(() => begin).WaitAsync(CommitWatchdog));
+                Assert.False(failure.OutcomeUnknown);
+                Assert.IsType<SqlTransactionQueueFullException>(failure.InnerException);
+                Assert.Equal(DataStoreUnavailableException.DefaultMessage, failure.Message);
+                Assert.False(workRan);
+                Assert.Equal(leasesBefore, SqlTransactionWorker.LiveTransactionCount);
+
+                var statistics = connection.RetrieveStatistics();
+                var roundTrips = Assert.IsType<long>(statistics["ServerRoundtrips"]);
+                var buffersSent = Assert.IsType<long>(statistics["BuffersSent"]);
+                Assert.Equal((0L, 0L), (roundTrips, buffersSent));
+
+                cancellation.Cancel();
+                Assert.All(fillers, filler => Assert.True(filler.IsCanceled));
+            }
+            finally
+            {
+                cancellation.Cancel();
+                releaseWorkers.Set();
+                await Task.WhenAll(blockers).WaitAsync(CommitWatchdog);
+                await Record.ExceptionAsync(() => begin).WaitAsync(CommitWatchdog);
+            }
+        }, CancellationToken.None);
     }
 
     [Fact]

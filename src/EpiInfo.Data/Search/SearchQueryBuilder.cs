@@ -76,7 +76,8 @@ internal static class SearchQueryBuilder
     /// <summary>Builds the statements of one search; pure, with no I/O.</summary>
     /// <remarks>
     /// <para>
-    /// Statement 2 has this shape, with one predicate per criterion, combined with <c>AND</c> in criterion order:
+    /// Statement 2 combines one predicate per criterion with <c>AND</c> in <see cref="SchemaField.Index"/>
+    /// order so equivalent criteria lists share the same statement text:
     /// </para>
     /// <code>
     /// WITH s AS (
@@ -131,9 +132,7 @@ internal static class SearchQueryBuilder
             throw new InvalidOperationException("A search reached the store without criteria.");
         }
 
-        var parameters = new DbParameters();
-        var predicates = new List<string>(criteria.Count);
-        var criterionFields = new List<SchemaField>(criteria.Count);
+        var resolved = new List<(SchemaField Field, SearchCriterion Criterion)>(criteria.Count);
         var named = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         for (var i = 0; i < criteria.Count; i++)
@@ -151,6 +150,17 @@ internal static class SearchQueryBuilder
                 throw new InvalidOperationException("Two search criteria name the same field.");
             }
 
+            resolved.Add((field, criterion));
+        }
+
+        resolved.Sort(static (left, right) => left.Field.Index.CompareTo(right.Field.Index));
+
+        var parameters = new DbParameters();
+        var predicates = new List<string>(resolved.Count);
+        var criterionFields = new List<SchemaField>(resolved.Count);
+        for (var i = 0; i < resolved.Count; i++)
+        {
+            var (field, criterion) = resolved[i];
             var parsed = SearchCriterionParser.ParseValidated(field.FieldType, criterion.Value);
             var parameterName = OperandPrefix + i.ToString(CultureInfo.InvariantCulture);
             predicates.Add(Predicate(field, parsed, parameterName, parameters));

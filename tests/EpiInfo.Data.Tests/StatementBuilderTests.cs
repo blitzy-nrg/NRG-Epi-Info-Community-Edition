@@ -1270,7 +1270,7 @@ public sealed class StatementBuilderTests
     }
 
     [Fact]
-    public void Each_criterion_is_one_typed_predicate_combined_with_AND_in_list_order()
+    public void Each_criterion_is_one_typed_predicate_combined_with_AND_in_field_order()
     {
         var statement = SearchQueryBuilder.Build(Synth().Schema, OperatorCriteria(), includeDeleted: false);
         var query = Normalize(statement.QueryText);
@@ -1296,6 +1296,45 @@ public sealed class StatementBuilderTests
                 new DbParameterEntry("c3", "abc", DbType.String, -1),
             },
             statement.Parameters.Entries);
+    }
+
+    [Theory]
+    [InlineData(new[] { 4, 3, 2, 1, 0 })]
+    [InlineData(new[] { 2, 4, 0, 3, 1 })]
+    public void Equivalent_search_criteria_have_identical_statements_and_parameters(int[] order)
+    {
+        var schema = Synth().Schema;
+        var criteria = OperatorCriteria();
+        var original = SearchQueryBuilder.Build(schema, criteria, includeDeleted: false);
+        var reordered = SearchQueryBuilder.Build(schema, order.Select(index => criteria[index]).ToArray(), includeDeleted: false);
+
+        Assert.Equal(original.CountText, reordered.CountText);
+        Assert.Equal(original.QueryText, reordered.QueryText);
+        Assert.Equal(original.Parameters.Entries, reordered.Parameters.Entries);
+    }
+
+    [Theory]
+    [InlineData(null, "Unknown", typeof(ArgumentException), "A search criterion must not be null.")]
+    [InlineData("Unknown", "oRDER", typeof(InvalidOperationException), "A search criterion names no data field of the form.")]
+    [InlineData("oRDER", null, typeof(InvalidOperationException), "Two search criteria name the same field.")]
+    public void Search_rejects_the_first_invalid_field_in_request_order(
+        string? first, string? second, Type exceptionType, string message)
+    {
+        var schema = Synth().Schema;
+        SearchCriterion[] criteria = [new("Order", ">=5"), Criterion(first), Criterion(second)];
+
+        var error = Assert.Throws(exceptionType, () => SearchQueryBuilder.Build(schema, criteria, includeDeleted: false));
+        if (error is ArgumentException argument)
+        {
+            Assert.Equal("criteria", argument.ParamName);
+            Assert.StartsWith(message, argument.Message, StringComparison.Ordinal);
+        }
+        else
+        {
+            Assert.Equal(message, error.Message);
+        }
+
+        static SearchCriterion Criterion(string? field) => field is null ? null! : new SearchCriterion(field, "=5");
     }
 
     [Fact]

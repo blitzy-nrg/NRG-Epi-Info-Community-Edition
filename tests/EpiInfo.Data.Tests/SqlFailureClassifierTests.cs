@@ -1,6 +1,8 @@
+using System.Data;
 using System.Data.Common;
 using System.Diagnostics;
 using System.Globalization;
+using Dapper;
 using EpiInfo.Data.Sql;
 using EpiInfo.Domain.Exceptions;
 using Microsoft.Data.SqlClient;
@@ -13,7 +15,7 @@ namespace EpiInfo.Data.Tests;
 /// <see cref="DataStoreUnavailableException"/> (503) and which propagate unchanged (500). They cover the error
 /// numbers and classes, a refused connection on a closed loopback port and its error facts, a missing connection
 /// string, an open-time configuration error and entry cancellation. They also cover the session's connection policy,
-/// pool admission and transaction workers.
+/// pool admission and transaction workers, and verify that runner statements do not enter Dapper's per-statement cache.
 /// </summary>
 /// <remarks>
 /// No test reads, asserts on or prints the text of a provider exception, which can quote statement text,
@@ -312,7 +314,7 @@ public sealed class SqlFailureClassifierTests
             Assert.Equal(cancellation.Token, failure.CancellationToken);
             Assert.False(next.IsCompleted);
 
-            // Only one worker is free to take the next two items, so it must skip the cancelled item first.
+            // The cancelled item has been removed, so the released worker can take the next operation.
             release.Release();
             permitsGranted = 1;
             Assert.Equal(workerCount, await next.WaitAsync(Watchdog));
@@ -323,6 +325,198 @@ public sealed class SqlFailureClassifierTests
             release.Release(workerCount - permitsGranted);
             await Task.WhenAll(blockers).WaitAsync(Watchdog);
         }
+    }
+
+    [Fact]
+    public async Task Cancelling_queued_transaction_operations_immediately_frees_their_slots()
+    {
+        const int pendingCount = 8;
+        var workerCount = SqlTransactionWorker.WorkerCount;
+        using var release = new SemaphoreSlim(0, workerCount);
+        using var cancellation = new CancellationTokenSource();
+        var allStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var blockers = OccupyTransactionWorkers(release, allStarted);
+        var runs = 0;
+        var permitsGranted = 0;
+        try
+        {
+            await allStarted.Task.WaitAsync(Watchdog);
+            var priorCount = SqlTransactionWorker.QueuedCount;
+            var queued = Enumerable.Range(0, pendingCount).Select(_ =>
+                SqlTransactionWorker.RunAsync(() => Interlocked.Increment(ref runs), cancellation.Token)).ToArray();
+            Assert.Equal(priorCount + pendingCount, SqlTransactionWorker.QueuedCount);
+
+            cancellation.Cancel();
+            Assert.Equal(priorCount, SqlTransactionWorker.QueuedCount);
+            foreach (var item in queued)
+            {
+                var failure = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => item.WaitAsync(Watchdog));
+                Assert.Equal(cancellation.Token, failure.CancellationToken);
+            }
+
+            var next = SqlTransactionWorker.RunAsync(() => Volatile.Read(ref runs), CancellationToken.None);
+            Assert.False(next.IsCompleted);
+            release.Release();
+            permitsGranted = 1;
+            Assert.Equal(0, await next.WaitAsync(Watchdog));
+        }
+        finally
+        {
+            cancellation.Cancel();
+            release.Release(workerCount - permitsGranted);
+            await Task.WhenAll(blockers).WaitAsync(Watchdog);
+        }
+
+        Assert.Equal(0, Volatile.Read(ref runs));
+    }
+
+    [Fact]
+    public async Task A_full_transaction_queue_rejects_ordinary_work_but_services_cleanup_first()
+    {
+        var workerCount = SqlTransactionWorker.WorkerCount;
+        using var release = new SemaphoreSlim(0, workerCount);
+        using var releaseCleanup = new ManualResetEventSlim();
+        using var cancellation = new CancellationTokenSource();
+        var allStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cleanupStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var lease = SqlTransactionWorker.AcquireTransactionLease();
+        var blockers = OccupyTransactionWorkers(release, allStarted);
+        Task[] fillers = [];
+        Task cleanup = Task.CompletedTask;
+        var permitsGranted = 0;
+        var fillerRuns = 0;
+        var rejectedRuns = 0;
+        try
+        {
+            await allStarted.Task.WaitAsync(Watchdog);
+            Assert.Equal(0, SqlTransactionWorker.QueuedCount);
+            fillers = [.. Enumerable.Range(0, SqlTransactionWorker.QueueCapacity).Select(_ =>
+                SqlTransactionWorker.RunAsync(() => Interlocked.Increment(ref fillerRuns), cancellation.Token))];
+            Assert.Equal(SqlTransactionWorker.QueueCapacity, SqlTransactionWorker.QueuedCount);
+
+            Task[] rejected =
+            [
+                SqlTransactionWorker.RunAsync(() => Interlocked.Increment(ref rejectedRuns), cancellation.Token),
+                SqlTransactionWorker.RunAsync(() => { Interlocked.Increment(ref rejectedRuns); }, cancellation.Token),
+            ];
+            foreach (var task in rejected)
+            {
+                var failure = await CaptureAsync<DataStoreUnavailableException>(() => task.WaitAsync(Watchdog));
+                Assert.False(failure.OutcomeUnknown);
+                Assert.IsType<SqlTransactionQueueFullException>(failure.InnerException);
+                Assert.Equal(DataStoreUnavailableException.DefaultMessage, failure.Message);
+            }
+
+            cleanup = lease.RunCleanupAsync(() =>
+            {
+                cleanupStarted.SetResult();
+                WaitForRelease(releaseCleanup);
+            });
+            Assert.Equal(SqlTransactionWorker.QueueCapacity + 1, SqlTransactionWorker.QueuedCount);
+            release.Release();
+            permitsGranted = 1;
+            await cleanupStarted.Task.WaitAsync(Watchdog);
+            Assert.Equal(SqlTransactionWorker.QueueCapacity, SqlTransactionWorker.QueuedCount);
+            Assert.Equal(0, Volatile.Read(ref fillerRuns));
+
+            cancellation.Cancel();
+            Assert.All(fillers, filler => Assert.True(filler.IsCanceled));
+            Assert.Equal(0, SqlTransactionWorker.QueuedCount);
+            var admitted = SqlTransactionWorker.RunAsync(() => 42, CancellationToken.None);
+            Assert.Equal(1, SqlTransactionWorker.QueuedCount);
+            Assert.False(admitted.IsCompleted);
+            releaseCleanup.Set();
+            Assert.Equal(42, await admitted.WaitAsync(Watchdog));
+        }
+        finally
+        {
+            cancellation.Cancel();
+            releaseCleanup.Set();
+            release.Release(workerCount - permitsGranted);
+            await Task.WhenAll(blockers.Append(cleanup)).WaitAsync(Watchdog);
+        }
+
+        Assert.Equal(0, Volatile.Read(ref rejectedRuns));
+        Assert.Equal(0, Volatile.Read(ref fillerRuns));
+    }
+
+    [Fact]
+    public async Task Live_transaction_leases_bound_cleanup_and_each_returns_one_slot()
+    {
+        var priorCount = SqlTransactionWorker.LiveTransactionCount;
+        var leases = new List<SqlTransactionWorker.TransactionLease>(SqlTransactionWorker.TransactionCapacity);
+        try
+        {
+            for (var i = 0; i < SqlTransactionWorker.TransactionCapacity; i++)
+            {
+                leases.Add(SqlTransactionWorker.AcquireTransactionLease());
+            }
+
+            Assert.Equal(SqlTransactionWorker.TransactionCapacity, SqlTransactionWorker.LiveTransactionCount);
+            var failure = Assert.Throws<DataStoreUnavailableException>(() =>
+            {
+                using var unexpected = SqlTransactionWorker.AcquireTransactionLease();
+            });
+            Assert.False(failure.OutcomeUnknown);
+            Assert.IsType<SqlTransactionQueueFullException>(failure.InnerException);
+            Assert.Equal(DataStoreUnavailableException.DefaultMessage, failure.Message);
+
+            var workerCount = SqlTransactionWorker.WorkerCount;
+            using var release = new SemaphoreSlim(0, workerCount);
+            using var cancellation = new CancellationTokenSource();
+            var allStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var blockers = OccupyTransactionWorkers(release, allStarted);
+            var cleanup = new List<Task>(leases.Count);
+            var cleanupRuns = 0;
+            void CountCleanup() => Interlocked.Increment(ref cleanupRuns);
+
+            try
+            {
+                await allStarted.Task.WaitAsync(Watchdog);
+                var fillers = Enumerable.Range(0, SqlTransactionWorker.QueueCapacity).Select(_ =>
+                    SqlTransactionWorker.RunAsync(static () =>
+                        throw new InvalidOperationException("A filler ran before it was cancelled."), cancellation.Token)).ToArray();
+                Assert.Equal(SqlTransactionWorker.QueueCapacity, SqlTransactionWorker.QueuedCount);
+
+                foreach (var lease in leases)
+                {
+                    cleanup.Add(lease.RunCleanupAsync(CountCleanup));
+                }
+
+                Assert.Throws<InvalidOperationException>(() => { _ = leases[0].RunCleanupAsync(CountCleanup); });
+                Assert.Equal(SqlTransactionWorker.QueueCapacity + SqlTransactionWorker.TransactionCapacity,
+                    SqlTransactionWorker.QueuedCount);
+                leases[0].Dispose();
+                leases[0].Dispose();
+                Assert.Equal(SqlTransactionWorker.TransactionCapacity, SqlTransactionWorker.LiveTransactionCount);
+
+                cancellation.Cancel();
+                Assert.All(fillers, filler => Assert.True(filler.IsCanceled));
+            }
+            finally
+            {
+                cancellation.Cancel();
+                release.Release(workerCount);
+                await Task.WhenAll(blockers.Concat(cleanup)).WaitAsync(Watchdog);
+            }
+
+            Assert.Equal(SqlTransactionWorker.TransactionCapacity, cleanupRuns);
+            Assert.Equal(SqlTransactionWorker.TransactionCapacity - 1, SqlTransactionWorker.LiveTransactionCount);
+            leases.Add(SqlTransactionWorker.AcquireTransactionLease());
+            Assert.Throws<DataStoreUnavailableException>(() =>
+            {
+                using var unexpected = SqlTransactionWorker.AcquireTransactionLease();
+            });
+        }
+        finally
+        {
+            foreach (var lease in leases)
+            {
+                lease.Dispose();
+            }
+        }
+
+        Assert.Equal(priorCount, SqlTransactionWorker.LiveTransactionCount);
     }
 
     [Fact]
@@ -361,6 +555,47 @@ public sealed class SqlFailureClassifierTests
             SqlTransactionWorker.RunAsync(() => throw failure, CancellationToken.None).WaitAsync(Watchdog));
 
         Assert.Same(failure, thrown);
+    }
+
+    [Theory]
+    [InlineData(nameof(SqlCommandRunner.QueryRowsAsync))]
+    [InlineData(nameof(SqlCommandRunner.QueryRowSetsAsync))]
+    [InlineData(nameof(SqlCommandRunner.QueryAsync))]
+    [InlineData(nameof(SqlCommandRunner.QuerySingleOrDefaultAsync))]
+    [InlineData(nameof(SqlCommandRunner.ExecuteScalarAsync))]
+    [InlineData(nameof(SqlCommandRunner.ExecuteAsync))]
+    public async Task Parameterized_statements_do_not_enter_the_cache(string method)
+    {
+        var settings = new DbConnectionStringBuilder
+        {
+            ["Data Source"] = ClosedLoopbackDataSource,
+            ["Initial Catalog"] = "EpiRehearsal",
+            ["User ID"] = "probe",
+            ["Connect Timeout"] = 1,
+            ["Connect Retry Count"] = 0,
+            ["Encrypt"] = true,
+            ["TrustServerCertificate"] = true,
+            ["Pooling"] = false,
+        };
+        await using var connection = new SqlConnection(settings.ConnectionString);
+        var runner = new SqlCommandRunner(connection, transaction: null, new DataStoreOptions(), CancellationToken.None);
+        var sql = $"SELECT @value /* {Guid.NewGuid():N} */";
+        var parameters = new DbParameters().Add("value", 1, DbType.Int32);
+
+        // Dapper looks up the parameter reader before opening the connection, so no SQL Server is needed.
+        var error = await Record.ExceptionAsync(() => method switch
+        {
+            nameof(SqlCommandRunner.QueryRowsAsync) => runner.QueryRowsAsync(sql, parameters),
+            nameof(SqlCommandRunner.QueryRowSetsAsync) => runner.QueryRowSetsAsync(sql, parameters),
+            nameof(SqlCommandRunner.QueryAsync) => runner.QueryAsync<int>(sql, parameters),
+            nameof(SqlCommandRunner.QuerySingleOrDefaultAsync) => runner.QuerySingleOrDefaultAsync<int>(sql, parameters),
+            nameof(SqlCommandRunner.ExecuteScalarAsync) => runner.ExecuteScalarAsync<int>(sql, parameters),
+            nameof(SqlCommandRunner.ExecuteAsync) => runner.ExecuteAsync(sql, parameters),
+            _ => throw new ArgumentOutOfRangeException(nameof(method)),
+        });
+
+        Assert.IsType<SqlException>(error);
+        Assert.Empty(SqlMapper.GetCachedSQL().Where(entry => entry.Item2 == sql).Select(entry => entry.Item2));
     }
 
     [Theory]
@@ -651,6 +886,24 @@ public sealed class SqlFailureClassifierTests
     {
         using var connection = new SqlConnection(SqlSession.NormalizeConnectionString(connectionString, commandTimeout));
         return ConnectionAdmission.ForConnection(connection);
+    }
+
+    private static Task[] OccupyTransactionWorkers(SemaphoreSlim release, TaskCompletionSource allStarted)
+    {
+        var workerCount = SqlTransactionWorker.WorkerCount;
+        var remaining = workerCount;
+        return [.. Enumerable.Range(0, workerCount).Select(_ => SqlTransactionWorker.RunAsync(() =>
+        {
+            if (Interlocked.Decrement(ref remaining) == 0)
+            {
+                allStarted.SetResult();
+            }
+
+            if (!release.Wait(Watchdog))
+            {
+                throw new TimeoutException("The test did not release the transaction worker.");
+            }
+        }, CancellationToken.None))];
     }
 
     private static void WaitForRelease(ManualResetEventSlim release)

@@ -19,8 +19,8 @@ namespace EpiInfo.Data.Sql;
 /// Every reader and writer runs its SQL through the <see cref="SqlCommandRunner"/> this class hands out:
 /// none opens a connection, begins a transaction or catches a provider exception itself. Each call gets
 /// its own <see cref="SqlConnection"/>, disposed when the call ends. The session caches the successfully
-/// normalized connection settings and their admission gate. After an attempt to begin a transaction at a non-default
-/// isolation level, the runner restores Read Committed before reuse. If the reset fails while the connection
+/// normalized connection settings and their admission gate. After the provider attempts to begin a transaction at a
+/// non-default isolation level, the runner restores Read Committed before reuse. If the reset fails while the connection
 /// is open, the runner attempts to clear its pool so the connection is discarded on close.
 /// </para>
 /// <para>
@@ -441,12 +441,20 @@ internal sealed class ConnectionAdmission
 /// before returning, retaining only the first.
 /// </para>
 /// <para>
+/// No command adds entries to Dapper's per-statement cache: search criteria and supplied write columns
+/// vary by request, so retaining statement text would let the cache grow without bound. The reader for
+/// this runner's explicit <see cref="DynamicParameters"/> only forwards parameter binding. Dapper still
+/// caches generated row deserializers separately by result type and column shape.
+/// </para>
+/// <para>
 /// No method reads, logs or copies the provider's error text: failures propagate to
 /// <see cref="SqlSession"/>, which classifies them.
 /// </para>
 /// </remarks>
 internal sealed class SqlCommandRunner
 {
+    private const CommandFlags StatementFlags = CommandFlags.Buffered | CommandFlags.NoCache;
+
     private const string RestoreDefaultIsolation = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED";
 
     private readonly DataStoreOptions _options;
@@ -647,23 +655,24 @@ internal sealed class SqlCommandRunner
     /// Callers choose the level: <see cref="IsolationLevel.ReadCommitted"/> for writes, which serialise
     /// on their per-form application lock, and <see cref="IsolationLevel.Serializable"/> for reads that
     /// span the base table and its page tables, so counts, positions and values come from one committed
-    /// state. The synchronous provider lifecycle operations run on dedicated workers. A token cancelled before
-    /// begin starts prevents the transaction from starting; once a provider operation starts, it is awaited.
+    /// state. The synchronous provider lifecycle operations run on dedicated workers. A begin cancelled or
+    /// rejected before it starts sends nothing. Once a provider operation starts, it is awaited.
     /// </para>
     /// <list type="bullet">
     /// <item><description>When the work throws, the transaction is rolled back and the work's exception
     /// propagates unchanged; <see cref="SqlSession"/> classifies it.</description></item>
     /// <item><description>A <see cref="TransactionResult{T}.Rollback"/> result is rolled back. After
     /// cleanup, cancellation takes precedence over returning its value.</description></item>
-    /// <item><description>A <see cref="TransactionResult{T}.Commit"/> result is rolled back if the token
-    /// cancels before a worker starts the commit, including while it is queued, and
-    /// <see cref="OperationCanceledException"/> is thrown. Once started, commit is non-cancellable: success
-    /// returns the value even if cancellation arrived in the meantime. A commit that throws leaves the outcome
-    /// unknown, because the server may have applied it, and becomes a <see cref="DataStoreUnavailableException"/>
-    /// with <see cref="DataStoreUnavailableException.OutcomeUnknown"/> set.</description></item>
+    /// <item><description>A <see cref="TransactionResult{T}.Commit"/> result is rolled back if the commit
+    /// is cancelled before it starts or rejected because the queue is full. Cancellation throws
+    /// <see cref="OperationCanceledException"/>; rejection throws <see cref="DataStoreUnavailableException"/>
+    /// with a known outcome because the commit was not sent. Once started, commit is non-cancellable:
+    /// success returns the value even if cancellation arrived in the meantime. An exception from a started
+    /// commit becomes a <see cref="DataStoreUnavailableException"/> with
+    /// <see cref="DataStoreUnavailableException.OutcomeUnknown"/> set, because the server may have applied it.</description></item>
     /// </list>
     /// <para>
-    /// After a non-default begin attempt, even one that throws, the runner tries to reset the open connection
+    /// If a non-default begin runs, even if it throws, the runner tries to reset the open connection
     /// to Read Committed. If the reset fails and the connection is still open, the runner tries to clear its
     /// pool so that it is discarded on close. Rollback and cleanup do not observe cancellation. Any failures
     /// in them are suppressed so they cannot replace the primary failure or a confirmed commit; only their
@@ -677,6 +686,9 @@ internal sealed class SqlCommandRunner
     /// <returns>The value of the work's result.</returns>
     /// <exception cref="InvalidOperationException">This runner is already inside a transaction.</exception>
     /// <exception cref="OperationCanceledException">The call's token was cancelled.</exception>
+    /// <exception cref="DataStoreUnavailableException">
+    /// No transaction lease was available, the begin or commit queue was full, or a started commit failed.
+    /// </exception>
     internal async Task<T> InTransactionAsync<T>(
         IsolationLevel level,
         Func<SqlCommandRunner, Task<TransactionResult<T>>> work)
@@ -689,19 +701,25 @@ internal sealed class SqlCommandRunner
         }
 
         Token.ThrowIfCancellationRequested();
+        using var lease = SqlTransactionWorker.AcquireTransactionLease();
 
         SqlTransaction? transaction = null;
+        var beginStarted = false;
         TransactionResult<T> result;
         try
         {
-            transaction = await SqlTransactionWorker.RunAsync(() => Connection.BeginTransaction(level), Token);
+            transaction = await SqlTransactionWorker.RunAsync(() =>
+            {
+                beginStarted = true;
+                return Connection.BeginTransaction(level);
+            }, Token);
             try
             {
                 result = await work(new SqlCommandRunner(Connection, transaction, _options, Token));
             }
             catch
             {
-                await RollbackQuietlyAsync(transaction);
+                await RollbackQuietlyAsync(transaction, lease);
                 throw;
             }
 
@@ -715,8 +733,13 @@ internal sealed class SqlCommandRunner
                 }
                 catch (Exception) when (commit.IsCanceled)
                 {
-                    await RollbackQuietlyAsync(transaction);
+                    await RollbackQuietlyAsync(transaction, lease);
                     throw new OperationCanceledException(Token);
+                }
+                catch (DataStoreUnavailableException ex) when (ex.InnerException is SqlTransactionQueueFullException)
+                {
+                    await RollbackQuietlyAsync(transaction, lease);
+                    throw;
                 }
                 catch (Exception ex)
                 {
@@ -726,16 +749,16 @@ internal sealed class SqlCommandRunner
                 return result.Value;
             }
 
-            await RollbackQuietlyAsync(transaction);
+            await RollbackQuietlyAsync(transaction, lease);
         }
         finally
         {
             if (transaction is not null)
             {
-                await DisposeQuietlyAsync(transaction);
+                await DisposeQuietlyAsync(transaction, lease);
             }
 
-            if (level != IsolationLevel.ReadCommitted)
+            if (beginStarted && level != IsolationLevel.ReadCommitted)
             {
                 await RestoreDefaultIsolationQuietlyAsync();
             }
@@ -745,8 +768,8 @@ internal sealed class SqlCommandRunner
         return result.Value;
     }
 
-    // The single builder of every command: the configured timeout, this runner's transaction and token,
-    // buffered results.
+    // Store statements keep the configured timeout, this runner's transaction and token, and buffered
+    // results without adding entries to Dapper's per-statement cache.
     private CommandDefinition Command(string sql, DbParameters? parameters)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sql);
@@ -757,11 +780,11 @@ internal sealed class SqlCommandRunner
             Transaction,
             _options.CommandTimeoutSeconds,
             CommandType.Text,
-            CommandFlags.Buffered,
+            StatementFlags,
             Token);
     }
 
-    private async Task RollbackQuietlyAsync(SqlTransaction transaction)
+    private async Task RollbackQuietlyAsync(SqlTransaction transaction, SqlTransactionWorker.TransactionLease lease)
     {
         // A transaction the server has already ended (a deadlock victim, or a fatal error that closed the
         // connection) reports no connection; rolling it back would only throw.
@@ -772,7 +795,7 @@ internal sealed class SqlCommandRunner
 
         try
         {
-            await SqlTransactionWorker.RunAsync(transaction.Rollback, CancellationToken.None);
+            await lease.RunCleanupAsync(transaction.Rollback);
         }
         catch (Exception ex)
         {
@@ -780,11 +803,11 @@ internal sealed class SqlCommandRunner
         }
     }
 
-    private async Task DisposeQuietlyAsync(SqlTransaction transaction)
+    private async Task DisposeQuietlyAsync(SqlTransaction transaction, SqlTransactionWorker.TransactionLease lease)
     {
         try
         {
-            await SqlTransactionWorker.RunAsync(transaction.Dispose, CancellationToken.None);
+            await lease.RunCleanupAsync(transaction.Dispose);
         }
         catch (Exception ex)
         {
@@ -813,7 +836,7 @@ internal sealed class SqlCommandRunner
                 transaction: null,
                 _options.CommandTimeoutSeconds,
                 CommandType.Text,
-                CommandFlags.Buffered,
+                StatementFlags,
                 CancellationToken.None));
         }
         catch (Exception ex)
@@ -891,23 +914,67 @@ internal static class TransactionResult
     internal static TransactionResult<T> Rollback<T>(T value) => TransactionResult<T>.Rollback(value);
 }
 
+/// <summary>Indicates that a transaction lifecycle operation was rejected before it ran.</summary>
+internal sealed class SqlTransactionQueueFullException() : Exception("The SQL transaction work queue is full.");
+
 /// <summary>Runs SqlClient's synchronous transaction lifecycle operations off request threads.</summary>
 /// <remarks>
 /// SqlClient 5.2.3 inherits the ADO.NET async wrappers for these operations, which call the synchronous
 /// methods. The process-wide worker count scales with available CPUs, with at least four workers so even
 /// small hosts can make progress during I/O waits, and at most sixteen to cap dedicated threads on large hosts.
-/// Cancellation only affects items waiting to start. A worker claims an item and disposes its cancellation
-/// registration before invoking the provider; any exception then faults the task, even a cancellation exception.
+/// Workers serve the cleanup FIFO before the bounded ordinary FIFO. Cancellation removes waiting items;
+/// a worker that claims an item disposes its registration before invoking the provider. Any exception from
+/// a started operation faults the task, even a cancellation exception. Continuations do not run inline on workers.
 /// </remarks>
 internal static class SqlTransactionWorker
 {
     /// <summary>The maximum number of transaction lifecycle operations executing at once.</summary>
     internal static int WorkerCount { get; } = Math.Clamp(Environment.ProcessorCount, 4, 16);
 
-    private static readonly BlockingCollection<IWorkItem> Queue = new();
+    /// <summary>The maximum number of ordinary operations waiting to start.</summary>
+    /// <remarks>
+    /// Each admitted session waits for at most one lifecycle operation at a time, so this exceeds the work a
+    /// default SqlClient pool (Max Pool Size 100) can queue. Unpooled sessions bypass pool admission, and
+    /// sessions from multiple pools do not share a pool gate.
+    /// </remarks>
+    internal const int QueueCapacity = 1_024;
 
-    /// <summary>The number of items still in the queue, including cancelled items not yet dequeued.</summary>
-    internal static int QueuedCount => Queue.Count;
+    /// <summary>The maximum number of live transactions across the process.</summary>
+    /// <remarks>
+    /// Each transaction holds one lease from before begin is queued until disposal and isolation cleanup finish.
+    /// Each lease can queue at most one cleanup operation at a time, so the cleanup lane is bounded by this limit
+    /// and total waiting work is bounded by <see cref="QueueCapacity"/> plus <see cref="TransactionCapacity"/>.
+    /// </remarks>
+    internal const int TransactionCapacity = 1_024;
+
+    private static readonly object Gate = new();
+    private static readonly LinkedList<IWorkItem> OrdinaryQueue = new();
+    private static readonly LinkedList<IWorkItem> CleanupQueue = new();
+    private static int _liveTransactionCount;
+
+    /// <summary>The number of transaction leases currently holding a slot.</summary>
+    internal static int LiveTransactionCount
+    {
+        get
+        {
+            lock (Gate)
+            {
+                return _liveTransactionCount;
+            }
+        }
+    }
+
+    /// <summary>The number of operations waiting to start in both lanes, excluding cancelled items.</summary>
+    internal static int QueuedCount
+    {
+        get
+        {
+            lock (Gate)
+            {
+                return OrdinaryQueue.Count + CleanupQueue.Count;
+            }
+        }
+    }
 
     static SqlTransactionWorker()
     {
@@ -924,9 +991,9 @@ internal static class SqlTransactionWorker
         }
     }
 
-    /// <summary>Queues a synchronous operation and returns its result or failure.</summary>
+    /// <summary>Queues a synchronous operation, or returns an availability failure if the ordinary lane is full.</summary>
     /// <param name="operation">The operation to run on a dedicated worker.</param>
-    /// <param name="ct">Cancels only while the operation is waiting to start.</param>
+    /// <param name="ct">Cancels only before the operation has started.</param>
     internal static Task<T> RunAsync<T>(Func<T> operation, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(operation);
@@ -935,9 +1002,7 @@ internal static class SqlTransactionWorker
             return Task.FromCanceled<T>(ct);
         }
 
-        var item = new WorkItem<T>(operation, ct);
-        Queue.Add(item);
-        return item.Task;
+        return new WorkItem<T>(operation, ct).Enqueue(cleanup: false);
     }
 
     /// <summary>Queues a synchronous operation that returns no value.</summary>
@@ -953,30 +1018,133 @@ internal static class SqlTransactionWorker
         }, ct);
     }
 
+    /// <summary>Reserves a cleanup slot before the transaction begins.</summary>
+    /// <exception cref="DataStoreUnavailableException">All transaction leases are in use.</exception>
+    internal static TransactionLease AcquireTransactionLease() => new();
+
+    /// <summary>Holds one reserved slot in the cleanup lane for a transaction.</summary>
+    internal sealed class TransactionLease : IDisposable
+    {
+        private bool _disposed;
+        private bool _cleanupPending;
+
+        internal TransactionLease()
+        {
+            lock (Gate)
+            {
+                if (_liveTransactionCount == TransactionCapacity)
+                {
+                    throw new DataStoreUnavailableException(new SqlTransactionQueueFullException());
+                }
+
+                _liveTransactionCount++;
+            }
+        }
+
+        /// <summary>Queues mandatory rollback or disposal in the priority lane without cancellation or capacity checks.</summary>
+        /// <param name="operation">The cleanup operation to run on a dedicated worker.</param>
+        /// <exception cref="ObjectDisposedException">This lease has already been disposed.</exception>
+        /// <exception cref="InvalidOperationException">This lease already has a cleanup operation pending.</exception>
+        internal Task RunCleanupAsync(Action operation)
+        {
+            ArgumentNullException.ThrowIfNull(operation);
+            lock (Gate)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                if (_cleanupPending)
+                {
+                    throw new InvalidOperationException("The transaction lease already has a cleanup operation pending.");
+                }
+
+                var completion = new WorkItem<bool>(Run, CancellationToken.None).Enqueue(cleanup: true);
+                _cleanupPending = true;
+                return completion;
+            }
+
+            bool Run()
+            {
+                try
+                {
+                    operation();
+                    return true;
+                }
+                finally
+                {
+                    lock (Gate)
+                    {
+                        _cleanupPending = false;
+                        if (_disposed)
+                        {
+                            _liveTransactionCount--;
+                        }
+                    }
+                }
+            }
+        }
+
+        /// <summary>Returns the slot once, after any pending cleanup finishes.</summary>
+        public void Dispose()
+        {
+            lock (Gate)
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                _disposed = true;
+                if (!_cleanupPending)
+                {
+                    _liveTransactionCount--;
+                }
+            }
+        }
+    }
+
     private static void Consume()
     {
         while (true)
         {
-            Queue.Take().Run();
+            IWorkItem item;
+            lock (Gate)
+            {
+                while (CleanupQueue.Count == 0 && OrdinaryQueue.Count == 0)
+                {
+                    Monitor.Wait(Gate);
+                }
+
+                var lane = CleanupQueue.Count != 0 ? CleanupQueue : OrdinaryQueue;
+                item = lane.First!.Value;
+                lane.RemoveFirst();
+                item.MarkStarted();
+            }
+
+            item.Run();
         }
     }
 
     private interface IWorkItem
     {
+        void MarkStarted();
         void Run();
+    }
+
+    private enum WorkState
+    {
+        Queued,
+        Started,
+        Cancelled,
+        Rejected,
     }
 
     private sealed class WorkItem<T> : IWorkItem
     {
-        private const int Queued = 0;
-        private const int Started = 1;
-        private const int Cancelled = 2;
-
         private readonly TaskCompletionSource<T> _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private Func<T>? _operation;
         private readonly CancellationToken _token;
         private readonly CancellationTokenRegistration _registration;
-        private int _state = Queued;
+        private LinkedListNode<IWorkItem>? _node;
+        private WorkState _state = WorkState.Queued;
 
         internal WorkItem(Func<T> operation, CancellationToken token)
         {
@@ -985,30 +1153,71 @@ internal static class SqlTransactionWorker
             _registration = token.UnsafeRegister(static state => ((WorkItem<T>)state!).Cancel(), this);
         }
 
-        internal Task<T> Task => _completion.Task;
+        internal Task<T> Enqueue(bool cleanup)
+        {
+            lock (Gate)
+            {
+                // Registration can invoke the callback before the item has a node.
+                if (_state == WorkState.Cancelled)
+                {
+                    return _completion.Task;
+                }
+
+                if (cleanup || OrdinaryQueue.Count < QueueCapacity)
+                {
+                    var lane = cleanup ? CleanupQueue : OrdinaryQueue;
+                    _node = lane.AddLast(this);
+                    Monitor.Pulse(Gate);
+                    return _completion.Task;
+                }
+
+                _state = WorkState.Rejected;
+                _operation = null;
+            }
+
+            // Disposal can wait for a callback that needs Gate.
+            _registration.Dispose();
+            _completion.SetException(new DataStoreUnavailableException(new SqlTransactionQueueFullException()));
+            return _completion.Task;
+        }
 
         private void Cancel()
         {
-            if (Interlocked.CompareExchange(ref _state, Cancelled, Queued) == Queued)
+            lock (Gate)
             {
-                // The queue may still hold the cancelled item, but not its connection or caller delegate.
+                if (_state != WorkState.Queued)
+                {
+                    return;
+                }
+
+                _state = WorkState.Cancelled;
+                if (_node is { List: { } lane } node)
+                {
+                    lane.Remove(node);
+                    _node = null;
+                }
+
                 _operation = null;
-                _completion.SetCanceled(_token);
             }
+
+            _completion.SetCanceled(_token);
+        }
+
+        // Called by the worker while holding Gate, after unlinking the node.
+        public void MarkStarted()
+        {
+            _state = WorkState.Started;
+            _node = null;
         }
 
         public void Run()
         {
-            var started = Interlocked.CompareExchange(ref _state, Started, Queued) == Queued;
             _registration.Dispose();
-            if (!started)
-            {
-                return;
-            }
-
+            var operation = _operation!;
+            _operation = null;
             try
             {
-                _completion.SetResult(_operation!());
+                _completion.SetResult(operation());
             }
             catch (Exception ex)
             {
