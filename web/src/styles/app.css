@@ -1,0 +1,1253 @@
+/*
+ * Layout, states and motion of the Data Entry client.
+ *
+ * Define colours, spacing steps, radii, font sizes, the font family, shadows,
+ * focus-ring width and transition duration in tokens.css, not here. Read
+ * them with var(--token) and no fallback. Write structural values in place,
+ * such as border widths, layout sizes, font weights and z-index values.
+ * Media-query breakpoints are literals because they cannot use custom
+ * properties. noHexLiterals.test.ts scans this file for hex colour literals;
+ * contrast.test.ts checks contrast in the palettes in tokens.css.
+ *
+ * Class and attribute hooks work alongside element selectors; no IDs are
+ * used as selectors. Do not set overflow on html, body, .app or .workspace
+ * except for the temporary modal lock on html, whose overflow applies to the
+ * viewport. Keep the sticky bars viewport-bound and fix horizontal overflow
+ * at 360 px rather than hiding it.
+ */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+:root {
+  color-scheme: light dark;
+}
+
+/* Add clearance to the measured bar sizes for native focus targets, such as
+   date segments, that do not use the input's scroll margin. Without a bar
+   measurement, the corresponding padding stays auto. */
+html {
+  scroll-padding-block-start: calc(var(--top-bar-block-size) + var(--space-4));
+  scroll-padding-block-end: calc(var(--action-bar-block-size) + var(--space-4));
+}
+
+/* Include both the focus outline and its offset in the scroll target. */
+:where(button, input, select, textarea, a[href], [tabindex]) {
+  scroll-margin-block: calc(2 * var(--focus-ring-width));
+}
+
+body {
+  margin: 0;
+  font-family: var(--font-family);
+  font-size: var(--font-size-md);
+  line-height: var(--line-height);
+  background: var(--color-bg);
+  color: var(--color-text);
+  overflow-wrap: break-word;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+/* Every container below spaces its children with gap, so default block
+   margins are removed with zero specificity. */
+:where(h1, h2, h3, h4, p, ul, ol, figure) {
+  margin: 0;
+}
+
+:where(h1, h2, h3, h4) {
+  line-height: 1.25;
+  overflow-wrap: anywhere;
+}
+
+:where(h1) {
+  font-size: var(--font-size-xl);
+}
+
+:where(h2) {
+  font-size: var(--font-size-lg);
+}
+
+:where(h3, h4) {
+  font-size: var(--font-size-md);
+}
+
+.app {
+  min-height: 100vh;
+  max-width: 100%;
+}
+
+.forms-list {
+  display: grid;
+  gap: var(--space-3);
+  margin-block: 0;
+  margin-inline: auto;
+  padding-block: var(--space-5);
+  padding-inline: var(--space-4);
+  max-width: 48rem;
+  list-style: none;
+}
+
+.forms-list ul {
+  display: grid;
+  gap: var(--space-3);
+  padding: 0;
+  list-style: none;
+}
+
+.forms-list li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding-block: var(--space-3);
+  padding-inline: var(--space-4);
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-sm);
+  min-width: 0;
+}
+
+/* Wrapping the row moves whole items; its labels must also be able to break. */
+.forms-list li > * {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.forms-list li > span {
+  color: var(--color-text-muted);
+  font-size: var(--font-size-sm);
+}
+
+.workspace {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  min-height: 100vh;
+}
+
+.workspace > * {
+  min-width: 0;
+}
+
+/* Loading and error states of the workspace render a heading, a status line
+   and the Forms button directly in the workspace column. */
+.workspace > :is(h1, p, button) {
+  margin-inline: var(--space-4);
+}
+
+.workspace > h1 {
+  padding-block-start: var(--space-4);
+}
+
+.workspace > button {
+  align-self: flex-start;
+}
+
+/* The record editor root carries data-deleted on every render ("true" or
+   "false"); it is the editor's only styling hook besides its children. It
+   fills the remaining height so the action bar rests at the bottom of a short
+   form and sticks to the bottom of the viewport on a long one. */
+.workspace > [data-deleted] {
+  flex: 1 0 auto;
+}
+
+[data-deleted] {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+[data-deleted] > * {
+  min-width: 0;
+}
+
+[data-deleted] > .badge {
+  align-self: flex-start;
+  margin-inline: var(--space-4);
+}
+
+[data-deleted] > p {
+  margin-inline: var(--space-4);
+}
+
+[data-deleted] > .action-bar {
+  margin-block-start: auto;
+}
+
+/* Dialogs, the Find controls, and workspace sections flow their children:
+   buttons, labels and inputs share a line while block content takes its own. */
+:is(.dialog, .find-controls, .workspace > section) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  align-content: flex-start;
+  gap: var(--space-3);
+}
+
+:is(.dialog, .find-controls, .workspace > section) > :is(h1, h2, h3, p, div, section, form, ul, ol, table, fieldset) {
+  flex: 1 1 100%;
+  min-width: 0;
+}
+
+.workspace > section {
+  margin-inline: var(--space-4);
+}
+
+/* Leave room for the pager's focus outline at the end of the page. */
+.workspace > .records-section {
+  margin-block-end: var(--space-4);
+}
+
+/* Banners and notices are inset from the screen edge on their own; in a
+   dialog (including its Find controls), forms list or workspace section
+   they line up with the surrounding content instead. */
+:is(.dialog, .find-controls, .forms-list, .workspace > section) :is(.notice, .connection-banner) {
+  margin-inline: 0;
+}
+
+.top-bar {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 10;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  padding-block: var(--space-3);
+  padding-inline: var(--space-4);
+  background: var(--color-surface);
+  border-block-end: 1px solid var(--color-border);
+  box-shadow: var(--shadow-sm);
+}
+
+.top-bar > * {
+  min-width: 0;
+}
+
+.top-bar-go-to {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 5rem) max-content;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.top-bar-go-to > input {
+  width: 100%;
+}
+
+.top-bar-go-to > .field-error {
+  grid-column: 1 / -1;
+  /* Let the alert wrap without changing the control widths. */
+  contain: inline-size;
+}
+
+.top-bar output {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+/* At normal desktop sizes the zero-height ::after starts a new row for the
+   position display and moves without changing DOM or focus order. */
+@media (width >= 640px) and (height > 360px) {
+  .top-bar::after {
+    content: "";
+    flex: 0 0 100%;
+    order: 1;
+  }
+
+  .top-bar > :is(output, output ~ *) {
+    order: 2;
+  }
+
+  /* Fit a four-digit ordinal and count without shifting the moves on load. */
+  .top-bar > output {
+    min-inline-size: 12ch;
+  }
+}
+
+/* Keep one line of controls at high zoom. The heading and position share
+   the first row and pin to opposite edges as the controls scroll. */
+@media (width < 640px) or (height <= 360px) {
+  .top-bar {
+    display: grid;
+    /* Three workspace buttons, four record moves and the go-to group. */
+    grid-template-columns: repeat(8, max-content) minmax(0, 1fr);
+    align-items: start;
+    row-gap: var(--space-1);
+    /* Keep the control row scrollable where logical overflow is unsupported. */
+    overflow-x: auto;
+    overflow-inline: auto;
+    padding-block: var(--space-1);
+    padding-inline: var(--space-3);
+    scroll-padding-inline: var(--space-1);
+    container-type: inline-size;
+  }
+
+  .top-bar > :is(h1, output) {
+    position: sticky;
+    grid-row: 1;
+    grid-column: 1 / -1;
+    align-self: center;
+    max-inline-size: 48cqi;
+  }
+
+  .top-bar > h1 {
+    inset-inline-start: var(--space-3);
+    justify-self: start;
+  }
+
+  .top-bar > output {
+    inset-inline-end: var(--space-3);
+    justify-self: end;
+  }
+
+  .top-bar > :not(h1, output) {
+    grid-row: 2;
+  }
+
+  /* Reserve space for the ring when the browser scrolls a target into view. */
+  .top-bar :is(button, input) {
+    scroll-margin-inline: calc(2 * var(--focus-ring-width));
+  }
+}
+
+/* On short editor viewports pin the context beside a single row of controls,
+   leaving room for a field and its label between the two sticky bars. */
+@media (height <= 360px) {
+  html:has(.workspace > [data-deleted]) {
+    scroll-padding-block-start: calc(var(--top-bar-block-size) + var(--space-2));
+    scroll-padding-block-end: calc(var(--action-bar-block-size) + var(--space-2));
+  }
+
+  .workspace:has(> [data-deleted]) > .top-bar {
+    --top-bar-context-share: 0.36;
+    --top-bar-context-cap: 8rem;
+    grid-template-columns: min(calc(var(--top-bar-context-share) * 100%), var(--top-bar-context-cap));
+    grid-template-rows: repeat(2, minmax(calc(var(--target-size) / 2), auto));
+    grid-auto-columns: max-content;
+    grid-auto-flow: column;
+    align-items: center;
+    row-gap: 0;
+    padding-inline: 0 var(--space-2);
+    white-space: nowrap;
+  }
+
+  .workspace:has(> [data-deleted]) > .top-bar > :is(h1, output) {
+    grid-column: 1;
+    align-self: stretch;
+    justify-self: stretch;
+    align-content: center;
+    inset-inline: 0 auto;
+    max-inline-size: none;
+    padding-inline-start: var(--space-2);
+    z-index: 1;
+    background: var(--color-surface);
+  }
+
+  .workspace:has(> [data-deleted]) > .top-bar > h1 {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    font-size: var(--font-size-md);
+    outline-offset: calc(-1 * var(--focus-ring-width));
+  }
+
+  .workspace:has(> [data-deleted]) > .top-bar > output {
+    grid-row: 2;
+    font-size: var(--font-size-sm);
+  }
+
+  .workspace:has(> [data-deleted]) > .top-bar > :not(h1, output) {
+    grid-row: 1 / -1;
+  }
+
+  /* Keep the alert beside both focus targets without growing the bar. */
+  .workspace:has(> [data-deleted]) .top-bar-go-to:has(> .field-error) {
+    grid-template-columns: max-content var(--target-size) max-content max-content;
+    column-gap: var(--space-1);
+  }
+
+  .workspace:has(> [data-deleted]) .top-bar-go-to:has(> .field-error) > :is(input, button) {
+    padding-inline: var(--space-2);
+  }
+
+  .workspace:has(> [data-deleted]) .top-bar-go-to > .field-error {
+    grid-column: 4;
+    contain: none;
+    /* Subtract the pinned track, the two targets, their gaps, and the focus outset. */
+    max-inline-size: min(
+      calc(3 * var(--target-size) + var(--space-5)),
+      calc(100cqi - min(calc(var(--top-bar-context-share) * 100cqi), var(--top-bar-context-cap))
+        - 2 * (var(--target-size) + var(--space-1) + var(--focus-ring-width)))
+    );
+    white-space: normal;
+    line-height: 1;
+  }
+
+  [data-deleted] > .action-bar {
+    padding-block: var(--space-1);
+  }
+}
+
+/* Reserve inline space beside the tabs or deleted-records toggle, so the
+   live status never displaces or overlaps the controls on that row. */
+.record-load-row {
+  --record-load-inline-size: 9rem;
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) var(--record-load-inline-size);
+  align-items: center;
+  column-gap: var(--space-2);
+  min-block-size: calc(1.5 * var(--font-size-sm) + 2 * var(--space-1) + 2px);
+}
+
+[data-deleted] > .record-load-row {
+  margin-inline: var(--space-4);
+}
+
+.record-load-row > .page-tabs {
+  padding-inline: 0;
+}
+
+.record-load-status {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline-end: 0;
+  max-inline-size: var(--record-load-inline-size);
+  padding-block: var(--space-1);
+  padding-inline: var(--space-2);
+  background: var(--color-surface);
+  color: var(--color-text-muted);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+  font-size: var(--font-size-sm);
+  pointer-events: none;
+}
+
+.page-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  padding-block: 0;
+  padding-inline: var(--space-4);
+}
+
+/* Bare buttons get the same look as .button, so a button without the class
+   never falls back to the browser's default appearance. */
+button,
+.button {
+  display: inline-flex;
+  min-block-size: var(--target-size);
+  min-inline-size: var(--target-size);
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-1);
+  padding-block: var(--space-2);
+  padding-inline: var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+  background: var(--color-surface);
+  color: var(--color-text);
+  cursor: pointer;
+}
+
+.button--primary {
+  background: var(--color-accent);
+  border-color: var(--color-accent);
+  color: var(--color-on-accent);
+}
+
+.button--danger {
+  background: var(--color-danger);
+  border-color: var(--color-danger);
+  color: var(--color-on-accent);
+}
+
+/* Allow the button's anonymous flex text item to wrap within the tab row. */
+.page-tab {
+  max-inline-size: 100%;
+  overflow-wrap: anywhere;
+  border-radius: var(--radius-pill);
+  padding-block: var(--space-1);
+  padding-inline: var(--space-4);
+  border: 1px solid var(--color-border);
+  background: var(--color-surface);
+  color: var(--color-text);
+  cursor: pointer;
+}
+
+/* The selected page tab and a pressed view toggle (the workspace's Records
+   button) share one "current" treatment. */
+.page-tab[aria-selected="true"],
+:is(button, .button)[aria-pressed="true"] {
+  background: var(--color-accent);
+  color: var(--color-on-accent);
+  border-color: var(--color-accent);
+}
+
+.field-card {
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+  padding: var(--space-4);
+  margin-block: 0;
+  margin-inline: var(--space-4);
+  box-shadow: var(--shadow-sm);
+  min-width: 0;
+}
+
+.field-grid {
+  display: grid;
+  gap: var(--space-4);
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+  min-width: 0;
+}
+
+@media (min-width: 640px) {
+  .field-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (min-width: 1024px) {
+  .field-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+/* Share the label, control and error tracks only in the editor. Space the
+   field rows at their outer edge so an empty error track adds no extra gap. */
+@supports (grid-template-rows: subgrid) {
+  .field-grid {
+    row-gap: 0;
+    margin-block-end: calc(-1 * var(--space-4));
+  }
+
+  .field-grid > * {
+    margin-block-end: var(--space-4);
+  }
+
+  .field-grid > .field:not(:has(> .label-text)) {
+    display: grid;
+    grid-row: span 3;
+    grid-template-rows: subgrid;
+    row-gap: 0;
+    align-self: stretch;
+    align-items: start;
+  }
+
+  .field-grid > .field > .field-label {
+    grid-row: 1;
+    align-self: end;
+    margin-block-end: var(--space-1);
+  }
+
+  .field-grid > .field > :is(.field-control, .unsupported-placeholder) {
+    grid-row: 2;
+  }
+
+  /* Let the prompt size the label track without letting a tall option list
+     stretch it. The real legend sits above the fieldset in that track. */
+  .field-grid > .field > .field-label--legend-size {
+    display: block;
+    visibility: hidden;
+  }
+
+  .field-label--legend-size::before {
+    content: attr(data-prompt);
+  }
+
+  .field-grid > .field > fieldset.field-control {
+    position: relative;
+  }
+
+  .field-grid > .field > fieldset.field-control > legend {
+    position: absolute;
+    inset-block-end: calc(100% + var(--field-invalid-border-width));
+    inset-inline: calc(-1 * var(--field-invalid-border-width));
+  }
+
+  .field-grid > .field > .field-errors:not(:empty) {
+    grid-row: 3;
+    margin-block-start: var(--space-1);
+  }
+}
+
+/* Buttons inside a field row (the Find dialog's Remove) keep their own
+   width instead of stretching across the column. */
+.field > button {
+  align-self: flex-start;
+}
+
+.field-label {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.field-label--legend-size {
+  display: none;
+}
+
+.field--required .field-label::after {
+  content: " (required)";
+  content: " (required)" / "";
+  font-weight: normal;
+  color: var(--color-text-muted);
+}
+
+.field-error {
+  margin: 0;
+  color: var(--color-danger);
+  font-size: var(--font-size-sm);
+  overflow-wrap: anywhere;
+}
+
+.field-errors {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.field-errors:empty {
+  position: absolute;
+}
+
+.group-section {
+  grid-column: 1 / -1;
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+  padding-block-start: var(--space-2);
+  border-block-start: 1px solid var(--color-border);
+}
+
+.group-heading {
+  margin: 0;
+  font-size: var(--font-size-lg);
+  overflow-wrap: anywhere;
+}
+
+/* A label field renders as an h3 inside its field wrapper, so the wrapper is
+   the grid item that has to span the row. */
+.label-text,
+.field:has(> .label-text) {
+  grid-column: 1 / -1;
+}
+
+.label-text {
+  margin: 0;
+  font-size: var(--font-size-md);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+/* Zero-specificity defaults yield to more specific or later field, state
+   or interaction rules. ::placeholder styles placeholder text, not the control.
+   The design palette fixes the border token, even though its contrast
+   against the surface (1.23:1 in light mode, 1.41:1 in dark mode) is below
+   WCAG 1.4.11's 3:1 non-text minimum for control and neutral-button boundaries. */
+:where(input:not([type="checkbox"], [type="radio"]), select, textarea) {
+  min-width: 0;
+  max-width: 100%;
+  padding-block: var(--space-2);
+  padding-inline: var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+  background: var(--color-surface);
+  color: var(--color-text);
+}
+
+:where(textarea) {
+  resize: vertical;
+}
+
+:where(select) {
+  text-overflow: ellipsis;
+}
+
+::placeholder {
+  color: var(--color-text-muted);
+  opacity: 1;
+}
+
+/* .field-control sits on the control itself or, for a radio group, on its
+   fieldset wrapper. */
+.field-control {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.field :where(input:not([type="checkbox"], [type="radio"]), select, textarea),
+:where(input.field-control:not([type="checkbox"], [type="radio"]), select.field-control, textarea.field-control) {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+}
+
+/* Native selects can use a shorter line box than text inputs. Reserve the
+   same text line and padding for both while allowing placeholders to wrap. */
+:is(input:not([type="checkbox"], [type="radio"]), select),
+.unsupported-placeholder {
+  min-block-size: max(var(--target-size), calc(var(--line-height) * 1em + 2 * var(--space-2) + 2px));
+  min-inline-size: var(--target-size);
+}
+
+/* Chromium adds block padding inside a date input. Let it take the same
+   line height as other controls without fixing its height at larger fonts. */
+input[type="date"]::-webkit-datetime-edit-fields-wrapper {
+  padding-block: 0;
+}
+
+input:is([type="checkbox"], [type="radio"]) {
+  margin: 0;
+  accent-color: var(--color-accent);
+}
+
+/* Keep the native indicators; their associated labels supply the hit area. */
+label:has(> input:is([type="checkbox"], [type="radio"])),
+.field-grid > .field:has(> input[type="checkbox"]) > .field-label {
+  min-block-size: var(--target-size);
+  min-inline-size: var(--target-size);
+}
+
+label:has(> input:is([type="checkbox"], [type="radio"])) {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.field-grid > .field:has(> input[type="checkbox"]) > .field-label {
+  align-content: end;
+}
+
+/* A standalone checkbox keeps its own size at the start of its track. */
+.field > input:is([type="checkbox"], [type="radio"]) {
+  align-self: start;
+  justify-self: start;
+}
+
+/* A fieldset defaults to min-width: min-content, which would push a long
+   option list past a 360 px viewport. */
+.field fieldset {
+  --field-invalid-border-width: 0px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-4);
+}
+
+.field legend {
+  padding-block: 0 var(--space-1);
+  padding-inline: 0;
+  overflow-wrap: anywhere;
+}
+
+/* Pad a single line to the target height while keeping the radio on the
+   first baseline when the option label wraps. */
+.field fieldset > label {
+  align-items: baseline;
+  padding-block: max(0px, calc((var(--target-size) - var(--line-height) * 1em) / 2));
+  overflow-wrap: anywhere;
+}
+
+.unsupported-placeholder {
+  width: 100%;
+  align-content: center;
+  border: 1px dashed var(--color-border);
+  border-radius: var(--radius);
+  padding-block: var(--space-2);
+  padding-inline: var(--space-3);
+  background: var(--color-bg);
+  color: var(--color-text-muted);
+  overflow-wrap: anywhere;
+}
+
+/* The ring replaces the browser outline on every focusable element: buttons,
+   tabs, inputs, selects, textareas and focusable table rows. */
+:focus-visible {
+  outline: var(--focus-ring-width) solid var(--color-accent);
+  outline-offset: var(--focus-ring-width);
+}
+
+/* Fieldsets are left out so a disabled radio group dims its radios once,
+   not twice.
+   The disabled opacity can lower text contrast below 4.5:1, including
+   for values shown in deleted records. WCAG exempts inactive controls
+   from this contrast requirement. */
+:is(button, input, select, textarea):disabled,
+[aria-disabled="true"] {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.field--invalid :where(input:not([type="checkbox"], [type="radio"]), select, textarea),
+:where(input, select, textarea)[aria-invalid="true"] {
+  border-color: var(--color-danger);
+}
+
+/* Native checkboxes and radios ignore border styles; use the field wrapper
+   and fieldset to show the invalid boundary. */
+.field--invalid:has(> input[type="checkbox"]),
+.field:has(> input[type="checkbox"][aria-invalid="true"]),
+.field--invalid fieldset:has(input[type="radio"]),
+fieldset:has(input[type="radio"][aria-invalid="true"]) {
+  --field-invalid-border-width: 1px;
+  border: var(--field-invalid-border-width) solid var(--color-danger);
+  border-radius: var(--radius);
+  padding-block: var(--space-1);
+  padding-inline: var(--space-2);
+}
+
+/* A deleted record is read-only: the editor disables its controls, and the
+   card and controls take the background and dashed treatment. */
+[data-deleted="true"] .field-card {
+  background: var(--color-bg);
+}
+
+[data-deleted="true"] :where(input:not([type="checkbox"], [type="radio"]), select, textarea) {
+  background: var(--color-bg);
+  color: var(--color-text-muted);
+  border-style: dashed;
+}
+
+/* Pointer feedback stays below invalid borders and keyboard focus rings.
+   Native checkboxes and radios use outlines because their borders are native. */
+@media (hover: hover) {
+  :is(button, .button, .page-tab):not(:disabled, [aria-disabled="true"]):hover {
+    border-color: var(--color-accent);
+    box-shadow: var(--shadow-sm);
+  }
+
+  .button--danger:not(:disabled, [aria-disabled="true"]):hover {
+    border-color: var(--color-danger);
+  }
+
+  :where(:is(input:not([type="checkbox"], [type="radio"]), select, textarea):enabled:not([aria-disabled="true"], [data-deleted="true"] *):hover) {
+    border-color: var(--color-text-muted);
+  }
+
+  :where(input:is([type="checkbox"], [type="radio"]):enabled:not([aria-disabled="true"], [data-deleted="true"] *):hover) {
+    outline: var(--focus-ring-width) solid var(--color-text-muted);
+  }
+
+  .record-grid tbody tr:hover {
+    background: var(--color-bg);
+  }
+}
+
+:where(:is(input:not([type="checkbox"], [type="radio"]), select, textarea):enabled:not([aria-disabled="true"], [data-deleted="true"] *):active) {
+  border-color: var(--color-accent);
+}
+
+:where(input:is([type="checkbox"], [type="radio"]):enabled:not([aria-disabled="true"], [data-deleted="true"] *):active) {
+  outline: var(--focus-ring-width) solid var(--color-accent);
+}
+
+/* Touch has no hover; use an inset ring for the active state. */
+:is(button, .button, .page-tab):not(:disabled, [aria-disabled="true"]):active {
+  box-shadow: var(--shadow-press);
+}
+
+:is(
+  .button--primary,
+  .button--danger,
+  .page-tab[aria-selected="true"],
+  :is(button, .button)[aria-pressed="true"]
+):not(:disabled, [aria-disabled="true"]):active {
+  box-shadow: var(--shadow-press-on-accent);
+}
+
+/* Underline the current state when forced colours replace the fill. Keep the
+   focused outline and border distinct, even when the control is hovered. */
+@media (forced-colors: active) {
+  .page-tab[aria-selected="true"],
+  :is(button, .button)[aria-pressed="true"] {
+    text-decoration: underline;
+  }
+
+  :is(.page-tab, button[aria-pressed], .button[aria-pressed]):focus-visible {
+    outline-color: var(--color-focus-ring-forced);
+    border-color: var(--color-button-border-forced);
+  }
+}
+
+.action-bar {
+  position: sticky;
+  inset-block-end: 0;
+  z-index: 10;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  padding-block: var(--space-3);
+  padding-inline: var(--space-4);
+  background: var(--color-surface);
+  border-block-start: 1px solid var(--color-border);
+  box-shadow: var(--shadow-sm);
+}
+
+.action-bar--notices {
+  margin-block-start: auto;
+}
+
+/* Cap all feedback together, leaving room for the top bar, action buttons and form content. */
+.action-bar-feedback {
+  display: grid;
+  flex: 0 0 100%;
+  min-inline-size: 0;
+  gap: var(--space-2);
+  max-block-size: min(30dvh, max(0px, calc(100dvh - var(--top-bar-block-size, 0px) - 8rem)));
+  overflow: auto;
+  overscroll-behavior-block: contain;
+  overflow-wrap: anywhere;
+}
+
+.action-bar-notices {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.action-bar-notices > .notice {
+  margin-inline: 0;
+}
+
+.action-bar-page-errors {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  padding-block: 0;
+  padding-inline: var(--space-2);
+  border-radius: var(--radius-pill);
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  border: 1px solid currentColor;
+}
+
+.badge--deleted {
+  color: var(--color-danger);
+  background: var(--color-surface);
+}
+
+.connection-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+  margin-block: 0;
+  margin-inline: var(--space-4);
+  padding-block: var(--space-3);
+  padding-inline: var(--space-4);
+  background: var(--color-surface);
+  color: var(--color-text);
+  border: 1px solid var(--color-danger);
+  border-inline-start-width: var(--space-1);
+  border-radius: var(--radius);
+}
+
+.save-outcome {
+  padding-block: var(--space-3);
+  padding-inline: var(--space-4);
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-inline-start: var(--space-1) solid var(--color-danger);
+  border-radius: var(--radius);
+}
+
+.notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+  margin-block: 0;
+  margin-inline: var(--space-4);
+  padding-block: var(--space-3);
+  padding-inline: var(--space-4);
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+  overflow-wrap: anywhere;
+}
+
+.notice--error {
+  border-color: var(--color-danger);
+}
+
+:is(.connection-banner, .notice) > p {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* The wrapper is the scroll container in both directions: wide rows scroll
+   inside it instead of widening the page, and the bounded height lets the
+   header row stick to its top. */
+.table-scroll {
+  overflow: auto;
+  max-width: 100%;
+  max-height: 70vh;
+  /* Clear the sticky header when scrolling to focus: one line, cell padding
+     on both sides and the end border. Focus scroll margins clear the ring. */
+  scroll-padding-block-start: calc(var(--line-height) * 1em + 2 * var(--space-2) + 1px);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+  background: var(--color-surface);
+}
+
+/* Keep the same records-grid box for full, sparse, empty and loading results
+   so the pager stays put. */
+.records-section > .table-scroll {
+  --record-table-block-size: 70vh;
+  block-size: var(--record-table-block-size);
+}
+
+.table-scroll > p {
+  padding-block: var(--space-2);
+  padding-inline: var(--space-3);
+}
+
+/* Reserve the summary line before the first response so the pager stays put. */
+.table-scroll + .record-grid-summary {
+  min-block-size: 1lh;
+}
+
+/* Separate borders keep the sticky cells' borders with them while scrolling. */
+.record-grid {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+}
+
+.record-grid :is(th, td) {
+  padding-block: var(--space-2);
+  padding-inline: var(--space-3);
+  text-align: start;
+  border-block-end: 1px solid var(--color-border);
+}
+
+/* Leave room for the Deleted badge at desktop widths with native scrollbars. */
+.record-grid .record-grid-value {
+  min-inline-size: 7.75rem;
+  max-inline-size: 18rem;
+}
+
+/* Keep even unbroken values from growing the row. */
+.record-grid-value > span {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+.record-grid :is(th, button, .badge) {
+  white-space: nowrap;
+}
+
+/* Status and Actions need only enough space for their contents. */
+.record-grid :is(.record-grid-status, .record-grid-action) {
+  inline-size: 1%;
+  padding-inline: var(--space-2);
+  white-space: nowrap;
+}
+
+.record-grid tbody tr {
+  background-color: var(--color-surface);
+}
+
+/* Keep Open in view and mask the cells passing under it, including on hover. */
+.record-grid .record-grid-action {
+  position: sticky;
+  inset-inline-end: 0;
+  z-index: 1;
+  border-inline-start: 1px solid var(--color-border);
+}
+
+.record-grid tbody .record-grid-action {
+  background-color: inherit;
+}
+
+.record-grid tbody tr:last-child > :is(th, td) {
+  border-block-end: 0;
+}
+
+.record-grid thead th {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 2;
+  background: var(--color-surface);
+  font-weight: 600;
+}
+
+.record-grid thead .record-grid-action {
+  z-index: 3;
+}
+
+html[data-modal-scroll-lock] {
+  overflow: hidden;
+}
+
+html[data-modal-scroll-lock="reserve-gutter"] {
+  scrollbar-gutter: stable;
+}
+
+.dialog-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-4);
+  background: var(--color-backdrop);
+}
+
+/* Inert backdrops, including those inside inert branches, stay below the
+   active modal regardless of DOM order. */
+.dialog-backdrop[inert],
+[inert] .dialog-backdrop {
+  z-index: 99;
+}
+
+/* The position and margin resets keep the box centred whether it is a
+   role="dialog" div or a native dialog element. */
+.dialog {
+  position: relative;
+  margin: 0;
+  width: 100%;
+  max-width: min(40rem, 100%);
+  max-height: calc(100vh - 2 * var(--space-4));
+  overflow: auto;
+  padding: var(--space-5);
+  background: var(--color-surface);
+  color: var(--color-text);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-md);
+}
+
+.dialog,
+.dialog .table-scroll {
+  overscroll-behavior: contain;
+}
+
+/* Find uses the dialog's scrollport for both axes. Pin the controls to its
+   padded inline edge while letting them scroll vertically above the results. */
+.find-controls {
+  position: sticky;
+  inset-inline-start: 0;
+}
+
+.dialog > .table-scroll {
+  flex: none;
+  width: max-content;
+  min-width: 100%;
+  max-width: none;
+  max-height: none;
+  overflow: visible;
+}
+
+/* When stuck, cover the dialog's top padding so rows cannot show above the header. */
+.dialog > .table-scroll .record-grid thead th {
+  inset-block-start: calc(-1 * var(--space-5));
+}
+
+/* Likewise pin Open over the end padding so no value shows beyond it. */
+.dialog > .table-scroll .record-grid .record-grid-action {
+  inset-inline-end: calc(-1 * var(--space-5));
+}
+
+/* The dialog scrolls the results, so it clears the stuck header row when
+   focus scrolls a result into view, as the table scroller does elsewhere. */
+.dialog:has(> .table-scroll) {
+  scroll-padding-block-start: calc(var(--line-height) * 1em + 2 * var(--space-2) + 1px);
+}
+
+:is(.dialog, .find-controls) > h2 {
+  font-size: var(--font-size-lg);
+}
+
+/* Check-code DIALOG text keeps the line breaks the program wrote. */
+.dialog > p {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* Colour and shadow only, at the token duration (150 ms or less). */
+@media (prefers-reduced-motion: no-preference) {
+  button,
+  .button,
+  .page-tab,
+  input,
+  select,
+  textarea,
+  .record-grid tbody tr {
+    transition:
+      color var(--transition-duration) ease,
+      background-color var(--transition-duration) ease,
+      border-color var(--transition-duration) ease,
+      box-shadow var(--transition-duration) ease;
+  }
+
+  /* After switching to forced colours, animating these borders can paint
+     them in the system focus colour instead of the system border colour. */
+  @media (forced-colors: active) {
+    :is(.page-tab, button[aria-pressed], .button[aria-pressed]) {
+      transition-property: color, background-color, box-shadow;
+    }
+  }
+}
+
+/* Reduced motion disables transitions, animations and smooth scrolling on
+   all elements and their ::before and ::after pseudo-elements. The reset
+   uses the file's only !important declarations to override normal ones
+   regardless of selector specificity. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition: none !important;
+    animation: none !important;
+    scroll-behavior: auto !important;
+  }
+}

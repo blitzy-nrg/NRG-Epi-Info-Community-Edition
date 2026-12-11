@@ -313,3 +313,9 @@ OpenCover/
 
 
 /setup-log.txt
+
+# Data Entry web application (web/): build and test output
+web/dist/
+web/test-results/
+web/playwright-report/
+web/blob-report/

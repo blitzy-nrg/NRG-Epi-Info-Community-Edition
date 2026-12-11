@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <WarningsAsErrors>nullable</WarningsAsErrors>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>EpiInfo.Api</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\EpiInfo.Domain\EpiInfo.Domain.csproj" />
+    <ProjectReference Include="..\EpiInfo.Data\EpiInfo.Data.csproj" />
+    <ProjectReference Include="..\EpiInfo.CheckCode\EpiInfo.CheckCode.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Version comes from the root Directory.Packages.props (central package management). -->
+    <PackageReference Include="Microsoft.AspNetCore.OpenApi" />
+  </ItemGroup>
+
+</Project>

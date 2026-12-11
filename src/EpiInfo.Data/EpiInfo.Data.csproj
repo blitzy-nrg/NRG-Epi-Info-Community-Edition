@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <WarningsAsErrors>nullable</WarningsAsErrors>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+
+  <!-- Package versions come from the root Directory.Packages.props; an inline Version fails restore with NU1008. -->
+  <ItemGroup>
+    <ProjectReference Include="..\EpiInfo.Domain\EpiInfo.Domain.csproj" />
+    <PackageReference Include="Microsoft.Data.SqlClient" />
+    <PackageReference Include="Dapper" />
+  </ItemGroup>
+
+  <!-- The test projects reach the internal SQL seams (statement builders, WriteObserver, SqlSession). -->
+  <ItemGroup>
+    <InternalsVisibleTo Include="EpiInfo.Data.Tests" />
+    <InternalsVisibleTo Include="EpiInfo.Api.Tests" />
+  </ItemGroup>
+
+</Project>

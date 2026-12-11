@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- ProjectReferenceTests (the project-file guard) rejects any ProjectReference, PackageReference,
+       Reference or FrameworkReference item here, or any item naming a barred component.
+       The compiled-reference guard scans the built EpiInfo.Domain assembly and rejects references to
+       assemblies outside the Microsoft.NETCore.App runtime or types outside the namespace allowlist.
+       EpiInfo.CheckCode's compiled guard allows the EpiInfo.Domain assembly and namespace (including
+       its sub-namespaces) by name; a rename outside that allowance fails the guard. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <WarningsAsErrors>nullable</WarningsAsErrors>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>EpiInfo.Domain</RootNamespace>
+    <AssemblyName>EpiInfo.Domain</AssemblyName>
+  </PropertyGroup>
+
+</Project>
