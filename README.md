@@ -90,6 +90,10 @@ The value exported as `MSSQL_SA_PASSWORD` is the development value of `testdata/
 
 **Step 1, database (existing SQL Server 2022)**, which replaces the Compose block:
 
+> **Warning:** Use this rehearsal procedure only with an isolated, trusted SQL Server 2022 reached over loopback or a trusted isolated network. Use a disposable `sa` password set for that server, never a production credential. `testdata/init.sh` passes the password to `sqlcmd` with `-P` for every script, and the verification command below does the same. Other local users can read the password from the process list, and typing it into the `export` line can save it in shell history.
+>
+> The `sqlcmd -C` option in the loader and verifier and `TrustServerCertificate=True` in the connection string skip server certificate verification. These are fixture settings for the rehearsal database described in `testdata/README.md`, valid only over loopback or a trusted isolated network.
+
 ```bash
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
@@ -102,6 +106,35 @@ cs_quote() { local v=${1//\"/\"\"}; printf '"%s"' "$v"; }
 sa_pw_quoted=$(cs_quote "$MSSQL_SA_PASSWORD")
 export ConnectionStrings__EpiInfo="Server=${SQL_HOST};Database=EpiRehearsal;User Id=sa;Password=${sa_pw_quoted};TrustServerCertificate=True"
 ```
+
+**Keep the password out of history and verification arguments.** In an interactive Bash shell, replace the `MSSQL_SA_PASSWORD` export above with a silent prompt:
+
+```bash
+IFS= read -rsp 'Password for sa: ' MSSQL_SA_PASSWORD
+printf '\n'
+export MSSQL_SA_PASSWORD
+```
+
+Replace the verification pipeline with:
+
+```bash
+SQLCMDPASSWORD="$MSSQL_SA_PASSWORD" sqlcmd -C -b -h -1 -W -s '|' -S "$SQL_HOST" -U sa -i testdata/sql/99_verify.sql \
+  | awk -F'|' 'NF == 4 { n++; if ($4 != "1") { bad++; print "not ok: " $1 } } END { print n+0 " checks, " bad+0 " failing"; exit (n != 9 || bad > 0) }'
+```
+
+Without `-P`, `sqlcmd` reads `SQLCMDPASSWORD` from its environment instead of its command line. Other unprivileged accounts on Linux cannot read that environment, but the account running the process and root can. This replacement only affects verification: the loader always passes `-P`, so it still needs a disposable password.
+
+**Verified TLS for direct connections.** The loader always uses `-C`. For a rehearsal server outside the trusted isolated network, run the loader on the SQL Server host over loopback, or forward a local `127.0.0.1` port to loopback on that host over SSH with a verified host key. For the tunnel, set `SQL_HOST` to `127.0.0.1,<port>`, where `<port>` is the local forwarding port. Do not run the loader against a direct connection outside the trusted network.
+
+For direct verification immediately after loading, set `SQL_HOST` to the direct SQL endpoint and omit `-C` from the `SQLCMDPASSWORD` command above. ODBC `sqlcmd` 18.7 encrypts the connection and verifies the certificate chain and host name by default. If the host in `SQL_HOST` does not match the certificate name, pass the expected name with `-F '<host name in the certificate>'`. Use `-Ns` to require strict TDS 8.0 encryption only if the server is configured with a certificate for strict connections; otherwise, use the default verified `sqlcmd` connection without `-C`. The certificate's issuing CA must be trusted by the client's OS trust store.
+
+For direct API access, replace the `ConnectionStrings__EpiInfo` export above with the following, omitting `TrustServerCertificate`. If you loaded the database from another shell, run the password prompt and the `cs_quote` and `sa_pw_quoted` lines in the client shell first:
+
+```bash
+export ConnectionStrings__EpiInfo="Server=${SQL_HOST};Database=EpiRehearsal;User Id=sa;Password=${sa_pw_quoted};Encrypt=True;HostNameInCertificate=<host name in the certificate>"
+```
+
+Set `HostNameInCertificate` to the expected name, or omit it if the host in `SQL_HOST` already matches. Use `Encrypt=Strict` with SQL Server 2022 to require TDS 8.0 only if the server is configured with a certificate for strict connections; otherwise, use the verified `Encrypt=True` configuration above. Keep the verified `ConnectionStrings__EpiInfo` exported for the integration tests, smoke test, and latency report: they use it when set, but the `SQL_HOST` and `MSSQL_SA_PASSWORD` fallback always sets `TrustServerCertificate=True`.
 
 **Steps 2 to 4, build, tests, client and smoke test** (same shell):
 
@@ -118,7 +151,21 @@ npm run e2e
 cd ..
 ```
 
-**Step 5, documented start** (same shell). Start the API, check that `/health` reports healthy, and stop it. If a check fails, Step 1's `set -e` exits the shell and the `EXIT` trap stops the API:
+**Step 5, documented start** (same shell). Create a private log directory before starting the API so the log is not written to a predictable shared path. If you set `TMPDIR`, use an absolute path to a private directory you own or a system-managed sticky directory such as `/tmp`.
+
+```bash
+step5_umask=$(umask)
+step5_tmpdir_set=${TMPDIR+x}
+step5_tmpdir=${TMPDIR-}
+umask 077
+step5_dir=$(mktemp -d -- "${TMPDIR:-/tmp}/epiinfo-step5.XXXXXXXXXX")
+trap 'if [ -f "$step5_dir/epiinfo-api.log" ]; then cat -- "$step5_dir/epiinfo-api.log" >&2 || true; fi; rm -rf -- "$step5_dir"' ERR
+chmod -- u=rwx,go=,g-s "$step5_dir"
+export TMPDIR="$step5_dir"
+printf 'Step 5 log: %s\n' "$TMPDIR/epiinfo-api.log"
+```
+
+Start the API, check that `/health` reports healthy, and stop it:
 
 ```bash
 dotnet run --project src/EpiInfo.Api/EpiInfo.Api.csproj --no-build --no-launch-profile > "${TMPDIR:-/tmp}/epiinfo-api.log" 2>&1 &
@@ -130,11 +177,21 @@ curl -fsS http://127.0.0.1:5000/health | grep -q '"healthy"'
 kill "$API_PID"; wait "$API_PID" || true
 ```
 
-Once the block succeeds, disarm the cleanup trap before using the shell again, so it cannot signal a reused PID when the shell exits:
+Once the block succeeds, disarm the cleanup trap so it cannot signal a reused PID, remove the private directory, and restore `TMPDIR` and the umask:
 
 ```bash
 trap - EXIT
+trap - ERR
+rm -rf -- "$step5_dir"
+if [ "$step5_tmpdir_set" = x ]; then
+  export TMPDIR="$step5_tmpdir"
+else
+  unset TMPDIR
+fi
+umask "$step5_umask"
 ```
+
+If startup or a health check fails, the `ERR` trap prints the API log to stderr if it exists and removes the private directory; Step 1's `set -e` exits the shell, and the `EXIT` trap stops the API if it is still running.
 
 To use the application, start the API with `dotnet run --project src/EpiInfo.Api/EpiInfo.Api.csproj --no-launch-profile` and open `http://127.0.0.1:5000`. `dotnet run --project` makes `src/EpiInfo.Api` the content root, so `appsettings.json` and the default `Client:DistPath` resolve, and the API serves the client that `npm run build` wrote to `web/dist`.
 
@@ -186,6 +243,17 @@ In `web/`, `npm run lint` runs three stages in order and stops at the first fail
 3. **Test discovery** (`node scripts/test-lists.mjs`) runs `vitest list --filesOnly` and `playwright test --list` without starting a server or browser; it needs no API or database. Vitest must list at least one test file and only files matching `src/**/*.test.ts(x)`, never files under `e2e/`. Playwright must list exactly one test in `e2e/smoke.spec.js`. The script reports violations followed by `test lists: FAILED`.
 
 ### Docker image (optional)
+
+> **Warning:** The pinned base images `mcr.microsoft.com/dotnet/sdk:10.0.404-noble`
+> and `mcr.microsoft.com/dotnet/aspnet:10.0.15-noble` predate Microsoft's [.NET 10.0.16 / SDK 10.0.405 security release](https://github.com/dotnet/core/blob/main/release-notes/10.0/10.0.16/10.0.16.md)
+> (CVE-2026-136567, CVE-2026-136570, CVE-2026-133296, CVE-2026-136581).
+> Use this image only for local, trusted evaluation on a single host. Do not push it to a registry,
+> share, deploy or distribute it, or run it where other users or networks can reach it.
+>
+> For any other use, follow Step 5 and "To use the application" in the [clean-checkout sequence](#clean-checkout-sequence):
+> run the API with `dotnet run` on a host with .NET SDK 10.0.405 or later in the 10.0.4xx band
+> and .NET and ASP.NET Core runtimes 10.0.16 or later. Moving the image to patched tags requires
+> changing the project's pinned versions; see [G-11](docs/parity-notes.md#gaps).
 
 The image holds the API and the built client. It is built from the committed tree only: `git archive` sends `HEAD`, so local `bin/`, `obj/`, `node_modules/` and `dist/` never enter it, and uncommitted changes are not included. With `ConnectionStrings__EpiInfo` exported as in step 1:
 

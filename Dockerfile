@@ -41,6 +41,8 @@ RUN npm run build
 # repository layout is kept, because Directory.Packages.props enables central package versions
 # only for projects whose directory relative to it starts with src/ or tests/.
 # Copy the restore manifests first so source edits do not invalidate the restore layer.
+# The pinned SDK tag predates the .NET 10.0.16 / SDK 10.0.405 security release. The image is for
+# local, trusted evaluation only; see README "Docker image (optional)" and docs/parity-notes.md G-11.
 FROM mcr.microsoft.com/dotnet/sdk:10.0.404-noble AS build
 ENV DOTNET_CLI_TELEMETRY_OPTOUT=1 \
     DOTNET_NOLOGO=1
@@ -55,6 +57,7 @@ COPY src/ src/
 RUN dotnet publish src/EpiInfo.Api/EpiInfo.Api.csproj -c Release --no-restore -o /app
 
 # Runtime. /app is the content root, so the published appsettings.json supplies the listen URL.
+# The pinned runtime tag also predates that release; see the local evaluation restriction above.
 FROM mcr.microsoft.com/dotnet/aspnet:10.0.15-noble AS final
 WORKDIR /app
 COPY --from=build /app ./
