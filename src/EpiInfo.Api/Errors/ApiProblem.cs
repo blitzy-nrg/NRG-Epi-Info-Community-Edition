@@ -65,7 +65,10 @@ public static class ProblemCodes
     /// <summary>503: SQL Server unreachable, a login failure, a deadlock, a command timeout or an unconfirmed commit.</summary>
     public const string DatabaseUnavailable = "database_unavailable";
 
-    /// <summary>404: an <c>/api</c> or <c>/openapi</c> path that no endpoint matches.</summary>
+    /// <summary>
+    /// 404: an unanswered path with a reserved first segment (<c>api</c>, <c>openapi</c> or <c>health</c>,
+    /// ignoring case).
+    /// </summary>
     public const string NotFound = "not_found";
 
     /// <summary>405: a known path called with a method it does not accept.</summary>

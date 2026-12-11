@@ -445,6 +445,8 @@ public sealed class ClientHostingTests : IAsyncLifetime
     [InlineData("/Api/nope")]
     [InlineData("/openapi/nope")]
     [InlineData("/openapi/v2.json")]
+    [InlineData("/health/nope")]
+    [InlineData("/HEALTH/file.txt")]
     public async Task An_unmatched_reserved_path_is_a_not_found_problem(string path)
     {
         using var response = await GetAsync(Host, path);

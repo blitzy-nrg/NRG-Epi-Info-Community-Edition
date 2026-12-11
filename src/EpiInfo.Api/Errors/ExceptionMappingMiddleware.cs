@@ -57,7 +57,7 @@ namespace EpiInfo.Api.Errors;
 /// <list type="table">
 /// <listheader><term>Status</term><description>Response</description></listheader>
 /// <item>
-/// <term>404 on a path classified as <c>api</c> or <c>openapi</c> by the shared reserved-path rule</term>
+/// <term>404 on an unanswered path reserved by the shared rule (<c>api</c>, <c>openapi</c> or <c>health</c>)</term>
 /// <description>404 <c>not_found</c>; any other 404, such as a client route, is left untouched.</description>
 /// </item>
 /// <item>
@@ -393,11 +393,10 @@ public sealed partial class ExceptionMappingMiddleware(RequestDelegate next, ILo
         (context.GetEndpoint() as RouteEndpoint)?.RoutePattern.RawText;
 
     /// <summary>
-    /// True when hosting classifies the first segment of <paramref name="path"/> as <c>api</c> or
-    /// <c>openapi</c>. A <c>health</c> segment is reserved for hosting but is not a problem segment.
+    /// True when the shared hosting rule reserves the first segment of <paramref name="path"/>:
+    /// <c>api</c>, <c>openapi</c> or <c>health</c>, ignoring case.
     /// </summary>
-    private static bool HasProblemSegment(PathString path) =>
-        SpaFallbackConstraint.ClassifyFirstSegment(path) is ReservedPathSegment.Api or ReservedPathSegment.OpenApi;
+    private static bool HasProblemSegment(PathString path) => SpaFallbackConstraint.IsReserved(path);
 
     private static string TypeNameOf(Exception ex)
     {

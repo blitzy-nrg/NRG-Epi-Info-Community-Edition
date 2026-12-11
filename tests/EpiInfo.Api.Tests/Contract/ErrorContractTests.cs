@@ -1563,6 +1563,7 @@ public sealed class ErrorContractTests
     [InlineData("/openapi/v2.json", "v2")]
     [InlineData("/openapi/%3Cb%3Eopenapi-sentinel%3C%2Fb%3E.json", "openapi-sentinel")]
     [InlineData("/api/forms/903/records/at/1/extra", null)]
+    [InlineData("/health/nope", null)]
     public async Task A_path_no_endpoint_matches_is_not_found(string path, string? documentName)
     {
         await using var host = await StartAsync(new FakeDataStore());
