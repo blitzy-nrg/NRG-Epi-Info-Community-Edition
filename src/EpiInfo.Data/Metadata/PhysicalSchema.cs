@@ -84,7 +84,10 @@ internal sealed record FormTableNames(int ViewId, string Name, IReadOnlyList<int
 internal sealed record ResolvedPage(int PageId, int Position, string? Table, string? GlobalRecordIdColumn);
 
 /// <summary>The resolved code table of a legal-values field, in catalog spellings.</summary>
-/// <param name="Table">The code table, matched from <c>metaFields.SourceTableName</c>.</param>
+/// <param name="Table">
+/// The table matched from <c>metaFields.SourceTableName</c>. Its catalog name starts with <c>code</c> ignoring case,
+/// no form claims it as its base or page table, and it has no <c>GlobalRecordId</c> column.
+/// </param>
 /// <param name="Column">The displayed and stored column, matched from <c>metaFields.TextColumnName</c>.</param>
 /// <param name="SqlTypeName">The column's base system type name, or empty when the catalog reports none.</param>
 internal sealed record CodeTableRef(string Table, string Column, string SqlTypeName);
@@ -101,7 +104,9 @@ internal sealed record CodeTableRef(string Table, string Column, string SqlTypeN
 /// One entry per <c>metaPages</c> row, in the order of <see cref="RawFormMetadata.Pages"/>. Only tables that pass
 /// both the ownership and page-role checks have a catalog spelling and key.
 /// </param>
-/// <param name="CodeTables">The resolved code tables only, keyed by <c>metaFields.FieldId</c>.</param>
+/// <param name="CodeTables">
+/// Resolved sources that pass the code-table check, keyed by <c>metaFields.FieldId</c>.
+/// </param>
 /// <param name="Notes">
 /// The "Seeded schema" findings in a fixed order: base table, base columns, pages, fields, code tables.
 /// </param>
@@ -139,6 +144,8 @@ internal static class PhysicalSchema
     private const int AsciiCodePage = 20127;
 
     private const string SchemaParameter = "schema";
+
+    private const string CodeTablePrefix = "code";
 
     // No filter on a table or column name, and ordered by ids only, so collation plays no part.
     // Joining sys.types on user_type_id = system_type_id yields the base system type of an alias type.
@@ -204,6 +211,9 @@ internal static class PhysicalSchema
     /// table to search; <see cref="FieldTypeMapper"/> determines system status by type name. A field whose page has no
     /// usable table gets <see cref="ColumnStatus.NoPageTable"/>; otherwise its name is matched among its page table's
     /// columns. A plain missing column is not noted; labels and groups have none by design.</description></item>
+    /// <item><description>A resolved option source is not read and gets a field note if any form claims it as its
+    /// base or page table, if it has a <c>GlobalRecordId</c> column, or if its catalog name does not start with
+    /// <c>code</c> ignoring case.</description></item>
     /// </list>
     /// </remarks>
     /// <param name="catalog">The rows <see cref="ReadCatalogAsync"/> returned, or synthetic rows of that shape.</param>
@@ -252,7 +262,8 @@ internal static class PhysicalSchema
         var pageTables = new Dictionary<int, CatalogTable>();
         var pages = ResolvePages(tables, raw, tableClaims, pageTables, notes);
         var fields = ResolveFields(raw.Fields, pageTables, notes);
-        var codeTables = ResolveCodeTables(tables, fields, notes);
+        var codeTableClaims = IndexCodeTableClaims(tables, raw, tableClaims);
+        var codeTables = ResolveCodeTables(tables, fields, codeTableClaims, notes);
 
         return new SchemaResolution(
             raw with { Fields = Array.AsReadOnly(fields) },
@@ -288,6 +299,33 @@ internal static class PhysicalSchema
         }
 
         return (bases, all);
+    }
+
+    private static Dictionary<string, TableClaim> IndexCodeTableClaims(
+        NameIndex<CatalogTable> tables, RawFormMetadata raw, IReadOnlyDictionary<string, TableClaim> otherClaims)
+    {
+        // Keep this form's claims even when a conflict or an invalid layout makes a table unusable.
+        var claims = new Dictionary<string, TableClaim>(StringComparer.Ordinal);
+        var formName = raw.View.Name;
+        if (tables.Match(formName).Value is { } baseTable)
+        {
+            claims.Add(baseTable.Name, new TableClaim(formName, PageId: null));
+        }
+
+        foreach (var page in raw.Pages)
+        {
+            if (tables.Match(formName + page.PageId.ToString(CultureInfo.InvariantCulture)).Value is { } pageTable)
+            {
+                claims.TryAdd(pageTable.Name, new TableClaim(formName, page.PageId));
+            }
+        }
+
+        foreach (var (name, claim) in otherClaims)
+        {
+            claims.TryAdd(name, claim);
+        }
+
+        return claims;
     }
 
     private static CatalogTable? ResolveBaseTable(
@@ -390,11 +428,7 @@ internal static class PhysicalSchema
                         case { Value: { } key }:
                             if (tableClaims.TryGetValue(table.Name, out var claim))
                             {
-                                var claimedRole = claim.PageId is int claimedPageId
-                                    ? $"the page table for page {claimedPageId.ToString(CultureInfo.InvariantCulture)} "
-                                        + $"of form {claim.FormName}"
-                                    : $"the base table of form {claim.FormName}";
-                                notes.Add(null, $"Page table {table.Name} for page {pageId} is also {claimedRole}; {LeftOut}.");
+                                notes.Add(null, $"Page table {table.Name} for page {pageId} is also {claim.Role}; {LeftOut}.");
                                 break;
                             }
 
@@ -485,7 +519,10 @@ internal static class PhysicalSchema
     }
 
     private static Dictionary<int, CodeTableRef> ResolveCodeTables(
-        NameIndex<CatalogTable> tables, RawField[] fields, NoteList notes)
+        NameIndex<CatalogTable> tables,
+        RawField[] fields,
+        IReadOnlyDictionary<string, TableClaim> tableClaims,
+        NoteList notes)
     {
         const string NotRead = "its option list is not read";
         var codeTables = new Dictionary<int, CodeTableRef>();
@@ -501,6 +538,12 @@ internal static class PhysicalSchema
             switch (tables.Match(field.SourceTableName))
             {
                 case { Value: { } table }:
+                    if (CodeSourceRejection(table, tableClaims) is { } reason)
+                    {
+                        notes.Add(field.Name, $"Source table {table.Name} of {field.Name} {reason}; {NotRead}.");
+                        break;
+                    }
+
                     switch (table.Columns.Match(field.TextColumnName))
                     {
                         case { Value: { } column }:
@@ -529,6 +572,22 @@ internal static class PhysicalSchema
         return codeTables;
     }
 
+    private static string? CodeSourceRejection(CatalogTable table, IReadOnlyDictionary<string, TableClaim> tableClaims)
+    {
+        if (tableClaims.TryGetValue(table.Name, out var claim))
+        {
+            return $"is {claim.Role}, not a code table";
+        }
+
+        if (table.Columns.Match(BaseColumnNames.GlobalRecordId).Kind != MatchKind.Missing)
+        {
+            return $"has a {BaseColumnNames.GlobalRecordId} column, which marks a form data table";
+        }
+
+        return table.Name.StartsWith(CodeTablePrefix, StringComparison.OrdinalIgnoreCase)
+            ? null
+            : $"does not start with {CodeTablePrefix}, the Epi Info code-table prefix";
+    }
 
     // Groups the rows by table, ordinally, keeping the catalog order of tables and of their columns.
     private static CatalogTable[] IndexCatalog(IReadOnlyList<CatalogRow> catalog)
@@ -669,7 +728,12 @@ internal static class PhysicalSchema
     private sealed record CatalogTable(string Name, NameIndex<CatalogColumn> Columns);
 
     // A null page id identifies a base claim.
-    private readonly record struct TableClaim(string FormName, int? PageId);
+    private readonly record struct TableClaim(string FormName, int? PageId)
+    {
+        public string Role => PageId is int pageId
+            ? $"the page table for page {pageId.ToString(CultureInfo.InvariantCulture)} of form {FormName}"
+            : $"the base table of form {FormName}";
+    }
 
     // Dapper binds settable properties by column name, whatever the SQL type's exact CLR mapping.
     private sealed class CatalogRowData

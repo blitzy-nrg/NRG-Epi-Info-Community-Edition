@@ -202,6 +202,71 @@ public sealed class StatementBuilderTests
         Assert.Contains("p1.[loosestoolsperday] AS [f9]", rows, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData("Synth", "FirstSaveLogonName",
+        "Source table Synth of AlternateChoice is the base table of form Synth, not a code table")]
+    [InlineData("SYNTH12", "Notes",
+        "Source table Synth12 of AlternateChoice is the page table for page 12 of form Synth, not a code table")]
+    [InlineData("Other", "LastSaveLogonName",
+        "Source table Other of AlternateChoice is the base table of form Other, not a code table")]
+    [InlineData("Other3", "Details",
+        "Source table Other3 of AlternateChoice is the page table for page 3 of form Other, not a code table")]
+    [InlineData("codeBook", "FirstSaveLogonName",
+        "Source table codeBook of AlternateChoice is the base table of form codeBook, not a code table")]
+    [InlineData("codeStale", "Details",
+        "Source table codeStale of AlternateChoice has a GlobalRecordId column, which marks a form data table")]
+    [InlineData("codeOrphan", "Details",
+        "Source table codeOrphan of AlternateChoice has a GlobalRecordId column, which marks a form data table")]
+    [InlineData("metaFields", "Name",
+        "Source table metaFields of AlternateChoice does not start with code, the Epi Info code-table prefix")]
+    [InlineData("Lookup", "Name",
+        "Source table Lookup of AlternateChoice does not start with code, the Epi Info code-table prefix")]
+    [InlineData("CodeYesNo", "Answer", null)]
+    public void Legal_values_only_resolve_sources_with_the_code_table_role(
+        string source, string textColumn, string? expectedRejection)
+    {
+        var raw = Raw();
+        var field = Field(140, "AlternateChoice", 5, 11, "Legal Values", source: source, textColumn: textColumn);
+        CatalogRow[] catalog =
+        [
+            .. Catalog(),
+            .. OwnershipBaseCatalog("Other"),
+            .. OwnershipBaseCatalog("codeBook").Where(row => row.ColumnName != "GlobalRecordId"),
+            new("Synth11", field.Name, "nvarchar", 40),
+            new("Other3", "GlobalRecordId", "nvarchar", 510),
+            new("Other3", "Details", "nvarchar", 40),
+            new("codeStale", "globalrecordid", "nvarchar", 510),
+            new("codeStale", "GLOBALRECORDID", "nvarchar", 510),
+            new("codeStale", "Details", "nvarchar", 40),
+            new("codeOrphan", "GlobalRecordId", "nvarchar", 510),
+            new("codeOrphan", "Details", "nvarchar", 40),
+            new("metaFields", "Name", "nvarchar", 40),
+            new("Lookup", "Name", "nvarchar", 40),
+            new("CODEyesno", "answer", "nvarchar", 40),
+        ];
+
+        // The current form's page claim wins for option-source diagnostics even when the page itself is unusable.
+        var resolution = PhysicalSchema.Resolve(catalog, raw with { Fields = [.. raw.Fields, field] },
+            [new(2, "Other", [3]), new(3, "codeBook", []), new(4, "Synth12", [])]);
+
+        var resolvedField = Assert.Single(resolution.Raw.Fields, item => item.FieldId == field.FieldId);
+        Assert.Equal(FieldType.LegalValues, FieldTypeMapper.Map(resolvedField).Type);
+        var fieldNotes = resolution.Notes.Where(note => note.Field == field.Name);
+        if (expectedRejection is null)
+        {
+            Assert.Equal(new CodeTableRef("CODEyesno", "answer", "nvarchar"), resolution.CodeTables[field.FieldId]);
+            Assert.Empty(fieldNotes);
+        }
+        else
+        {
+            Assert.DoesNotContain(field.FieldId, resolution.CodeTables.Keys);
+            Assert.Equal(new MetadataNote(MetadataNote.SeededSchema, FormName, field.Name,
+                expectedRejection + "; its option list is not read."), Assert.Single(fieldNotes));
+        }
+
+        Assert.Equal(new CodeTableRef("codeloosestoolsperday", "loosestoolsperday", "nvarchar"), resolution.CodeTables[111]);
+    }
+
     [Fact]
     public void Two_case_insensitive_candidates_without_an_ordinal_match_leave_the_field_unsupported()
     {
