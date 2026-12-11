@@ -575,8 +575,7 @@ public static class FormDefinitionBuilder
                 {
                     notes.SeededSchema(null, string.Create(
                         CultureInfo.InvariantCulture,
-                        $"Page table for page {pageId} ({formName}{pageId}) not found; "
-                        + $"its data fields are unsupported."));
+                        $"Page {pageId} ({formName}{pageId}) has no usable page table; its data fields are unsupported."));
                 }
 
                 break;

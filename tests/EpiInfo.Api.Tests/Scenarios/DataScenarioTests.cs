@@ -466,7 +466,6 @@ internal static class ScenarioApi
     private static string Invariant(FormattableString text) => FormattableString.Invariant(text);
 }
 
-
 /// <summary>
 /// SC-9, P0 half: the in-scope <c>save</c>, <c>load</c> and <c>navigate</c> scenarios of
 /// <c>testdata/scenarios/check_code_scenarios.json</c>, run through the real API against the seeded
@@ -635,7 +634,6 @@ public sealed class DataScenarioTests : IAsyncLifetime
         Assert.Empty(remainingGaps);
     }
 
-
     // save: POST the given values as written; the API answers 400 validation_failed whose errors name exactly the
     // expected field in its stored casing, and the base table holds as many rows after the call as before it.
     private async Task AssertSaveRejectedAsync(Scenario scenario, string form, int viewId, CancellationToken ct)
@@ -765,7 +763,6 @@ public sealed class DataScenarioTests : IAsyncLifetime
                 string.Join(", ", ScenarioApi.RowDifferences(was, now)));
         }
     }
-
 
     // navigate (DATA-02): the first seeded record, in UniqueKey order, with the given stored status. It is retained
     // (GET by id answers its stored values), marked deleted (recStatus 0), counted only with deleted records, and

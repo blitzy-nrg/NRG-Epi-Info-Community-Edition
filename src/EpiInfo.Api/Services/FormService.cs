@@ -148,8 +148,8 @@ public sealed class FormService
     }
 
     // A block attached to a label, group or unsupported field is never run, because such a field raises no event
-    // and the field-event endpoint rejects it. Blocks on data fields add nothing here, and blocks on system or
-    // unknown names are left to the interpreter's own diagnostics.
+    // and the field-event endpoint rejects it. Blocks on data fields add no warning here. Blocks on system or unknown
+    // names get no warning for the target either: the endpoint rejects those names, so the blocks can never be raised.
     private static Diagnostic? UnreachableBlockWarning(FormIndex index, string formName, CheckCodeBlock block)
     {
         if (index.Resolve(block.Field) is not { Class: FieldClass.NonData, Field: { } field } resolution)

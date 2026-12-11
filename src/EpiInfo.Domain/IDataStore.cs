@@ -3,11 +3,16 @@ using EpiInfo.Domain.Contracts;
 namespace EpiInfo.Domain;
 
 /// <summary>
-/// The persistence seam of the Data Entry application. Every read and write of form metadata and collected
-/// records goes through it, so the API services never run SQL and the contract tests can run over an
-/// in-memory implementation.
+/// The persistence seam of the Data Entry application. Every read and write of collected records, and every
+/// metadata read the API services make, goes through the store, so the API services never run SQL and the
+/// contract tests can run over an in-memory implementation.
 /// </summary>
 /// <remarks>
+/// <para>
+/// The permission boundary <see cref="EpiInfo.Domain.Permissions.IFormPermissions"/> has its own SQL Server
+/// implementation. Its <c>PermissionReader</c> reads the form structure through <c>MetadataReader</c> to
+/// resolve the base and page table names it checks with <c>HAS_PERMS_BY_NAME</c>.
+/// </para>
 /// <para>
 /// The member list is the application's fixed store contract; implementations (<c>SqlServerDataStore</c>
 /// over SQL Server, and the in-memory fake of the API tests) honour every rule below, so the services can

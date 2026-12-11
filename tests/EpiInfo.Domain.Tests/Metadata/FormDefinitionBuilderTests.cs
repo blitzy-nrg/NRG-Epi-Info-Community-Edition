@@ -390,9 +390,9 @@ public sealed class FormDefinitionBuilderTests
             new[]
             {
                 new MetadataNote(MetadataNote.SeededSchema, FormName, null,
-                    "Page table for page 11 (Synth11) not found; its data fields are unsupported."),
+                    "Page 11 (Synth11) has no usable page table; its data fields are unsupported."),
                 new MetadataNote(MetadataNote.SeededSchema, FormName, null,
-                    "Page table for page 12 (Synth12) not found; its data fields are unsupported."),
+                    "Page 12 (Synth12) has no usable page table; its data fields are unsupported."),
             },
             result.Notes.Where(note => note.Section == MetadataNote.SeededSchema));
     }

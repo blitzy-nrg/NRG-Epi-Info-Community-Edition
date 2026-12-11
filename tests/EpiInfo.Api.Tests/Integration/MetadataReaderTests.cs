@@ -452,7 +452,6 @@ public sealed class MetadataReaderTests : IDisposable
             $"{form}: option values must match their zero-based indexes.");
     }
 
-
     /// <summary>
     /// C-30: a text-family field's <c>maxLength</c> is the smaller of a positive <c>metaFields.MaxLength</c> and
     /// the column's fixed character capacity, the metadata value alone for an unbounded column, and null for a
@@ -567,7 +566,6 @@ public sealed class MetadataReaderTests : IDisposable
         output.WriteLine($"Environment: database collation {collation.SingleOrDefault() ?? "(unknown)"}");
         output.WriteLine($"Assumptions: metaFields rows of type Relate (FieldTypeId 20): {relateFields.SingleOrDefault()}");
     }
-
 
     // The test's own statement of the mapping rules, applied in order: encryption, the unsupported names, the
     // aliases, then the column rule. An aliased data type whose column is missing or ambiguous in its page table is
