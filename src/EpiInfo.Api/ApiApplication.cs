@@ -19,6 +19,7 @@ using Microsoft.AspNetCore.HostFiltering;
 using Microsoft.AspNetCore.Http.Json;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using Microsoft.Net.Http.Headers;
 using Microsoft.OpenApi;
 
 namespace EpiInfo.Api;
@@ -119,6 +120,7 @@ public static class ApiApplication
         {
             // The default loader can add listeners on reload alongside Listen. Use only the validated endpoint.
             options.ConfigurationLoader = null;
+            options.AddServerHeader = false;
             options.Limits.MaxRequestBodySize = MaxRequestBodyBytes;
             options.Limits.MaxRequestLineSize = MaxRequestLineBytes;
             options.Listen(IPAddress.Loopback, port);
@@ -135,6 +137,7 @@ public static class ApiApplication
         }
 
         app.UseMiddleware<ExceptionMappingMiddleware>();
+        app.Use(ApplyResponseHeaders);
         app.UseRouting();
         app.Use(LoopbackGuard.ValidateRequestAuthority);
         ClientAssets.TryUse(app);
@@ -167,6 +170,27 @@ public static class ApiApplication
         {
             // Startup can proceed while any remaining read unwinds.
         }
+    }
+
+    /// <summary>Adds browser security headers and defaults to no-store when no cache policy was selected.</summary>
+    private static Task ApplyResponseHeaders(HttpContext context, RequestDelegate next)
+    {
+        // Exception mapping clears headers before writing a problem. Apply the policy when the response starts.
+        context.Response.OnStarting(static state =>
+        {
+            var headers = ((HttpResponse)state).Headers;
+            headers[HeaderNames.XContentTypeOptions] = "nosniff";
+            headers[HeaderNames.XFrameOptions] = "DENY";
+            headers[HeaderNames.ContentSecurityPolicy] = "frame-ancestors 'none'";
+            if (!headers.ContainsKey(HeaderNames.CacheControl))
+            {
+                headers[HeaderNames.CacheControl] = "no-store";
+            }
+
+            return Task.CompletedTask;
+        }, context.Response);
+
+        return next(context);
     }
 
     private static async Task WarmFormsAsync(IServiceProvider services, CancellationToken ct)

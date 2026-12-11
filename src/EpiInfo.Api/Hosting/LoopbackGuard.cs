@@ -1,11 +1,13 @@
 using System.Globalization;
 using System.Net;
+using System.Text;
 using EpiInfo.Api.Endpoints;
 using EpiInfo.Api.Errors;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Options;
+using Microsoft.Net.Http.Headers;
 
 namespace EpiInfo.Api.Hosting;
 
@@ -74,14 +76,20 @@ public static class LoopbackGuard
     }
 
     /// <summary>
-    /// Rejects other HTTP authorities after route selection and before any endpoint or static file can serve content,
-    /// even on a loopback connection.
+    /// Rejects non-local authorities on all requests and explicit non-local origins on unsafe requests that
+    /// an application endpoint will handle, before serving content or reading a request body.
     /// </summary>
+    /// <remarks>
+    /// Runs after routing. The Origin check allows HTTP origins on <c>127.0.0.1</c>, <c>localhost</c>, or
+    /// <c>[::1]</c>. It leaves unmatched paths and routing's 405 and 415 rejections to the status branch,
+    /// and does not require an Origin from command-line clients.
+    /// </remarks>
     internal static Task ValidateRequestAuthority(HttpContext context, RequestDelegate next)
     {
         // A browser may resolve a different hostname to loopback and treat the request as same-origin.
         // Compare the host as received; do not decode or normalize it into a different name.
-        var authority = new HostString(context.Request.Headers.Host.ToString());
+        var request = context.Request;
+        var authority = new HostString(request.Headers.Host.ToString());
         if (!IsAllowedRequestAuthority(authority))
         {
             if (HealthEndpoint.Serves(context))
@@ -92,7 +100,69 @@ public static class LoopbackGuard
             throw ApiProblemException.BadRequest("Host", "The Host header must name 127.0.0.1 or localhost.");
         }
 
+        var method = request.Method;
+        if (context.GetEndpoint() is RouteEndpoint
+            && !HttpMethods.IsGet(method) && !HttpMethods.IsHead(method)
+            && !HttpMethods.IsOptions(method) && !HttpMethods.IsTrace(method)
+            && request.Headers.TryGetValue(HeaderNames.Origin, out var origins)
+            && (origins.Count != 1 || !IsAllowedRequestOrigin(origins[0])))
+        {
+            throw ApiProblemException.BadRequest(
+                HeaderNames.Origin, "Requests that change data must come from a page served by 127.0.0.1, ::1 or localhost.");
+        }
+
         return next(context);
+    }
+
+    private static bool IsAllowedRequestOrigin(string? origin)
+    {
+        // Compare the raw host spelling rather than using Uri, which can normalize other IP spellings.
+        var text = origin.AsSpan();
+        if (!text.StartsWith(HttpScheme, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        var authority = text[HttpScheme.Length..];
+        int hostEnd;
+        if (!authority.IsEmpty && authority[0] == '[')
+        {
+            var closingBracket = authority.IndexOf(']');
+            if (closingBracket < 0 || !authority[..(closingBracket + 1)].SequenceEqual("[::1]"))
+            {
+                return false;
+            }
+
+            hostEnd = closingBracket + 1;
+        }
+        else
+        {
+            var colon = authority.IndexOf(':');
+            hostEnd = colon < 0 ? authority.Length : colon;
+            var host = authority[..hostEnd];
+            if (!host.SequenceEqual(LoopbackHost) && !Ascii.EqualsIgnoreCase(host, "localhost"))
+            {
+                return false;
+            }
+        }
+
+        var suffix = authority[hostEnd..];
+        if (suffix.IsEmpty)
+        {
+            return true;
+        }
+
+        if (suffix[0] != ':')
+        {
+            return false;
+        }
+
+        // Vite rewrites Host for the IPv4 API even when serving the client on ::1.
+        // The browser's Origin port need not match the rewritten Host.
+        var port = suffix[1..];
+        return port.Length is > 0 and <= MaxPortDigits
+            && !port.ContainsAnyExceptInRange('0', '9')
+            && ushort.TryParse(port, NumberStyles.None, CultureInfo.InvariantCulture, out _);
     }
 
     /// <summary>

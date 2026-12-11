@@ -14,14 +14,15 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Microsoft.Net.Http.Headers;
 using Xunit;
 
 namespace EpiInfo.Api.Tests.Contract;
 
 /// <summary>
-/// The API's security limits: it listens on <c>http://127.0.0.1:&lt;port&gt;</c> only, answers cross-origin requests
-/// without CORS headers, and never lets the connection string, SQL text or a field value reach a response or a log
-/// entry, in the Production and the Development environment alike; no API settings file holds a connection string.
+/// The API's security limits: loopback-only listening, no CORS, local origins on unsafe requests, and browser
+/// security and cache headers. The connection string, SQL text and field values never reach responses or logs in
+/// Production or Development; no API settings file holds a connection string.
 /// </summary>
 /// <remarks>
 /// No test needs a database. All SQL connection attempts target the closed port <c>127.0.0.1,1</c> with
@@ -52,6 +53,13 @@ public sealed class SecurityTests
         "ASPNETCORE_HTTPS_PORTS",
         "DOTNET_HTTP_PORTS",
         "DOTNET_HTTPS_PORTS",
+    ];
+
+    private static readonly (string Method, HttpStatusCode Status, string StoreMethod)[] RecordWrites =
+    [
+        (HttpMethods.Post, HttpStatusCode.Created, nameof(IDataStore.CreateRecordAsync)),
+        (HttpMethods.Put, HttpStatusCode.OK, nameof(IDataStore.UpdateRecordAsync)),
+        (HttpMethods.Delete, HttpStatusCode.NoContent, nameof(IDataStore.SoftDeleteRecordAsync)),
     ];
 
     [Theory]
@@ -343,6 +351,87 @@ public sealed class SecurityTests
     }
 
     [Theory]
+    [InlineData(FormsPath, HttpStatusCode.OK, null)]
+    [InlineData("/api/nope", HttpStatusCode.NotFound, ProblemCodes.NotFound)]
+    [InlineData(FormsPath, HttpStatusCode.InternalServerError, ProblemCodes.InternalError)]
+    [InlineData(FormsPath, HttpStatusCode.ServiceUnavailable, ProblemCodes.DatabaseUnavailable)]
+    [InlineData("/health", HttpStatusCode.OK, null)]
+    [InlineData("/health", HttpStatusCode.ServiceUnavailable, null)]
+    [InlineData("/openapi/v1.json", HttpStatusCode.OK, null)]
+    public async Task Api_health_and_openapi_responses_have_security_headers_and_are_not_stored(
+        string path, HttpStatusCode status, string? problemCode)
+    {
+        var store = new FakeDataStore(FakeForms.WithRecords());
+        if (status == HttpStatusCode.InternalServerError)
+        {
+            store.FailWith(_ => FakeFailures.SqlLeak(Guid.NewGuid().ToString("N"), "fv-" + Guid.NewGuid()));
+        }
+
+        var options = status == HttpStatusCode.ServiceUnavailable
+            ? new ApiHostOptions { Connection = ApiHostConnection.ClosedPort(Guid.NewGuid().ToString("N")) }
+            : new ApiHostOptions { DataStore = store };
+        await using var host = await ApiHost.StartAsync(options);
+        using var response = await ContractHttp.SendAsync(host.Client, HttpMethod.Get, path);
+
+        Assert.Equal(status, response.StatusCode);
+        if (problemCode is not null)
+        {
+            await ProblemAssert.AssertProblemAsync(response, (int)status, problemCode);
+        }
+        else
+        {
+            Assert.Equal(ContractHttp.JsonMediaType, response.Content.Headers.ContentType?.MediaType);
+        }
+
+        AssertResponseHeaders(response, "no-store");
+    }
+
+    [Theory]
+    [InlineData("/", "no-cache")]
+    [InlineData("/client-route", "no-cache")]
+    [InlineData("/assets/app.js", "public, max-age=31536000, immutable")]
+    public async Task Client_files_keep_their_cache_policy_with_security_headers(string path, string cacheControl)
+    {
+        var dist = Directory.CreateTempSubdirectory("epiinfo-response-headers-");
+        try
+        {
+            dist.CreateSubdirectory("assets");
+            await File.WriteAllTextAsync(Path.Combine(dist.FullName, "index.html"), "<!doctype html><title>Local client</title>");
+            await File.WriteAllTextAsync(Path.Combine(dist.FullName, "assets", "app.js"), "export const ready = true;");
+            await using var host = await ApiHost.StartAsync(new ApiHostOptions
+            {
+                DataStore = new FakeDataStore(),
+                Settings = new Dictionary<string, string?> { [ClientAssets.DistPathKey] = dist.FullName },
+            });
+
+            using var response = await ContractHttp.SendAsync(host.Client, HttpMethod.Get, path);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            AssertResponseHeaders(response, cacheControl);
+
+            var etag = response.Headers.ETag;
+            Assert.NotNull(etag);
+            using var revalidated = await ContractHttp.SendAsync(
+                host.Client, HttpMethod.Get, path, headers: [new(HeaderNames.IfNoneMatch, etag.ToString())]);
+            Assert.Equal(HttpStatusCode.NotModified, revalidated.StatusCode);
+            AssertResponseHeaders(revalidated, cacheControl);
+        }
+        finally
+        {
+            dist.Delete(recursive: true);
+        }
+    }
+
+    private static void AssertResponseHeaders(HttpResponseMessage response, string cacheControl)
+    {
+        var headers = response.Headers.NonValidated;
+        Assert.Equal("nosniff", Assert.Single(headers[HeaderNames.XContentTypeOptions]));
+        Assert.Equal("DENY", Assert.Single(headers[HeaderNames.XFrameOptions]));
+        Assert.Equal("frame-ancestors 'none'", Assert.Single(headers[HeaderNames.ContentSecurityPolicy]));
+        Assert.Equal(cacheControl, Assert.Single(headers[HeaderNames.CacheControl]));
+        Assert.False(headers.Contains(HeaderNames.Server));
+    }
+
+    [Theory]
     [InlineData(null)]
     [InlineData("")]
     public void A_missing_or_empty_authority_is_refused(string? authority)
@@ -396,6 +485,234 @@ public sealed class SecurityTests
         Assert.Equal(HttpStatusCode.MethodNotAllowed, response.StatusCode);
         Assert.Empty(store.WriteCalls);
         Assert.Equal(snapshotBefore, JsonSerializer.Serialize(store.Records(FakeForms.RecordsViewId)));
+    }
+
+    public static TheoryData<string, string, string?, string?, bool> RefusedWriteOrigins()
+    {
+        string[] origins =
+        [
+            CrossOrigin,
+            "null",
+            "",
+            "https://localhost",
+            "HTTP://localhost",
+            "http://127.0.0.1.nip.io",
+            "http://[0:0:0:0:0:0:0:1]",
+            "http://[::ffff:127.0.0.1]",
+            "http://[::2]",
+            "http://[::1",
+            "http://[::1]x",
+            "http://[::1]:",
+            "http://[::1]:65536",
+            "http://[::1]/",
+            "http://[::1]%25lo",
+            "http://localhost.",
+            "http://0x7f.0.0.1",
+            "http://localhost/",
+            "http://localhost:5173/path",
+            "http://user@localhost",
+            "http://localhost :5173",
+            "http://localhost:",
+            "http://localhost:65536",
+            "http://localhost:000000",
+            "http://localhost:+80",
+            "http://localhost:80?query",
+            "http://localhost:80#fragment",
+            "http://localhost, http://127.0.0.1",
+            "http://localhost http://127.0.0.1",
+        ];
+
+        var saveBody = ValuesBody(FakeForms.Name, "Local edit");
+        var cases = new TheoryData<string, string, string?, string?, bool>();
+        foreach (var (method, _, _) in RecordWrites)
+        {
+            var body = HttpMethods.IsDelete(method) ? null : saveBody;
+            foreach (var origin in origins)
+            {
+                cases.Add(method, origin, null, body, true);
+            }
+        }
+
+        var formPath = $"{FormsPath}/{FakeForms.RecordsViewId}";
+        cases.Add(HttpMethods.Post, CrossOrigin, null, saveBody, false);
+        cases.Add(HttpMethods.Post, CrossOrigin, $"{formPath}/records/search",
+            $$$"""{"criteria":[{"field":"{{{FakeForms.Name}}}","value":"Alpha"}]}""", true);
+        cases.Add(HttpMethods.Post, CrossOrigin, $"{formPath}/checkcode/field-event",
+            $$$"""{"event":"FieldBefore","fieldName":"{{{FakeForms.Name}}}","values":{}}""", true);
+        return cases;
+    }
+
+    [Theory]
+    [MemberData(nameof(RefusedWriteOrigins))]
+    public async Task A_routed_request_with_a_refused_origin_never_reaches_the_store(
+        string method, string origin, string? path, string? body, bool includeContentType)
+    {
+        var store = new FakeDataStore(FakeForms.WithRecords());
+        var snapshotBefore = JsonSerializer.Serialize(store.Records(FakeForms.RecordsViewId));
+        await using var host = await ApiHost.StartAsync(new ApiHostOptions
+        {
+            DataStore = store,
+            Settings = new Dictionary<string, string?>
+            {
+                [$"Logging:LogLevel:{typeof(ExceptionMappingMiddleware).FullName}"] = nameof(LogLevel.Debug),
+            },
+        });
+
+        var content = body is null ? null
+            : includeContentType ? ContractHttp.Json(body) : new ByteArrayContent(Encoding.UTF8.GetBytes(body));
+        using var response = await ContractHttp.SendAsync(
+            host.Client, new HttpMethod(method), path ?? RecordWritePath(store, method), content,
+            headers: [new(HeaderNames.Origin, origin)]);
+        var problem = await ProblemAssert.AssertProblemAsync(
+            response, StatusCodes.Status400BadRequest, ProblemCodes.BadRequest);
+        ProblemAssert.AssertErrors(problem,
+            (HeaderNames.Origin, ["Requests that change data must come from a page served by 127.0.0.1, ::1 or localhost."]));
+        AssertResponseHeaders(response, "no-store");
+        AssertNoCorsHeaders(response);
+        Assert.Empty(store.WriteCalls);
+        Assert.Empty(store.Calls);
+        Assert.Equal(snapshotBefore, JsonSerializer.Serialize(store.Records(FakeForms.RecordsViewId)));
+        AssertFailureLogged(host.Logs, LogLevel.Debug);
+        if (origin.Contains("://", StringComparison.Ordinal))
+        {
+            Assert.DoesNotContain(origin, await response.Content.ReadAsStringAsync(), StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain(origin, host.Logs.AllText(), StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    public static TheoryData<string, HttpStatusCode, string, string?, bool> AllowedWriteOrigins()
+    {
+        (string? Origin, bool AppendListenPort)[] origins =
+        [
+            (null, false),
+            ("http://127.0.0.1", true),
+            ("http://localhost", true),
+            ("http://localhost:5173", false),
+            ("http://127.0.0.1:5173", false),
+            ("http://[::1]:5173", false),
+            ("http://[::1]", false),
+            ("http://127.0.0.1", false),
+            ("http://LOCALHOST", false),
+            ("http://localhost:0", false),
+            ("http://localhost:65535", false),
+            ("http://localhost:00080", false),
+        ];
+
+        var cases = new TheoryData<string, HttpStatusCode, string, string?, bool>();
+        foreach (var (method, status, storeMethod) in RecordWrites)
+        {
+            foreach (var (origin, appendListenPort) in origins)
+            {
+                cases.Add(method, status, storeMethod, origin, appendListenPort);
+            }
+        }
+
+        return cases;
+    }
+
+    [Theory]
+    [MemberData(nameof(AllowedWriteOrigins))]
+    public async Task A_write_with_an_allowed_or_missing_origin_reaches_the_store(
+        string method, HttpStatusCode status, string storeMethod, string? origin, bool appendListenPort)
+    {
+        var store = new FakeDataStore(FakeForms.WithRecords());
+        await using var host = await ApiHost.StartAsync(new ApiHostOptions { DataStore = store });
+        if (appendListenPort)
+        {
+            origin = string.Create(CultureInfo.InvariantCulture, $"{origin}:{host.BaseAddress.Port}");
+        }
+
+        using var response = await SendRecordWriteAsync(host, store, method, origin);
+
+        Assert.Equal(status, response.StatusCode);
+        Assert.Equal(storeMethod, Assert.Single(store.WriteCalls).Method);
+    }
+
+    [Fact]
+    public async Task Separate_origin_headers_are_refused_without_requesting_the_body()
+    {
+        var store = new FakeDataStore(FakeForms.WithRecords());
+        await using var host = await ApiHost.StartAsync(new ApiHostOptions { DataStore = store });
+        var path = $"{FormsPath}/{FakeForms.RecordsViewId}/records";
+        var headers = $"POST {path} HTTP/1.1\r\nHost: {host.BaseAddress.Authority}\r\n"
+            + "Origin: http://localhost\r\nOrigin: http://127.0.0.1\r\n"
+            + "Content-Type: application/json\r\nContent-Length: 2\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n";
+
+        // HttpClient can combine headers on one line. Send the two lines and hold back the body.
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var client = new TcpClient(AddressFamily.InterNetwork);
+        await client.ConnectAsync(IPAddress.Loopback, host.BaseAddress.Port, timeout.Token);
+        using var stream = client.GetStream();
+        await stream.WriteAsync(Encoding.ASCII.GetBytes(headers), timeout.Token);
+        using var reader = new StreamReader(stream);
+
+        Assert.Equal("HTTP/1.1 400 Bad Request", await reader.ReadLineAsync(timeout.Token));
+        Assert.Empty(store.Calls);
+    }
+
+    public static TheoryData<string, string, int, string, string?> RoutingRejections() => new()
+    {
+        { HttpMethods.Patch, FormsPath, StatusCodes.Status405MethodNotAllowed, ProblemCodes.MethodNotAllowed, null },
+        { HttpMethods.Post, "/health", StatusCodes.Status405MethodNotAllowed, ProblemCodes.MethodNotAllowed, null },
+        { HttpMethods.Post, "/api/nope", StatusCodes.Status404NotFound, ProblemCodes.NotFound, null },
+        { HttpMethods.Post, $"{FormsPath}/{FakeForms.RecordsViewId}/records", StatusCodes.Status415UnsupportedMediaType,
+            ProblemCodes.UnsupportedMediaType, "Not a JSON body." },
+        { HttpMethods.Head, FormsPath, StatusCodes.Status405MethodNotAllowed, ProblemCodes.MethodNotAllowed, null },
+        { HttpMethods.Trace, FormsPath, StatusCodes.Status405MethodNotAllowed, ProblemCodes.MethodNotAllowed, null },
+    };
+
+    [Theory]
+    [MemberData(nameof(RoutingRejections))]
+    public async Task A_foreign_origin_does_not_change_routing_rejections(
+        string method, string path, int status, string code, string? textBody)
+    {
+        var store = new FakeDataStore(FakeForms.WithRecords());
+        await using var host = await ApiHost.StartAsync(new ApiHostOptions { DataStore = store });
+        var httpMethod = new HttpMethod(method);
+        using var withoutOrigin = await SendAsync(null);
+        using var withOrigin = await SendAsync(CrossOrigin);
+
+        foreach (var response in new[] { withoutOrigin, withOrigin })
+        {
+            if (status == StatusCodes.Status405MethodNotAllowed)
+            {
+                await ProblemAssert.AssertMethodNotAllowedAsync(response, method, "GET");
+            }
+            else
+            {
+                await ProblemAssert.AssertProblemAsync(response, status, code);
+            }
+
+            AssertNoCorsHeaders(response);
+        }
+
+        Assert.Equal(withoutOrigin.Content.Headers.ContentLength, withOrigin.Content.Headers.ContentLength);
+        Assert.Equal(await withoutOrigin.Content.ReadAsStringAsync(), await withOrigin.Content.ReadAsStringAsync());
+        Assert.Empty(store.Calls);
+
+        Task<HttpResponseMessage> SendAsync(string? origin) => ContractHttp.SendAsync(
+            host.Client, httpMethod, path, textBody is null ? null : ContractHttp.Text(textBody),
+            headers: origin is null ? null : [new(HeaderNames.Origin, origin)]);
+    }
+
+    private static Task<HttpResponseMessage> SendRecordWriteAsync(
+        ApiHost host, FakeDataStore store, string method, string? origin)
+    {
+        var content = HttpMethods.IsDelete(method) ? null : ContractHttp.Json(ValuesBody(FakeForms.Name, "Local edit"));
+        return ContractHttp.SendAsync(host.Client, new HttpMethod(method), RecordWritePath(store, method), content,
+            headers: origin is null ? null : [new(HeaderNames.Origin, origin)]);
+    }
+
+    private static string RecordWritePath(FakeDataStore store, string method)
+    {
+        var path = $"{FormsPath}/{FakeForms.RecordsViewId}/records";
+        if (!HttpMethods.IsPost(method))
+        {
+            var active = store.Records(FakeForms.RecordsViewId).First(record => record.RecStatus == 1);
+            path += $"/{Uri.EscapeDataString(active.GlobalRecordId)}";
+        }
+
+        return path;
     }
 
     private static void AssertNoCorsHeaders(HttpResponseMessage response)
