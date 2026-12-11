@@ -486,7 +486,7 @@ public sealed partial class ExceptionMappingMiddleware(RequestDelegate next, ILo
             6 when OutcomeUnknown.HasValue => new(nameof(OutcomeUnknown), OutcomeUnknown),
             _ when index == Count - 2 => new(nameof(StackTrace), StackTrace),
             _ when index == Count - 1 => new("{OriginalFormat}", OutcomeUnknown.HasValue ? UnavailableFormat : UnexpectedFormat),
-            _ => throw new IndexOutOfRangeException(nameof(index)),
+            _ => throw new ArgumentOutOfRangeException(nameof(index)),
         };
 
         public override string ToString()

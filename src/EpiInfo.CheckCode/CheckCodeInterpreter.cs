@@ -71,8 +71,9 @@ public class CheckCodeInterpreter : ICheckCodeInterpreter
     /// <remarks>
     /// <c>FieldBefore</c>, <c>FieldAfter</c> and <c>FieldClick</c> select the <c>Before</c>, <c>After</c> and
     /// <c>Click</c> sections. A null or in-limit blank program, like a field with no matching block, gives
-    /// <see cref="FieldEventResponse.Empty"/>. A program or event that exceeds a limit yields only one fixed warning
-    /// and no effects. An event that stays within the limits returns all of its diagnostics.
+    /// <see cref="FieldEventResponse.Empty"/>. A rejected program yields only one fixed warning and no effects.
+    /// An event that exceeds a limit stops, keeping the effects and diagnostics so far and appending one fixed
+    /// limit error.
     /// </remarks>
     /// <exception cref="ArgumentNullException">
     /// <paramref name="formName"/>, <paramref name="eventName"/>, <paramref name="fieldName"/> or

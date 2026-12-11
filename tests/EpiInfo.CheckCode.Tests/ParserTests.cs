@@ -868,7 +868,7 @@ public sealed class ParserTests
         AssertSkipped(construct, 3, command, message);
 
     [Fact]
-    public void BlocksListEveryNonEmptySectionInProgramOrder()
+    public void BlocksListEverySectionInProgramOrder()
     {
         ParsedProgram parsed = Parser.Parse(Lines(
             "Field ModeChoice",

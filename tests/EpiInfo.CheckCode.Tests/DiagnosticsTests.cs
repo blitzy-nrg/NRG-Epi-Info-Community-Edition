@@ -461,7 +461,7 @@ public sealed class DiagnosticsTests
     }
 
     [Fact]
-    public void ListBlocksReturnsEveryNonEmptySectionInProgramOrder()
+    public void ListBlocksReturnsEverySectionInProgramOrder()
     {
         string program = Lines(
             "Field EntryMode",
@@ -601,7 +601,7 @@ public sealed class DiagnosticsTests
     [Theory]
     [InlineData(0)]
     [InlineData(1)]
-    public void EventDiagnosticBoundaryReportsEveryErrorOrAbandonsTheEvent(int excess)
+    public void EventDiagnosticBoundaryKeepsEarlierEffectsAndDiagnosticsOnBreach(int excess)
     {
         int errors = CheckCodeLimits.MaxDiagnostics + excess;
         string program = "Field X\nAfter\nENABLE Y\n"
@@ -609,21 +609,17 @@ public sealed class DiagnosticsTests
             + "ENABLE X\nEnd-After\nEnd-Field";
         var response = Interpreter.Run(Synthetic, program, "FieldAfter", "X", Values(("X", ValueSentinel), ("Y", null)));
 
-        if (excess == 0)
+        IEnumerable<Diagnostic> expected = Enumerable.Range(4, CheckCodeLimits.MaxDiagnostics).Select(line =>
+            new Diagnostic(DiagnosticSeverity.Error, Synthetic, line, "ENABLE",
+                "Field Unknown is not on this form; the statement was skipped."));
+        if (excess != 0)
         {
-            Assert.Equal(new[] { "Y", "X" }, response.Enabled);
-            Assert.Equal(Enumerable.Range(4, errors).Select(line =>
-                new Diagnostic(DiagnosticSeverity.Error, Synthetic, line, "ENABLE",
-                    "Field Unknown is not on this form; the statement was skipped.")), response.Diagnostics);
-        }
-        else
-        {
-            var expected = new Diagnostic(DiagnosticSeverity.Warning, Synthetic, null, "CHECKCODE",
-                "The field event would report more than 4096 check-code diagnostics; it was not run.");
-            Assert.Equal(expected, Assert.Single(response.Diagnostics));
-            AssertNoEffect(response);
+            expected = expected.Append(new Diagnostic(DiagnosticSeverity.Error, Synthetic, null, "CHECKCODE",
+                "The field event would report more than 4096 check-code diagnostics; its remaining statements were skipped."));
         }
 
+        Assert.Equal(excess == 0 ? new[] { "Y", "X" } : new[] { "Y" }, response.Enabled);
+        Assert.Equal(expected, response.Diagnostics);
         AssertCarryNoValue(response.Diagnostics);
     }
 
@@ -647,7 +643,7 @@ public sealed class DiagnosticsTests
     [InlineData(nameof(CheckCodeLimits.TooManyFindings))]
     [InlineData(nameof(CheckCodeLimits.EventWorkExceeded))]
     [InlineData(nameof(CheckCodeLimits.EventDiagnosticsExceeded))]
-    public void LimitWarningFactoriesRejectNullForm(string factoryName)
+    public void LimitDiagnosticFactoriesRejectNullForm(string factoryName)
     {
         Func<string, Diagnostic> factory = factoryName switch
         {

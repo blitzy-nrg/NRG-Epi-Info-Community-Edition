@@ -461,7 +461,7 @@ public sealed class EvaluatorTests
     [Theory]
     [InlineData(0)]
     [InlineData(1)]
-    public void WorkBoundaryReturnsAllEffectsOrAbandonsTheEvent(int excess)
+    public void WorkBoundaryKeepsEarlierEffectsAndSkipsRemainingStatements(int excess)
     {
         const int Comparisons = 32;
         const int TextLength = CheckCodeLimits.MaxEvaluationWork / Comparisons - 6;
@@ -484,7 +484,8 @@ public sealed class EvaluatorTests
         }
         else
         {
-            AssertWorkLimitAbandonsEvent(response);
+            Assert.Equal(new[] { "First", "Last" }, response.Enabled);
+            Assert.Equal(WorkLimitError(), Assert.Single(response.Diagnostics));
         }
 
         static int ComparisonWork(int leftLength, int rightLength) => 1 + (1 + leftLength) + (1 + rightLength) + 1;
@@ -511,16 +512,35 @@ public sealed class EvaluatorTests
         string body = "ENABLE B\n" + string.Concat(Enumerable.Repeat(input.Statement + "\n", 8_000));
         Assert.False(CheckCodeLimits.IsTooLong(Wrap(body)));
 
-        AssertWorkLimitAbandonsEvent(Run(body, ("X", input.Text), ("Y", input.Right), ("B", null)));
+        var response = Run(body, ("X", input.Text), ("Y", input.Right), ("B", null));
+        Assert.Equal("B", Assert.Single(response.Enabled));
+        Assert.Empty(response.Disabled);
+        Assert.Empty(response.Cleared);
+        Assert.Empty(response.Dialogs);
+        if (shape == "assignment")
+        {
+            var assignment = Assert.Single(response.Assigned);
+            Assert.Equal("B", assignment.Key);
+            Assert.Equal(input.Text, Assert.IsType<string>(assignment.Value));
+        }
+        else
+        {
+            Assert.Empty(response.Assigned);
+        }
+
+        // Each Boolean comparison charges one work unit for the IF and one per operand, plus the text length.
+        // The leading ENABLE costs one, and none of the comparisons reaches its THEN branch.
+        const int CompletedBooleanComparisons = (CheckCodeLimits.MaxEvaluationWork - 1) / (Length + 3);
+        IEnumerable<Diagnostic> earlierDiagnostics = shape == "Boolean text"
+            ? Enumerable.Range(BodyLine(2), CompletedBooleanComparisons).Select(line =>
+                new Diagnostic(DiagnosticSeverity.Error, FormName, line, "IF",
+                    "A Boolean cannot be compared with this text; the statement was skipped."))
+            : [];
+        Assert.Equal(earlierDiagnostics.Append(WorkLimitError()), response.Diagnostics);
     }
 
-    private static void AssertWorkLimitAbandonsEvent(FieldEventResponse response)
-    {
-        Assert.Equal(new Diagnostic(DiagnosticSeverity.Warning, FormName, null, "CHECKCODE",
-            "The field event exceeds the check-code evaluation work limit; it was not run."),
-            Assert.Single(response.Diagnostics));
-        Assert.Equal(FieldEventResponse.Empty, response with { Diagnostics = FieldEventResponse.Empty.Diagnostics });
-    }
+    private static Diagnostic WorkLimitError() => new(DiagnosticSeverity.Error, FormName, null, "CHECKCODE",
+        "The field event exceeds the check-code evaluation work limit; its remaining statements were skipped.");
 
     [Theory]
     [InlineData(65, false)]

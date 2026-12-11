@@ -187,7 +187,7 @@ public sealed class EpiWeekTests
     }
 
     [Theory]
-    // epi_functions.py epiweek(d, n - 1) for integral n; legacy keeps Sunday for 2.5.
+    // epi_functions.py epiweek(d, n - 1) for integral n; for 2.5 legacy keeps the instance's first day (Sunday on a fresh instance).
     [InlineData(1, 52)]
     [InlineData(2, 1)]
     [InlineData(3, 1)]

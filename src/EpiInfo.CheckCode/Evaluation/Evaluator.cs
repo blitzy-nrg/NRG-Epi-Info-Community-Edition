@@ -77,8 +77,8 @@ public sealed class CheckCodeRuntimeException : Exception
 /// pending branch statements and function arguments without growing the call stack for nested constructs.
 /// </para>
 /// <para>
-/// A work or diagnostic limit exception is also excluded from the fallback. It abandons the entire event,
-/// discarding its accumulated effects and diagnostics and returning only the limit warning.
+/// A work or diagnostic limit exception is also excluded from the fallback. It stops the event, keeping its
+/// accumulated effects and diagnostics and appending the limit error.
 /// </para>
 /// </remarks>
 public static class Evaluator
@@ -113,9 +113,10 @@ public static class Evaluator
     /// it is consulted before accepting an assignment.
     /// </param>
     /// <returns>
-    /// <see cref="FieldEventResponse.Empty"/> when no section matches. If the event exceeds its work or diagnostic
-    /// limit, returns only one fixed warning and no effects. Otherwise returns the effects in stored field-name casing
-    /// and every diagnostic in order: each section's parse warnings, followed by the infos and errors it raised.
+    /// <see cref="FieldEventResponse.Empty"/> when no section matches. Otherwise returns effects in stored field-name
+    /// casing and diagnostics in order: each section's parse warnings, followed by the infos and errors it raised.
+    /// If the event exceeds its work or diagnostic limit, it stops and returns the effects and diagnostics so far,
+    /// with a fixed limit error appended.
     /// </returns>
     /// <exception cref="ArgumentNullException">An argument is null.</exception>
     /// <exception cref="ArgumentException"><paramref name="eventKeyword"/> is not one of the three section names.</exception>
@@ -159,7 +160,7 @@ public static class Evaluator
         }
         catch (EvaluationLimitException exception)
         {
-            return FieldEventResponse.Empty with { Diagnostics = [exception.Warning] };
+            return context.ToResponseAfterLimit(exception.Error);
         }
     }
 
@@ -365,6 +366,13 @@ public static class Evaluator
 
         public FieldEventResponse ToResponse() => effects.ToResponse(diagnostics);
 
+        public FieldEventResponse ToResponseAfterLimit(Diagnostic error)
+        {
+            // The terminal error is reported in addition to the ordinary diagnostics budget.
+            diagnostics.Add(error);
+            return ToResponse();
+        }
+
         /// <summary>
         /// Runs one statement or, for an <c>IF</c>, evaluates the condition and returns the chosen branch.
         /// Each handler resolves and evaluates everything it needs before it records an effect or changes a
@@ -414,7 +422,7 @@ public static class Evaluator
             }
             // NotSupportedException marks a node type the parser never builds: a defect of the caller's tree rather
             // than of the check code, so it propagates instead of becoming a diagnostic.
-            // A work or diagnostic limit breach is not a statement error either: it abandons the whole event.
+            // A limit breach must reach Run so it stops the event and reports an event-level error.
             catch (Exception exception) when (exception is not (NotSupportedException or EvaluationLimitException))
             {
                 // The exception's own message can quote values, so a fixed sentence is reported instead.
@@ -586,10 +594,10 @@ public static class Evaluator
             AddDiagnostic(new Diagnostic(DiagnosticSeverity.Error, formName, line, command, message));
     }
 
-    /// <summary>Unwinds one event without exposing any of its accumulated state.</summary>
-    private sealed class EvaluationLimitException(Diagnostic warning) : Exception(warning.Message)
+    /// <summary>Stops evaluation and carries the error to append to the accumulated response.</summary>
+    private sealed class EvaluationLimitException(Diagnostic error) : Exception(error.Message)
     {
-        public Diagnostic Warning { get; } = warning;
+        public Diagnostic Error { get; } = error;
     }
 
     /// <summary>A field of the working record: its stored name and its current value.</summary>

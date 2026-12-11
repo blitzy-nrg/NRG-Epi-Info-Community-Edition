@@ -7,6 +7,7 @@ using EpiInfo.Api.Errors;
 using EpiInfo.Api.Hosting;
 using EpiInfo.Api.Tests.Infrastructure;
 using EpiInfo.Domain;
+using EpiInfo.Domain.Exceptions;
 using EpiInfo.Domain.Permissions;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
@@ -811,6 +812,8 @@ public sealed class SecurityTests
             Environment = environment,
             Connection = probe.Connection,
             LogCapture = probe.Logs,
+            // Scan every log level outside ASP.NET Core, whose Warning floor still applies.
+            Settings = new Dictionary<string, string?> { ["Logging:LogLevel:Default"] = nameof(LogLevel.Trace) },
         });
 
         await probe.AssertProblemAsync(
@@ -972,6 +975,40 @@ public sealed class SecurityTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Startup_warns_without_leaking_only_when_the_connection_is_missing(bool configured)
+    {
+        const string ExpectedMessage = "ConnectionStrings:EpiInfo is not configured; data endpoints and /health will return 503.";
+        var marker = $"credential-{Guid.NewGuid():N}";
+        var connection = configured ? ApiHostConnection.ClosedPort(marker) : ApiHostConnection.None;
+        var logs = new LogCapture();
+        await using var app = ApiHost.Build(new ApiHostOptions { Connection = connection, LogCapture = logs });
+
+        var text = logs.AllText();
+        foreach (var forbidden in new[] { marker, "Server=", "Data Source=", "127.0.0.1,1" })
+        {
+            Assert.False(text.Contains(forbidden, StringComparison.OrdinalIgnoreCase),
+                "The startup log contains connection settings.");
+        }
+
+        if (configured)
+        {
+            var connectionString = connection.Resolve();
+            Assert.NotNull(connectionString);
+            Assert.False(text.Contains(connectionString, StringComparison.Ordinal),
+                "The startup log contains the connection string.");
+            Assert.DoesNotContain(logs.Entries, entry => entry.Message == ExpectedMessage);
+        }
+        else
+        {
+            var warning = Assert.Single(logs.Entries, entry => entry.Message == ExpectedMessage);
+            Assert.Equal(LogLevel.Warning, warning.Level);
+            Assert.Equal("EpiInfo.Api", warning.Category);
+        }
+    }
+
+    [Theory]
     [InlineData(Production)]
     [InlineData(Development)]
     public async Task An_unexpected_failure_quoting_sql_answers_internal_error_without_leaking(string environment)
@@ -991,6 +1028,7 @@ public sealed class SecurityTests
             Connection = probe.Connection,
             DataStore = store,
             LogCapture = probe.Logs,
+            Settings = new Dictionary<string, string?> { ["Logging:LogLevel:Default"] = nameof(LogLevel.Trace) },
         });
 
         // ProblemAssert requires application/problem+json with the fixed detail, so in Development this also proves
@@ -1034,6 +1072,7 @@ public sealed class SecurityTests
             Connection = probe.Connection,
             DataStore = store,
             LogCapture = probe.Logs,
+            Settings = new Dictionary<string, string?> { ["Logging:LogLevel:Default"] = nameof(LogLevel.Trace) },
         });
 
         // The sentinel is a value only: an unknown_field key echoes the name as supplied, never a value.
@@ -1050,6 +1089,7 @@ public sealed class SecurityTests
 
         await host.DisposeAsync();
         probe.AssertNothingLeaked(host.Logs);
+        AssertFailureLogged(host.Logs, LogLevel.Debug);
     }
 
     // A failure entry proves the failure path wrote to the capture, so the leak check reads real entries.
@@ -1183,8 +1223,80 @@ public sealed class SecurityTests
             ValueTask.FromException(new IOException("The response stream failed."));
     }
 
+    [Theory]
+    [InlineData(false, StatusCodes.Status500InternalServerError, 1, 8)]
+    [InlineData(true, StatusCodes.Status503ServiceUnavailable, 2, 9)]
+    public async Task Failure_log_state_indexes_match_enumeration_and_reject_out_of_range_indexes(
+        bool databaseUnavailable, int expectedStatus, int expectedEventId, int expectedCount)
+    {
+        using var logs = new FailureStateCapture();
+        using var factory = LoggerFactory.Create(builder => builder.AddProvider(logs));
+        using var body = new MemoryStream();
+        var context = new DefaultHttpContext();
+        context.Response.Body = body;
+
+        var middleware = new ExceptionMappingMiddleware(
+            _ => throw (databaseUnavailable
+                ? new DataStoreUnavailableException(innerException: null, outcomeUnknown: true)
+                : new InvalidOperationException("The endpoint failed.")),
+            factory.CreateLogger<ExceptionMappingMiddleware>());
+
+        await middleware.InvokeAsync(context);
+
+        Assert.Equal(expectedStatus, context.Response.StatusCode);
+        var (eventId, state) = Assert.Single(logs.Entries);
+        Assert.Equal(expectedEventId, eventId.Id);
+        Assert.Equal(expectedCount, state.Count);
+
+        var enumerated = state.ToArray();
+        Assert.Equal(expectedCount, enumerated.Length);
+        for (var index = 0; index < state.Count; index++)
+        {
+            Assert.Equal(enumerated[index], state[index]);
+        }
+
+        var outcomes = enumerated.Where(entry => entry.Key == nameof(DataStoreUnavailableException.OutcomeUnknown));
+        if (databaseUnavailable)
+        {
+            Assert.True(Assert.IsType<bool>(Assert.Single(outcomes).Value));
+        }
+        else
+        {
+            Assert.Empty(outcomes);
+        }
+
+        Assert.Throws<ArgumentOutOfRangeException>("index", () => state[state.Count]);
+        Assert.Throws<ArgumentOutOfRangeException>("index", () => state[-1]);
+    }
+
+    private sealed class FailureStateCapture : ILoggerProvider, ILogger
+    {
+        public List<(EventId EventId, IReadOnlyList<KeyValuePair<string, object?>> State)> Entries { get; } = [];
+
+        public ILogger CreateLogger(string categoryName) => this;
+
+        public void Dispose() => Entries.Clear();
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => logLevel != LogLevel.None;
+
+        public void Log<TState>(
+            LogLevel logLevel,
+            EventId eventId,
+            TState state,
+            Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            if (eventId.Id is 1 or 2 && state is IReadOnlyList<KeyValuePair<string, object?>> pairs)
+            {
+                Entries.Add((eventId, pairs));
+            }
+        }
+    }
+
     [Fact]
-    public void Api_settings_enable_timestamped_json_logging_and_hold_no_connection_string_section()
+    public void Api_settings_pin_committed_defaults_and_omit_connection_strings()
     {
         var files = RepositoryPaths.ApiSettingsFiles;
         var defaultSettingsFile = Assert.Single(
@@ -1208,13 +1320,24 @@ public sealed class SecurityTests
 
             if (string.Equals(file, defaultSettingsFile, StringComparison.Ordinal))
             {
-                var console = document.RootElement.GetProperty("Logging").GetProperty("Console");
+                var root = document.RootElement;
+                Assert.Equal(LoopbackUrl, root.GetProperty("Urls").GetString());
+
+                var logging = root.GetProperty("Logging");
+                var logLevels = logging.GetProperty("LogLevel");
+                Assert.Equal("Information", logLevels.GetProperty("Default").GetString());
+                Assert.Equal("Warning", logLevels.GetProperty("Microsoft.AspNetCore").GetString());
+
+                var console = logging.GetProperty("Console");
                 Assert.Equal("json", console.GetProperty("FormatterName").GetString());
 
                 var formatter = console.GetProperty("FormatterOptions");
                 Assert.False(formatter.GetProperty("IncludeScopes").GetBoolean());
                 Assert.Equal("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", formatter.GetProperty("TimestampFormat").GetString());
                 Assert.True(formatter.GetProperty("UseUtcTimestamp").GetBoolean());
+
+                Assert.Equal(30, root.GetProperty("Database").GetProperty("CommandTimeoutSeconds").GetInt32());
+                Assert.Equal("../../web/dist", root.GetProperty("Client").GetProperty("DistPath").GetString());
             }
         }
     }

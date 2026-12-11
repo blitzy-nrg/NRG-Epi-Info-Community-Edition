@@ -44,6 +44,7 @@ public static class ApiApplication
     public const int MaxRequestLineBytes = LikePatterns.MaxPatternLength * 9 + 8_192;
 
     private const string CommandTimeoutKey = "Database:CommandTimeoutSeconds";
+    private const string StartupLogCategory = "EpiInfo.Api";
     private const string WarmUpProbeKey = "warm-up-connection-probe";
     private const int WarmUpTimeoutSeconds = 5;
 
@@ -133,7 +134,9 @@ public static class ApiApplication
         var dataStoreOptions = app.Services.GetRequiredService<DataStoreOptions>();
         if (string.IsNullOrWhiteSpace(dataStoreOptions.ConnectionString))
         {
-            app.Logger.LogWarning("ConnectionStrings:EpiInfo is not configured; data endpoints and /health will return 503.");
+            // WebApplication.Logger takes its category from the entry assembly, which can vary by host.
+            var logger = app.Services.GetRequiredService<ILoggerFactory>().CreateLogger(StartupLogCategory);
+            logger.LogWarning("ConnectionStrings:EpiInfo is not configured; data endpoints and /health will return 503.");
         }
 
         app.UseMiddleware<ExceptionMappingMiddleware>();

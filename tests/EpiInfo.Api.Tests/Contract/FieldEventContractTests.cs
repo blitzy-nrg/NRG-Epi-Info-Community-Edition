@@ -159,21 +159,23 @@ public sealed class FieldEventContractTests
         Assert.Empty(interpreter.Calls);
     }
 
-    public static TheoryData<string, string> UnknownNameCases()
+    public static TheoryData<string, string[]> UnknownNameCases()
     {
         var text = Quote(TypedField(FieldType.Text).Name);
-        return new TheoryData<string, string>
+        return new TheoryData<string, string[]>
         {
-            { Body(Quote(FieldAfter), text, $"{{{Quote(UnknownName)}:\"x\"}}"), UnknownName },
-            { Body(Quote(FieldAfter), Quote("nosuch"), "{}"), "nosuch" },
-            { Body(Quote(FieldAfter), text, "{\"LASTSaveTime\":\"caller-stamp\"}"), "LASTSaveTime" },
-            { Body(Quote(FieldAfter), Quote("lastSaveTime"), "{}"), "lastSaveTime" },
+            { Body(Quote(FieldAfter), text, $"{{{Quote(UnknownName)}:\"x\"}}"), [UnknownName] },
+            { Body(Quote(FieldAfter), Quote("nosuch"), "{}"), ["nosuch"] },
+            { Body(Quote(FieldAfter), text, "{\"LASTSaveTime\":\"caller-stamp\"}"), ["LASTSaveTime"] },
+            { Body(Quote(FieldAfter), Quote("lastSaveTime"), "{}"), ["lastSaveTime"] },
+            { Body(Quote(FieldAfter), Quote("NOSUCH"), "{\"nosuch\":\"x\"}"), ["nosuch", "NOSUCH"] },
+            { Body(Quote(FieldAfter), Quote("NOSUCH"), "{\"NOSUCH\":\"x\"}"), ["NOSUCH"] },
         };
     }
 
     [Theory]
     [MemberData(nameof(UnknownNameCases))]
-    public async Task A_name_that_is_not_on_the_form_is_unknown_field_keyed_as_supplied(string body, string key)
+    public async Task A_name_that_is_not_on_the_form_is_unknown_field_keyed_as_supplied(string body, string[] keys)
     {
         var interpreter = new RecordingInterpreter();
         await using var host = await StartAsync(interpreter);
@@ -181,7 +183,7 @@ public sealed class FieldEventContractTests
         using var response = await PostFieldEventAsync(host, body);
 
         var problem = await ProblemAssert.AssertProblemAsync(response, StatusCodes.Status400BadRequest, ProblemCodes.UnknownField);
-        ProblemAssert.AssertErrors(problem, (key, [UnknownFieldMessage]));
+        ProblemAssert.AssertErrors(problem, keys.Select(key => (key, new[] { UnknownFieldMessage })).ToArray());
         Assert.Empty(interpreter.Calls);
     }
 
@@ -777,14 +779,15 @@ public sealed class FieldEventContractTests
     }
 
     [Fact]
-    public async Task Field_event_over_the_work_limit_returns_one_redacted_warning_and_no_effects()
+    public async Task Field_event_over_the_work_limit_returns_a_redacted_error_and_keeps_earlier_effects()
     {
         const string ValueMarker = "private-operand-marker";
-        const string Message = "The field event exceeds the check-code evaluation work limit; it was not run.";
+        const string Message =
+            "The field event exceeds the check-code evaluation work limit; its remaining statements were skipped.";
         var field = TypedField(FieldType.Multiline).Name;
         var program = $"Field {field}\nAfter\nENABLE {field}\n"
             + string.Concat(Enumerable.Repeat($"IF {field} = \"short\" THEN ENABLE {field} END-IF\n", 20))
-            + "End-After\nEnd-Field";
+            + $"DISABLE {field}\nEnd-After\nEnd-Field";
         var form = FakeForms.Typed().WithProgram(program);
         var text = string.Concat(Enumerable.Repeat(ValueMarker, 900_000 / ValueMarker.Length));
         var body = Body(Quote(FieldAfter), Quote(field), $"{{{Quote(field)}:{Quote(text)}}}");
@@ -793,9 +796,13 @@ public sealed class FieldEventContractTests
 
         using var fieldEvent = await PostFieldEventAsync(host, body);
         var root = await ReadJsonAsync(fieldEvent);
-        AssertBudgetWarning(Assert.Single(root.GetProperty("diagnostics").EnumerateArray()), form.Definition.Name, Message);
-        AssertNoFieldEventEffects(root);
-        AssertBudgetLog(Assert.Single(host.Logs.CheckCodeEntries), form.Definition.Name, Message);
+        Assert.Equal(field, Assert.Single(root.GetProperty("enabled").EnumerateArray()).GetString());
+        Assert.Empty(root.GetProperty("disabled").EnumerateArray());
+        Assert.Empty(root.GetProperty("cleared").EnumerateArray());
+        Assert.Empty(root.GetProperty("assigned").EnumerateObject());
+        Assert.Empty(root.GetProperty("dialogs").EnumerateArray());
+        AssertDiagnosticsAndLogs([new Diagnostic(DiagnosticSeverity.Error, form.Definition.Name, null, "CHECKCODE", Message)],
+            root.GetProperty("diagnostics"), host.Logs.CheckCodeEntries);
         Assert.DoesNotContain(ValueMarker, root.GetRawText(), StringComparison.Ordinal);
         Assert.DoesNotContain(ValueMarker, host.Logs.AllText(), StringComparison.Ordinal);
     }

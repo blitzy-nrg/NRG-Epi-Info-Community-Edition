@@ -62,8 +62,9 @@ public sealed class FieldEventService
     /// as on writes; a data field's value is decoded to the CLR type of its column family. The first failing
     /// category is reported, with all of its keys: a mistyped value, including an integral option value outside
     /// the <c>smallint</c> range (400 <c>bad_request</c>, key <c>values</c>, one message per field), then an unknown
-    /// name among the values or the <c>fieldName</c> (400 <c>unknown_field</c>, each name as supplied), then a
-    /// <c>fieldName</c> that names a label, group, unsupported or system field (400 <c>unsupported_field</c>).
+    /// name among the values or the <c>fieldName</c> (400 <c>unknown_field</c>, each name as supplied, once per
+    /// exact spelling), then a <c>fieldName</c> that names a label, group, unsupported or system field
+    /// (400 <c>unsupported_field</c>).
     /// </para>
     /// <para>
     /// The interpreter receives every data field of the form, so an omitted field is null and never an error, and
@@ -157,7 +158,7 @@ public sealed class FieldEventService
         }
 
         if (target.Class == FieldClass.Unknown
-            && !unknownNames.Contains(target.StoredName, StringComparer.OrdinalIgnoreCase))
+            && !unknownNames.Contains(target.StoredName, StringComparer.Ordinal))
         {
             unknownNames.Add(target.StoredName);
         }

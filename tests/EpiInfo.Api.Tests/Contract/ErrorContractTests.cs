@@ -1907,6 +1907,19 @@ public sealed class ErrorContractTests
         AssertNoWrite(store, before);
     }
 
+    [Fact]
+    public async Task Health_returns_only_plain_json_unhealthy_without_a_connection_string()
+    {
+        await using var host = await ApiHost.StartAsync(new ApiHostOptions());
+
+        using var response = await GetAsync(host, "/health");
+
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        Assert.Equal(ContractHttp.JsonMediaType, response.Content.Headers.ContentType?.MediaType);
+        Assert.Equal("""{"status":"unhealthy"}""", await response.Content.ReadAsStringAsync());
+        Assert.DoesNotContain("Retry-After", ProblemAssert.CollectHeaders(response).Keys, StringComparer.OrdinalIgnoreCase);
+    }
+
     [Theory]
     [InlineData("POST")]
     [InlineData("PUT")]

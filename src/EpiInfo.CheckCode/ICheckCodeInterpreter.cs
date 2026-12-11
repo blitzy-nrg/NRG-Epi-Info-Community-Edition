@@ -14,9 +14,10 @@ namespace EpiInfo.CheckCode;
 /// zone for an explicit offset. The API registers one singleton instance, so implementations must hold no mutable
 /// evaluation state and be safe to call concurrently. A program is rejected if it exceeds
 /// <see cref="CheckCodeLimits.MaxProgramLength"/> or its findings and event sections together exceed
-/// <see cref="CheckCodeLimits.MaxDiagnostics"/>. A field event is abandoned if it would exceed
-/// <see cref="CheckCodeLimits.MaxEvaluationWork"/> or <see cref="CheckCodeLimits.MaxDiagnostics"/>.
-/// Each rejection returns only one fixed warning and no effects.
+/// <see cref="CheckCodeLimits.MaxDiagnostics"/>. A rejected program returns only one fixed warning and no effects.
+/// An event that would exceed <see cref="CheckCodeLimits.MaxEvaluationWork"/> or
+/// <see cref="CheckCodeLimits.MaxDiagnostics"/> stops and returns the effects and diagnostics so far, followed by
+/// one fixed limit error.
 /// </remarks>
 public interface ICheckCodeInterpreter
 {
@@ -67,8 +68,9 @@ public interface ICheckCodeInterpreter
     /// <paramref name="values"/> key. <see cref="FieldEventResponse.Assigned"/> holds CLR values, null for
     /// <c>(.)</c>, which the API converts to the target field's JSON scalar.
     /// <see cref="FieldEventResponse.Diagnostics"/> holds the warnings of the executed sections, one info for each
-    /// <c>GEOCODE</c> skipped there, and every runtime error. A rejected program or event returns only its limit
-    /// warning and no effects.
+    /// <c>GEOCODE</c> skipped there, and every runtime error reported before execution stops. When an event reaches a
+    /// budget breach, the effects and diagnostics so far are kept and one fixed limit error is appended. A rejected
+    /// program returns only its limit warning and no effects.
     /// </returns>
     FieldEventResponse Run(string formName, string? program, string eventName, string fieldName, IReadOnlyDictionary<string, object?> values);
 }
