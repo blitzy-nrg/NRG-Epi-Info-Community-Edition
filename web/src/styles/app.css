@@ -271,6 +271,11 @@ textarea {
   .top-bar > :is(output, output ~ *) {
     order: 2;
   }
+
+  /* Fit a four-digit ordinal and count without shifting the moves on load. */
+  .top-bar > output {
+    min-inline-size: 12ch;
+  }
 }
 
 /* Keep one line of controls at high zoom. The heading and position share
@@ -316,6 +321,83 @@ textarea {
   /* Reserve space for the ring when the browser scrolls a target into view. */
   .top-bar :is(button, input) {
     scroll-margin-inline: calc(2 * var(--focus-ring-width));
+  }
+}
+
+/* On short editor viewports pin the context beside a single row of controls,
+   leaving room for a field and its label between the two sticky bars. */
+@media (height <= 360px) {
+  html:has(.workspace > [data-deleted]) {
+    scroll-padding-block-start: calc(var(--top-bar-block-size) + var(--space-2));
+    scroll-padding-block-end: calc(var(--action-bar-block-size) + var(--space-2));
+  }
+
+  .workspace:has(> [data-deleted]) > .top-bar {
+    --top-bar-context-share: 0.36;
+    --top-bar-context-cap: 8rem;
+    grid-template-columns: min(calc(var(--top-bar-context-share) * 100%), var(--top-bar-context-cap));
+    grid-template-rows: repeat(2, minmax(calc(var(--target-size) / 2), auto));
+    grid-auto-columns: max-content;
+    grid-auto-flow: column;
+    align-items: center;
+    row-gap: 0;
+    padding-inline: 0 var(--space-2);
+    white-space: nowrap;
+  }
+
+  .workspace:has(> [data-deleted]) > .top-bar > :is(h1, output) {
+    grid-column: 1;
+    align-self: stretch;
+    justify-self: stretch;
+    align-content: center;
+    inset-inline: 0 auto;
+    max-inline-size: none;
+    padding-inline-start: var(--space-2);
+    z-index: 1;
+    background: var(--color-surface);
+  }
+
+  .workspace:has(> [data-deleted]) > .top-bar > h1 {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    font-size: var(--font-size-md);
+    outline-offset: calc(-1 * var(--focus-ring-width));
+  }
+
+  .workspace:has(> [data-deleted]) > .top-bar > output {
+    grid-row: 2;
+    font-size: var(--font-size-sm);
+  }
+
+  .workspace:has(> [data-deleted]) > .top-bar > :not(h1, output) {
+    grid-row: 1 / -1;
+  }
+
+  /* Keep the alert beside both focus targets without growing the bar. */
+  .workspace:has(> [data-deleted]) .top-bar-go-to:has(> .field-error) {
+    grid-template-columns: max-content var(--target-size) max-content max-content;
+    column-gap: var(--space-1);
+  }
+
+  .workspace:has(> [data-deleted]) .top-bar-go-to:has(> .field-error) > :is(input, button) {
+    padding-inline: var(--space-2);
+  }
+
+  .workspace:has(> [data-deleted]) .top-bar-go-to > .field-error {
+    grid-column: 4;
+    contain: none;
+    /* Subtract the pinned track, the two targets, their gaps, and the focus outset. */
+    max-inline-size: min(
+      calc(3 * var(--target-size) + var(--space-5)),
+      calc(100cqi - min(calc(var(--top-bar-context-share) * 100cqi), var(--top-bar-context-cap))
+        - 2 * (var(--target-size) + var(--space-1) + var(--focus-ring-width)))
+    );
+    white-space: normal;
+    line-height: 1;
+  }
+
+  [data-deleted] > .action-bar {
+    padding-block: var(--space-1);
   }
 }
 

@@ -1,5 +1,5 @@
 import { useId, useLayoutEffect, useRef, useState } from 'react';
-import type { ChangeEvent, FocusEvent, KeyboardEvent, ReactNode, RefObject } from 'react';
+import type { ChangeEvent, KeyboardEvent, ReactNode, RefObject } from 'react';
 import { goToMessage, readInteger } from '../state/recordSession';
 
 /** Publish a sticky bar's border-box block size for the document scrollport. */
@@ -60,17 +60,49 @@ export type TopBarProps = {
 
 // Native Tab scrolling can leave a partially visible control and its outline
 // clipped. Reveal the whole target without scrolling the document.
-function revealControl({ currentTarget: bar, target }: FocusEvent<HTMLElement>): void {
+function revealControl(bar: HTMLElement, target: EventTarget | null): void {
   if (!(target instanceof HTMLElement) || !target.matches('button, input') || bar.scrollWidth <= bar.clientWidth) {
     return;
   }
 
   const style = getComputedStyle(target);
   const ring = style.outlineStyle === 'none' ? 0 : parseFloat(style.outlineWidth) + parseFloat(style.outlineOffset);
-  const clipLeft = bar.getBoundingClientRect().left + bar.clientLeft;
-  const { left, right } = target.getBoundingClientRect();
-  const start = left - ring - clipLeft;
-  const end = right + ring - (clipLeft + bar.clientWidth);
+  const rect = target.getBoundingClientRect();
+  let left = rect.left - ring;
+  let right = rect.right + ring;
+  let clipLeft = bar.getBoundingClientRect().left + bar.clientLeft;
+  let clipRight = clipLeft + bar.clientWidth;
+  // Only the short editor pins both context items at the inline start.
+  const position = bar.querySelector(':scope > output');
+  const positionStyle = position && getComputedStyle(position);
+  const pinned = positionStyle?.position === 'sticky' && positionStyle.insetInlineStart !== 'auto';
+  if (position && pinned) {
+    const ordinal = position.getBoundingClientRect();
+    const heading = bar.querySelector(':scope > h1')?.getBoundingClientRect() ?? ordinal;
+    if (positionStyle.direction === 'rtl') {
+      clipRight = Math.min(clipRight, heading.left, ordinal.left);
+    } else {
+      clipLeft = Math.max(clipLeft, heading.right, ordinal.right);
+    }
+  }
+
+  // Prefer the validation alert; before validation, keep the short editor's
+  // Go to label in view with its input. The focus ring takes priority if they do not fit.
+  const goTo = target.closest('.top-bar-go-to');
+  const companion = goTo?.querySelector('.field-error')
+    ?? (pinned && target instanceof HTMLInputElement ? goTo?.querySelector('label') : null);
+  const companionRect = companion?.getBoundingClientRect();
+  if (companionRect && companionRect.top < rect.bottom && companionRect.bottom > rect.top) {
+    const togetherLeft = Math.min(left, companionRect.left);
+    const togetherRight = Math.max(right, companionRect.right);
+    if (togetherRight - togetherLeft <= clipRight - clipLeft) {
+      left = togetherLeft;
+      right = togetherRight;
+    }
+  }
+
+  const start = left - clipLeft;
+  const end = right - clipRight;
   if (start < 0) {
     bar.scrollLeft += Math.floor(start);
   } else if (end > 0) {
@@ -107,6 +139,14 @@ export function TopBar({
   // empty, where no range exists; the draft keeps its invalid state.
   const showMessage = invalid && count >= 1;
 
+  useLayoutEffect(() => {
+    const bar = barRef.current;
+    const focused = document.activeElement;
+    if (showMessage && bar && focused?.closest('.top-bar-go-to') && bar.contains(focused)) {
+      revealControl(bar, focused);
+    }
+  }, [barRef, count, showMessage]);
+
   function submitGoTo(): void {
     const position = readInteger(draft);
     if (position === null) {
@@ -133,7 +173,7 @@ export function TopBar({
   }
 
   return (
-    <header className="top-bar" ref={barRef} onFocus={revealControl}>
+    <header className="top-bar" ref={barRef} onFocus={({ currentTarget, target }) => revealControl(currentTarget, target)}>
       <h1 ref={headingRef} tabIndex={headingRef === undefined ? undefined : -1}>{formName}</h1>
       {children}
       <output aria-label="Record position">{positionText}</output>

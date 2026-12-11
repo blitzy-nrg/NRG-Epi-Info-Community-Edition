@@ -530,7 +530,7 @@ function EditorWithFieldEvents({ returnFocusRef, ...props }: Omit<RecordEditorPr
   );
 }
 
-function mountFieldEventEditor(editorDefinition = definition) {
+function mountFieldEventEditor(editorDefinition = definition, withStickyBars = false) {
   const recordAt = (position: number): RecordDto => ({
     globalRecordId: `record-${position}`, uniqueKey: position, recStatus: 1, position, count: 2,
     values: { ...initialSessionState(editorDefinition).drafts, alpha: `Stored ${position}` },
@@ -566,7 +566,7 @@ function mountFieldEventEditor(editorDefinition = definition) {
   function EditorWithSession({ showEditor = true }: { showEditor?: boolean }): JSX.Element {
     const session = useRecordSession(editorDefinition);
     const headingRef = useRef<HTMLHeadingElement>(null);
-    return (
+    const content = (
       <>
         <h1 ref={headingRef} tabIndex={-1}>{editorDefinition.name}</h1>
         <button onClick={session.actions.next}>Next</button>
@@ -580,6 +580,7 @@ function mountFieldEventEditor(editorDefinition = definition) {
         ) : null}
       </>
     );
+    return withStickyBars ? <main className="workspace"><header className="top-bar" />{content}</main> : content;
   }
 
   const view = render(<EditorWithSession />);
@@ -587,6 +588,110 @@ function mountFieldEventEditor(editorDefinition = definition) {
 }
 
 describe('record editor', () => {
+  async function mockFieldGeometry(name: string, labelTop: number, fieldHeight: number, controlHeight = 44) {
+    const { postEvent } = mountFieldEventEditor(definition, true);
+    await screen.findByDisplayValue('Stored 1');
+    const control = screen.getByLabelText(name);
+    const field = control.closest('.field');
+    const label = field?.querySelector('label.field-label, legend');
+    const header = document.querySelector('.top-bar');
+    const footer = screen.getByRole('button', { name: 'Save' }).closest('.action-bar');
+    if (!field || !label || !header || !footer) {
+      throw new Error('Expected a labelled field and both sticky bars.');
+    }
+
+    // jsdom has no layout. Move the prompt, wrapper and control together when native scrolling settles.
+    vi.stubGlobal('innerHeight', 200);
+    vi.spyOn(header, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 320, 53));
+    vi.spyOn(footer, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 147, 320, 53));
+    const fieldRect = vi.spyOn(field, 'getBoundingClientRect');
+    const labelRect = vi.spyOn(label, 'getBoundingClientRect');
+    const controlRect = vi.spyOn(control, 'getBoundingClientRect');
+    function setRects(top: number, height: number, inputHeight: number, fieldTop = top): void {
+      fieldRect.mockReturnValue(new DOMRect(20, fieldTop, 280, height));
+      labelRect.mockReturnValue(new DOMRect(20, top, 280, 24));
+      controlRect.mockReturnValue(new DOMRect(20, top + 28, 280, inputHeight));
+    }
+    setRects(labelTop, fieldHeight, controlHeight);
+    Object.assign(control.style, { outlineStyle: 'solid', outlineWidth: '2px', outlineOffset: '2px' });
+    const scrollBy = vi.spyOn(window, 'scrollBy').mockImplementation(() => undefined);
+    vi.useFakeTimers({ toFake: ['requestAnimationFrame', 'cancelAnimationFrame', 'performance'] });
+
+    await act(async () => {
+      control.focus();
+      vi.advanceTimersByTime(20);
+    });
+    return { control, setRects, scrollBy, postEvent };
+  }
+
+  it.each([
+    { scenario: 'only the label is under the top bar', name: 'Alpha text', labelTop: 40, fieldHeight: 72, controlHeight: 44, delta: -13 },
+    { scenario: 'the ring crosses the action bar', name: 'Alpha text', labelTop: 72, fieldHeight: 72, controlHeight: 44, delta: 1 },
+    { scenario: 'the whole field does not fit', name: 'Notes', labelTop: 32, fieldHeight: 128, controlHeight: 80, delta: -21 },
+    { scenario: 'the field already fits', name: 'Alpha text', labelTop: 60, fieldHeight: 72, controlHeight: 44, delta: 0 },
+  ])('reveals the focused field when $scenario', async ({ name, labelTop, fieldHeight, controlHeight, delta }) => {
+    try {
+      const { control, scrollBy, postEvent } = await mockFieldGeometry(name, labelTop, fieldHeight, controlHeight);
+      expect(scrollBy.mock.calls).toEqual(delta === 0 ? [] : [[{ top: delta, behavior: 'instant' }]]);
+      expect(document.activeElement).toBe(control);
+      expect(postEvent).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.restoreAllMocks();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it.each([
+    { scenario: 'only the label is covered after PageDown, with room to reveal', key: 'PageDown', endY: 260, labelTop: 29, delta: -24 },
+    { scenario: 'only the label is covered after PageDown, but revealing would return to the start', key: 'PageDown', endY: 224, labelTop: 29, delta: 105 },
+    { scenario: 'only the label is covered after PageUp', key: 'PageUp', endY: 140, labelTop: 29, delta: -24 },
+    { scenario: 'the legend extends behind the top bar outside its wrapper', name: 'Zero', key: 'PageDown', endY: 260, labelTop: 49, fieldTop: 53, delta: -4 },
+    { scenario: 'only a sliver clears the top bar', key: 'PageDown', endY: 280, labelTop: -15, delta: -68 },
+    { scenario: 'revealing the sliver would return to the start', key: 'PageDown', endY: 268, labelTop: -15, delta: 61 },
+    { scenario: 'the ring is wholly behind the action bar', key: 'PageUp', endY: 140, labelTop: 123, delta: 52 },
+    { scenario: 'revealing from behind the action bar would undo PageUp', key: 'PageUp', endY: 170, labelTop: 123, delta: -77 },
+    { scenario: 'only the ring crosses the action bar', key: 'PageUp', endY: 140, labelTop: 72, delta: 1 },
+    { scenario: 'only the field wrapper crosses the action bar', key: 'PageUp', endY: 140, labelTop: 68, fieldHeight: 84, delta: 5 },
+    { scenario: 'the label intersects the viewport but the ring is below it', key: 'PageUp', endY: 80, labelTop: 180, delta: 109 },
+    { scenario: 'rounding a top reveal would clip the ring at the action bar', key: 'PageDown', endY: 260, labelTop: 52.75, controlHeight: 62, delta: 147 },
+    { scenario: 'rounding a bottom reveal would clip the label at the top bar', key: 'PageUp', endY: 140, labelTop: 53.5, controlHeight: 62, delta: -147 },
+    { scenario: 'the field already clears both bars', key: 'PageDown', endY: 260, labelTop: 53, delta: 0 },
+    { scenario: 'the field is entirely outside the viewport', key: 'PageDown', endY: 260, labelTop: -76, delta: 0 },
+    { scenario: 'an oversized field has a partially visible control', name: 'Notes', key: 'PageDown', endY: 260, labelTop: -15, controlHeight: 96, delta: 0 },
+    { scenario: 'an oversized field has only its label covered', name: 'Notes', key: 'PageDown', endY: 260, labelTop: 29, fieldHeight: 128, delta: 0 },
+    { scenario: 'an oversized field can reveal its wholly covered control', name: 'Notes', key: 'PageDown', endY: 380, labelTop: -94, controlHeight: 112, delta: -147 },
+    { scenario: 'an oversized field cannot reveal without undoing PageDown', name: 'Notes', key: 'PageDown', endY: 260, labelTop: -94, controlHeight: 112, delta: 50 },
+    { scenario: 'a select handles the key without document scrolling', name: 'Pick', key: 'PageDown', endY: 200, labelTop: 29, delta: 0 },
+    { scenario: 'a textarea key does not raise document scrollend', name: 'Notes', key: 'PageDown', endY: 260, labelTop: 29, delta: -24, fallback: true },
+    { scenario: 'an ancestor cancels the key', key: 'PageDown', endY: 260, labelTop: 29, delta: 0, prevent: true },
+  ])('corrects native paging only as needed when $scenario', async ({
+    name, key, endY, labelTop, fieldTop, controlHeight = 44, fieldHeight = 28 + controlHeight, delta, prevent, fallback,
+  }) => {
+    try {
+      const { control, setRects, scrollBy, postEvent } = await mockFieldGeometry(name ?? 'Alpha text', 60, 72);
+      vi.stubGlobal('scrollY', 200);
+      if (prevent) {
+        document.addEventListener('keydown', (event) => event.preventDefault(), { once: true });
+      }
+      expect(fireEvent.keyDown(control, { key })).toBe(!prevent);
+      vi.stubGlobal('scrollY', endY);
+      setRects(labelTop, fieldHeight, controlHeight, fieldTop);
+      expect(scrollBy).not.toHaveBeenCalled();
+
+      if (fallback || endY === 200) {
+        vi.advanceTimersByTime(160);
+      } else {
+        document.dispatchEvent(new Event('scrollend'));
+      }
+      expect(scrollBy.mock.calls).toEqual(delta === 0 ? [] : [[{ top: delta, behavior: 'instant' }]]);
+      expect(document.activeElement).toBe(control);
+      expect(postEvent).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.restoreAllMocks();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it.each([
     {
       outcome: 'a failed call',

@@ -1,5 +1,5 @@
 import { useId, useLayoutEffect, useRef, useState } from 'react';
-import type { MouseEvent, ReactNode, RefObject } from 'react';
+import type { FocusEvent, KeyboardEvent, MouseEvent, ReactNode, RefObject } from 'react';
 import type { FieldDef, FormDefinition, PageDef } from '../api/contract';
 import { useFieldEvents } from '../checkcode/fieldEvents';
 import { ActionBar } from '../components/ActionBar';
@@ -235,6 +235,139 @@ function saveErrorFeedback(
   return { summary, pageErrors };
 }
 
+// Use the live edges, not scroll-padding, which also reserves clearance for native focus scrolling.
+function editorBand(control: HTMLElement): { top: number; bottom: number; viewportBottom: number } | undefined {
+  const editor = control.closest('[data-deleted]');
+  const topBar = editor?.closest('.workspace')?.querySelector(':scope > .top-bar');
+  const actionBar = editor?.querySelector(':scope > .action-bar');
+  if (!topBar || !actionBar || document.documentElement.hasAttribute('data-modal-scroll-lock')) {
+    return undefined;
+  }
+
+  const viewportBottom = window.innerHeight;
+  return {
+    top: Math.max(0, topBar.getBoundingClientRect().bottom),
+    bottom: Math.min(viewportBottom, actionBar.getBoundingClientRect().top),
+    viewportBottom,
+  };
+}
+
+type VerticalBounds = { top: number; bottom: number };
+
+function outlinedBounds(control: HTMLElement): VerticalBounds {
+  const { top, bottom } = control.getBoundingClientRect();
+  const { outlineStyle, outlineWidth, outlineOffset } = getComputedStyle(control);
+  const ring = outlineStyle === 'none' ? 0 : Math.max(0, (parseFloat(outlineWidth) || 0) + (parseFloat(outlineOffset) || 0));
+  return { top: top - ring, bottom: bottom + ring };
+}
+
+function fieldBounds(control: HTMLElement): (VerticalBounds & { labelTop: number; ring: VerticalBounds }) | undefined {
+  const field = control.closest('.field');
+  if (field === null) {
+    return undefined;
+  }
+
+  const fieldRect = field.getBoundingClientRect();
+  const ring = outlinedBounds(control);
+  const labelTop = field.querySelector('label.field-label, legend')?.getBoundingClientRect().top ?? fieldRect.top;
+  return {
+    top: Math.min(fieldRect.top, ring.top, labelTop),
+    bottom: Math.max(fieldRect.bottom, ring.bottom),
+    labelTop,
+    ring,
+  };
+}
+
+function revealField(control: HTMLElement): void {
+  const band = editorBand(control);
+  const bounds = fieldBounds(control);
+  if (band === undefined || bounds === undefined) {
+    return;
+  }
+
+  const { top, bottom, labelTop } = bounds;
+  const delta = bottom - top > band.bottom - band.top
+    ? Math.floor(labelTop - band.top)
+    : top < band.top ? Math.floor(top - band.top) : Math.max(0, Math.ceil(bottom - band.bottom));
+  if (delta !== 0) {
+    window.scrollBy({ top: delta, behavior: 'instant' });
+  }
+}
+
+function correctCoveredControl(control: HTMLElement, startY: number, direction: 1 | -1): void {
+  const band = editorBand(control);
+  const bounds = fieldBounds(control);
+  if (band === undefined || bounds === undefined) {
+    return;
+  }
+
+  const { top, bottom, labelTop, ring } = bounds;
+  const fits = bottom - top <= band.bottom - band.top;
+  // For an oversized field, only correct when a bar wholly covers the outlined control.
+  const coverage = fits ? bounds : ring;
+  if (coverage.bottom <= 0 || coverage.top >= band.viewportBottom) {
+    return;
+  }
+  const covered = fits ? top < band.top || bottom > band.bottom : ring.bottom <= band.top || ring.top >= band.bottom;
+  if (!covered) {
+    return;
+  }
+
+  const reveal = !fits ? Math.floor(labelTop - band.top)
+    : top < band.top ? Math.floor(top - band.top) : Math.ceil(bottom - band.bottom);
+  // Rounding to clear one edge can clip the other when the band is a tight fit.
+  const clearsBars = fits ? top - reveal >= band.top && bottom - reveal <= band.bottom
+    : band.top < band.bottom && ring.bottom - reveal > band.top && ring.top - reveal < band.bottom;
+  // If revealing it would undo the page turn, keep paging until the whole field has passed the viewport edge.
+  const canReveal = clearsBars && (window.scrollY + reveal - startY) * direction > 0;
+  const leaveViewport = direction === 1 ? Math.ceil(bottom) : Math.floor(top - band.viewportBottom);
+  window.scrollBy({ top: canReveal ? reveal : leaveViewport, behavior: 'instant' });
+}
+
+// Listen for document scroll only: PageUp/PageDown can instead act within a select or textarea.
+// Sample until quiet as a fallback when scrollend is unavailable or no document scrolling occurs.
+function afterNativePageScroll(startY: number, settle: () => void): () => void {
+  let frame = 0;
+  let lastY = startY;
+  let lastMove = performance.now();
+
+  function stop(): void {
+    cancelAnimationFrame(frame);
+    document.removeEventListener('scrollend', onScrollEnd);
+  }
+
+  function finish(): void {
+    stop();
+    settle();
+  }
+
+  function onScrollEnd(): void {
+    if (window.scrollY !== startY) {
+      finish();
+    }
+  }
+
+  function sample(now: number): void {
+    if (window.scrollY !== lastY) {
+      lastY = window.scrollY;
+      lastMove = now;
+    }
+    if (now - lastMove >= 100) {
+      finish();
+    } else {
+      frame = requestAnimationFrame(sample);
+    }
+  }
+
+  document.addEventListener('scrollend', onScrollEnd);
+  frame = requestAnimationFrame(sample);
+  return stop;
+}
+
+function isEditorControl(target: EventTarget): target is HTMLElement {
+  return target instanceof HTMLElement && target.matches('input, select, textarea') && target.closest('.field') !== null;
+}
+
 /**
  * The open record, a page at a time.
  *
@@ -275,6 +408,48 @@ export function RecordEditor({
 
   const panelRef = useRef<HTMLDivElement>(null);
   const [hasFocusableControl, setHasFocusableControl] = useState(false);
+  const pendingFieldScroll = useRef<(() => void) | null>(null);
+
+  const cancelFieldScroll = (): void => {
+    pendingFieldScroll.current?.();
+    pendingFieldScroll.current = null;
+  };
+
+  useLayoutEffect(() => () => { pendingFieldScroll.current?.(); }, []);
+
+  function handleFieldFocus({ target }: FocusEvent<HTMLDivElement>): void {
+    if (!isEditorControl(target)) {
+      return;
+    }
+
+    cancelFieldScroll();
+    // Let the browser finish its native focus scroll before measuring the field.
+    const frame = requestAnimationFrame(() => {
+      pendingFieldScroll.current = null;
+      if (document.activeElement === target) {
+        revealField(target);
+      }
+    });
+    pendingFieldScroll.current = () => cancelAnimationFrame(frame);
+  }
+
+  function handleFieldPaging(event: KeyboardEvent<HTMLDivElement>): void {
+    const { key, target, nativeEvent } = event;
+    if ((key !== 'PageDown' && key !== 'PageUp') || event.defaultPrevented || !isEditorControl(target) ||
+        document.activeElement !== target) {
+      return;
+    }
+
+    cancelFieldScroll();
+    const startY = window.scrollY;
+    pendingFieldScroll.current = afterNativePageScroll(startY, () => {
+      pendingFieldScroll.current = null;
+      // Ancestors can still cancel the key after it bubbles past the field card.
+      if (!nativeEvent.defaultPrevented && document.activeElement === target && window.scrollY !== startY) {
+        correctCoveredControl(target, startY, key === 'PageDown' ? 1 : -1);
+      }
+    });
+  }
 
   // Read the rendered controls after every commit: a record or field-state change can disable them on the same page.
   useLayoutEffect(() => {
@@ -324,6 +499,9 @@ export function RecordEditor({
           role="tabpanel"
           aria-labelledby={pageTabId(panelId, selectedPage.pageId)}
           tabIndex={hasFocusableControl ? undefined : 0}
+          onFocus={handleFieldFocus}
+          onBlur={cancelFieldScroll}
+          onKeyDown={handleFieldPaging}
         >
           <PageFields
             page={selectedPage}
