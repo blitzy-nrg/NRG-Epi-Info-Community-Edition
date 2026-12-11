@@ -5,8 +5,12 @@ import { ApiError, createApi } from '../api/client';
 import type { CountResponse, FieldDef, FormDefinition, PageDef, RecordDto, Values } from '../api/contract';
 import { maxLengthMessage, requiredMessage } from '../validation/messages';
 import {
+  DELETED_NOTICE,
   MAX_RECOVERY_ATTEMPTS,
   MAX_UNCERTAIN_CANDIDATES,
+  POSITION_CHANGED_NOTICE,
+  RECORD_GONE_NOTICE,
+  UNEXPECTED_ERROR_MESSAGE,
   canCreate,
   canDelete,
   canMove,
@@ -31,6 +35,7 @@ import type {
   Position,
   RecordSessionAction,
   RecordSessionState,
+  RetryRequest,
   SessionController,
   SessionDeps,
   SessionStore,
@@ -1824,14 +1829,20 @@ describe('saving a record', () => {
     expect(h.store.state).toBe(destination);
   });
 
-  it('blocks a save locally when a draft fails validation', async () => {
+  it('replaces a 403 notice with validation feedback when the next Save is blocked locally', async () => {
     const h = await mounted();
-    h.controller.edit('Name', 'abcdefghijk');
+    const denied = problem(403, 'permission_denied');
+    h.controller.edit('Name', 'Bea');
+    h.fake.failNext('updateRecord', denied);
+    await h.controller.save();
+    expect(h.store.state.notice).toBe(denied.detail);
 
+    h.controller.edit('Name', 'abcdefghijk');
     const mark = h.fake.calls.length;
     await h.controller.save();
 
     expect(callsSince(h.fake, mark)).toEqual([]);
+    expect(h.store.state.notice).toBeNull();
     expect(h.store.state.fieldErrors).toEqual({ Name: [maxLengthMessage(nameField)] });
     expect(maxLengthMessage(nameField)).toBe('Name must be at most 10 characters.');
   });
@@ -1976,9 +1987,22 @@ describe('saving a record', () => {
     expect(failed.position).toBe('new');
     expect(failed.drafts.Name).toBe('Neo');
 
+    const held = deferred<undefined>();
+    const create = h.fake.createRecord;
+    vi.spyOn(h.fake, 'createRecord').mockImplementationOnce(async (...args) => {
+      const record = await create(...args);
+      await held.promise;
+      return record;
+    });
     mark = h.fake.calls.length;
-    await h.controller.retry();
+    const retrying = h.controller.retry();
+    await waitFor(() => expect(h.fake.callsOf('createRecord')).toHaveLength(2));
+    const inFlight = h.store.state;
+    held.resolve(undefined);
+    await retrying;
 
+    expect(inFlight.busy).toBe('saving');
+    expect(inFlight.pendingError).toBe(failed.pendingError);
     expect(callsSince(h.fake, mark)).toEqual([
       call('countRecords', VIEW_ID, true),
       call('getRecordAt', VIEW_ID, 5, true),
@@ -2112,9 +2136,84 @@ describe('saving a record', () => {
     await h.controller.retry();
     expect(callsSince(h.fake, mark)).toEqual([]);
   });
+
+  const denied = problem(403, 'permission_denied');
+  const unavailable = problem(503, 'database_unavailable');
+  it.each<[
+    string, 'createRecord' | 'updateRecord', [ApiError, 'notice' | 'formError' | 'pendingError'][],
+  ]>([
+    ['POST 403 → 503', 'createRecord', [[denied, 'notice'], [unavailable, 'pendingError']]],
+    ['POST 409 → 413 → 415 → 503', 'createRecord', [
+      [problem(409, 'conflict'), 'notice'],
+      [problem(413, 'payload_too_large'), 'formError'],
+      [problem(415, 'unsupported_media_type'), 'formError'],
+      [unavailable, 'pendingError'],
+    ]],
+    ['PUT 403 → 503', 'updateRecord', [[denied, 'notice'], [unavailable, 'pendingError']]],
+  ])('shows only the latest save feedback for %s and keeps the draft', async (_label, method, attempts) => {
+    const h = await mounted();
+    const creating = method === 'createRecord';
+    if (creating) {
+      h.controller.newRecord();
+    }
+    const values = { Name: 'Sample' };
+    h.controller.edit('Name', values.Name);
+    const { drafts, dirty, position } = h.store.state;
+    const snapshot = { names: ['Name'], drafts };
+    const retry: RetryRequest = creating
+      ? { kind: 'create', values, snapshot }
+      : { kind: 'update', id: idOf(10), values, snapshot };
+    const write = creating ? call(method, VIEW_ID, { values }) : call(method, VIEW_ID, idOf(10), { values });
+
+    for (const [error, shownIn] of attempts) {
+      h.fake.failNext(method, error);
+      const mark = h.fake.calls.length;
+      const saving = h.controller.save();
+      const started = h.store.state;
+      await saving;
+
+      expect(started, error.code).toMatchObject({ busy: 'saving', notice: null, formError: null, pendingError: null });
+      expect(callsSince(h.fake, mark).filter(({ method }) => WRITES.includes(method))).toEqual([write]);
+      const settled = h.store.state;
+      expect(settled, error.code).toMatchObject({
+        busy: null,
+        position,
+        notice: shownIn === 'notice' ? error.detail : null,
+        formError: shownIn === 'formError' ? error.detail : null,
+        uncertainSave: null,
+      });
+      expect(settled.pendingError).toEqual(shownIn === 'pendingError' ? { error, retry } : null);
+      expect(settled.drafts).toBe(drafts);
+      expect(settled.dirty).toBe(dirty);
+    }
+  });
 });
 
 describe('a create whose outcome is unknown', () => {
+  it('clears the old notice but keeps the save check when Save as New is blocked locally', async () => {
+    const h = await mounted();
+    h.controller.newRecord();
+    h.controller.edit('Name', 'Sample');
+    h.fake.failNext('createRecord', networkFailure());
+    await h.controller.save();
+    vi.spyOn(h.fake, 'countRecords').mockRejectedValueOnce(new Error('Unexpected read failure'));
+    await h.controller.checkAgain();
+    const { pendingError, uncertainSave, notice } = h.store.state;
+    expect(pendingError?.retry).toEqual({ kind: 'checkSave' });
+    expect(uncertainSave).not.toBeNull();
+    expect(notice).toBe(UNEXPECTED_ERROR_MESSAGE);
+
+    h.controller.edit('Name', 'abcdefghijk');
+    const mark = h.fake.calls.length;
+    await h.controller.saveAsNew();
+
+    expect(callsSince(h.fake, mark)).toEqual([]);
+    expect(h.store.state.notice).toBeNull();
+    expect(h.store.state.pendingError).toBe(pendingError);
+    expect(h.store.state.uncertainSave).toBe(uncertainSave);
+    expect(h.store.state.fieldErrors).toEqual({ Name: [maxLengthMessage(nameField)] });
+  });
+
   it.each([false, true])('reconciles New after toggling during a save check (check fails=%s)', async (fails) => {
     const h = await mounted();
     h.controller.newRecord();
@@ -2524,6 +2623,57 @@ describe('checking a field on blur', () => {
 });
 
 describe('recordSessionReducer', () => {
+  it.each<[string, string | null]>([
+    [DELETED_NOTICE, DELETED_NOTICE],
+    [POSITION_CHANGED_NOTICE, POSITION_CHANGED_NOTICE],
+    [RECORD_GONE_NOTICE, RECORD_GONE_NOTICE],
+    [problem(403, 'permission_denied').detail, null],
+  ])('clears the form error and preserves only navigation notices (%s)', (notice, expectedNotice) => {
+    const state: RecordSessionState = {
+      ...loadedState(ACTIVE_RECORD),
+      drafts: { ...ACTIVE_RECORD.values, Name: 'Draft' },
+      dirty: new Set(['Name']),
+      fieldStates: { Age: 'disabled' },
+      fieldErrors: { Name: ['Check the name.'] },
+      formError: 'Check the form.',
+      notice,
+      pendingError: { error: networkFailure(), retry: { kind: 'count' } },
+    };
+
+    const cleared = recordSessionReducer(state, { type: 'saveFeedbackCleared' });
+
+    expect(cleared).toEqual({ ...state, notice: expectedNotice, formError: null });
+    expect(cleared.pendingError).toBe(state.pendingError);
+  });
+
+  it.each<[string, RetryRequest | null, boolean]>([
+    ['no Retry', null, true],
+    ['create', { kind: 'create', values: { Name: 'Draft' } }, true],
+    ['update', { kind: 'update', id: idOf(10), values: { Name: 'Draft' } }, true],
+    ['mount', { kind: 'mount', position: 1 }, false],
+    ['loadAt', { kind: 'loadAt', position: 1 }, false],
+    ['move', { kind: 'move', move: 'next' }, false],
+    ['open', { kind: 'open', id: idOf(10) }, false],
+    ['relocate', { kind: 'relocate' }, false],
+    ['count', { kind: 'count' }, false],
+    ['delete', { kind: 'delete', id: idOf(10) }, false],
+    ['postWrite', { kind: 'postWrite', read: { kind: 'recover', activePosition: 1 } }, false],
+    ['checkSave', { kind: 'checkSave' }, false],
+  ])('clears a pending failure for %s only if superseded by the new Save', (_label, retry, clear) => {
+    const state = {
+      ...loadedState(ACTIVE_RECORD),
+      pendingError: { error: problem(503, 'database_unavailable'), retry },
+    };
+
+    const cleared = recordSessionReducer(state, { type: 'saveFeedbackCleared' });
+
+    if (clear) {
+      expect(cleared).toEqual({ ...state, pendingError: null });
+    } else {
+      expect(cleared).toBe(state);
+    }
+  });
+
   it('copies blur messages for only the checked field, preserving other feedback', () => {
     const state = {
       ...loadedState(ACTIVE_RECORD),
@@ -2707,6 +2857,7 @@ describe('recordSessionReducer', () => {
     ['countLoaded', { type: 'countLoaded', count: 3 }],
     ['goToRejected', { type: 'goToRejected', message: 'Enter a position from 1 to 4.' }],
     ['edited', { type: 'edited', field: 'Age', draft: '77' }],
+    ['saveFeedbackCleared', { type: 'saveFeedbackCleared' }],
     ['localValidationFailed', { type: 'localValidationFailed', errors: { Name: ['Too long.'] } }],
     ['requestRejected', { type: 'requestRejected', error: problem(415, 'unsupported_media_type') }],
     ['requestFailed', { type: 'requestFailed', error: networkFailure(), retry: { kind: 'loadAt', position: 1 } }],

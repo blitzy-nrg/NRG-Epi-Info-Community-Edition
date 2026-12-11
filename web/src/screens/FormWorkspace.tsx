@@ -10,14 +10,12 @@ import { Notice } from '../components/Notice';
 import { TopBar } from '../components/TopBar';
 import type { TopBarMoves } from '../components/TopBar';
 import {
-  DELETED_NOTICE,
   MAX_UNCERTAIN_CANDIDATES,
-  POSITION_CHANGED_NOTICE,
-  RECORD_GONE_NOTICE,
   UNCERTAIN_SAVE_MESSAGE,
   canGoTo,
   canMove,
   hasUnsavedChanges,
+  isNavigationNotice,
   permissionsOf,
   positionText,
 } from '../state/recordSession';
@@ -146,9 +144,6 @@ type QueuedOpen = { id: string; candidate: number | undefined; opener: Element |
 
 /** A draft-replacing action waiting for the user to discard the unsaved draft or keep editing; `run` performs it. */
 type DraftExit = { run: () => void; message: string };
-
-/** Session notices that report where the shown record stands; every other notice is an error detail. */
-const NAVIGATION_NOTICES: ReadonlySet<string> = new Set([DELETED_NOTICE, POSITION_CHANGED_NOTICE, RECORD_GONE_NOTICE]);
 
 const DELETE_TITLE = 'Delete record';
 const DELETE_MESSAGE =
@@ -469,7 +464,7 @@ function WorkspaceSession({ definition, headingRef, initialPosition, onClose }: 
       {fieldEvents.notices}
       {notice !== null ? (
         <Notice
-          tone={NAVIGATION_NOTICES.has(notice) ? 'info' : 'error'}
+          tone={isNavigationNotice(notice) ? 'info' : 'error'}
           message={notice}
           onDismiss={actions.dismissNotice}
           returnFocusRef={headingRef}

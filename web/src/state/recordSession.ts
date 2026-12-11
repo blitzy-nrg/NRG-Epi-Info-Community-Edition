@@ -152,6 +152,8 @@ export type RecordSessionAction =
   | { type: 'goToRejected'; message: string }
   | { type: 'edited'; field: string; draft: FieldDraft }
   | { type: 'fieldChecked'; field: string; messages: readonly string[] }
+  /** Supersedes the previous save's feedback before validating a new explicit save; Retry keeps its feedback. */
+  | { type: 'saveFeedbackCleared' }
   | { type: 'localValidationFailed'; errors: Readonly<Record<string, readonly string[]>> }
   /** A rejection with no Retry: 400, 403, 413, 415 and the 404 and 409 codes no recovery handles. */
   | { type: 'requestRejected'; error: ApiError; seq?: number }
@@ -188,6 +190,12 @@ export type SessionStore = {
 export const DELETED_NOTICE = 'This record has been deleted.';
 export const POSITION_CHANGED_NOTICE = "This record's position changed; open it from Records to see its place.";
 export const RECORD_GONE_NOTICE = 'This record no longer exists';
+
+/** Whether the notice reports the shown record's status or position rather than a request failure. */
+export function isNavigationNotice(notice: string | null): boolean {
+  return notice === DELETED_NOTICE || notice === POSITION_CHANGED_NOTICE || notice === RECORD_GONE_NOTICE;
+}
+
 export const UNCERTAIN_SAVE_MESSAGE = 'The save may have completed.';
 export const UNEXPECTED_ERROR_MESSAGE = 'An unexpected error occurred.';
 export const MAX_UNCERTAIN_CANDIDATES = 20;
@@ -574,7 +582,7 @@ export function recordSessionReducer(state: RecordSessionState, action: RecordSe
       }
 
       const { notice, pendingError } = state;
-      const navigationNotice = notice === DELETED_NOTICE || notice === POSITION_CHANGED_NOTICE || notice === RECORD_GONE_NOTICE;
+      const navigationNotice = isNavigationNotice(notice);
       return {
         ...state,
         record: result.record,
@@ -659,6 +667,16 @@ export function recordSessionReducer(state: RecordSessionState, action: RecordSe
       }
 
       return { ...state, fieldErrors: { ...state.fieldErrors, [action.field]: [...action.messages] } };
+    case 'saveFeedbackCleared': {
+      const notice = isNavigationNotice(state.notice) ? state.notice : null;
+      const kind = state.pendingError?.retry?.kind;
+      const pendingError = kind === undefined || kind === 'create' || kind === 'update' ? null : state.pendingError;
+      if (state.formError === null && notice === state.notice && pendingError === state.pendingError) {
+        return state;
+      }
+
+      return { ...state, formError: null, notice, pendingError };
+    }
     case 'localValidationFailed':
       return { ...state, fieldErrors: copyErrors(action.errors), formError: null, busy: null };
     case 'requestRejected':
@@ -1720,6 +1738,7 @@ export function createSessionController(
         return;
       }
 
+      store.dispatch({ type: 'saveFeedbackCleared' });
       const prepared = prepareSave(state);
       if (!prepared.ok) {
         store.dispatch({ type: 'localValidationFailed', errors: prepared.errors });
@@ -1843,6 +1862,7 @@ export function createSessionController(
         return;
       }
 
+      store.dispatch({ type: 'saveFeedbackCleared' });
       const prepared = prepareSave(state);
       if (!prepared.ok) {
         store.dispatch({ type: 'localValidationFailed', errors: prepared.errors });
