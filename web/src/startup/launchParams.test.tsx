@@ -653,6 +653,9 @@ describe('App workspace', () => {
   it.each<[string, number]>([
     ['10', 10],
     ['20', 12],
+    [' +10 ', 10],
+    ['1000000000000000000000', 12],
+    ['-1000000000000000000000', 1],
   ])('loads Go to entry %s at position %i using the fresh count', async (entry, position) => {
     render(<App search="?view=CaseReport" />);
 

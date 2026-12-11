@@ -1,11 +1,8 @@
-using System.Data;
 using System.Data.Common;
 using System.Diagnostics;
 using System.Globalization;
-using Dapper;
 using EpiInfo.Data.Sql;
 using EpiInfo.Domain.Exceptions;
-using Microsoft.Data.SqlClient;
 using Xunit;
 
 namespace EpiInfo.Data.Tests;
@@ -15,7 +12,7 @@ namespace EpiInfo.Data.Tests;
 /// <see cref="DataStoreUnavailableException"/> (503) and which propagate unchanged (500). They cover the error
 /// numbers and classes, a refused connection on a closed loopback port and its error facts, a missing connection
 /// string, an open-time configuration error and entry cancellation. They also cover the session's connection policy,
-/// pool admission and transaction workers, and verify that runner statements do not enter Dapper's per-statement cache.
+/// pool admission and transaction workers.
 /// </summary>
 /// <remarks>
 /// No test reads, asserts on or prints the text of a provider exception, which can quote statement text,
@@ -146,27 +143,30 @@ public sealed class SqlFailureClassifierTests
         var unavailable = await CaptureAsync<DataStoreUnavailableException>(() => store.PingAsync(CancellationToken.None));
 
         Assert.False(unavailable.OutcomeUnknown);
-        Assert.IsType<SqlException>(unavailable.InnerException);
+        var cause = Assert.IsAssignableFrom<DbException>(unavailable.InnerException);
+        Assert.NotNull(SqlErrorFacts.FromException(cause));
         AssertHoldsNoConnectionText(unavailable.Message, connectionString, "127.0.0.1", "Server=", "probe");
     }
 
     [Fact(Timeout = 60000)]
     public async Task A_refused_open_is_classified_and_its_sql_error_facts_are_preserved()
     {
-        await using var connection = new SqlConnection(ClosedPortConnectionString());
+        var session = new SqlSession(new DataStoreOptions { ConnectionString = ClosedPortConnectionString() });
+        var refused = await CaptureAsync<DataStoreUnavailableException>(() =>
+            session.WithConnectionAsync(_ => Task.CompletedTask, CancellationToken.None));
+        Assert.False(refused.OutcomeUnknown);
+        var cause = Assert.IsAssignableFrom<DbException>(refused.InnerException);
+        var facts = SqlErrorFacts.FromException(cause);
+        Assert.NotNull(facts);
 
-        var refused = await CaptureAsync<SqlException>(() => connection.OpenAsync(CancellationToken.None));
-        var expectedFacts = new SqlErrorFacts(refused.Number, refused.Class);
-
-        Assert.True(SqlFailureClassifier.IsUnavailable(refused.Number, refused.Class, duringOpen: true));
-        var unavailable = Assert.IsType<DataStoreUnavailableException>(SqlFailureClassifier.Classify(refused, duringOpen: true));
-        Assert.True(ReferenceEquals(refused, unavailable.InnerException),
+        Assert.True(SqlFailureClassifier.IsUnavailable(facts.Value.Number, facts.Value.Class, duringOpen: true));
+        var unavailable = Assert.IsType<DataStoreUnavailableException>(SqlFailureClassifier.Classify(cause, duringOpen: true));
+        Assert.True(ReferenceEquals(cause, unavailable.InnerException),
             "The classified failure does not preserve the original cause.");
         Assert.False(unavailable.OutcomeUnknown);
 
-        var wrapped = new InvalidOperationException(null, new InvalidOperationException(null, refused));
-        Assert.Equal(expectedFacts, SqlErrorFacts.FromException(refused));
-        Assert.Equal(expectedFacts, SqlErrorFacts.FromException(wrapped));
+        var wrapped = new InvalidOperationException(null, new InvalidOperationException(null, cause));
+        Assert.Equal(facts, SqlErrorFacts.FromException(wrapped));
     }
 
     [Fact]
@@ -558,47 +558,6 @@ public sealed class SqlFailureClassifierTests
     }
 
     [Theory]
-    [InlineData(nameof(SqlCommandRunner.QueryRowsAsync))]
-    [InlineData(nameof(SqlCommandRunner.QueryRowSetsAsync))]
-    [InlineData(nameof(SqlCommandRunner.QueryAsync))]
-    [InlineData(nameof(SqlCommandRunner.QuerySingleOrDefaultAsync))]
-    [InlineData(nameof(SqlCommandRunner.ExecuteScalarAsync))]
-    [InlineData(nameof(SqlCommandRunner.ExecuteAsync))]
-    public async Task Parameterized_statements_do_not_enter_the_cache(string method)
-    {
-        var settings = new DbConnectionStringBuilder
-        {
-            ["Data Source"] = ClosedLoopbackDataSource,
-            ["Initial Catalog"] = "EpiRehearsal",
-            ["User ID"] = "probe",
-            ["Connect Timeout"] = 1,
-            ["Connect Retry Count"] = 0,
-            ["Encrypt"] = true,
-            ["TrustServerCertificate"] = true,
-            ["Pooling"] = false,
-        };
-        await using var connection = new SqlConnection(settings.ConnectionString);
-        var runner = new SqlCommandRunner(connection, transaction: null, new DataStoreOptions(), CancellationToken.None);
-        var sql = $"SELECT @value /* {Guid.NewGuid():N} */";
-        var parameters = new DbParameters().Add("value", 1, DbType.Int32);
-
-        // Dapper looks up the parameter reader before opening the connection, so no SQL Server is needed.
-        var error = await Record.ExceptionAsync(() => method switch
-        {
-            nameof(SqlCommandRunner.QueryRowsAsync) => runner.QueryRowsAsync(sql, parameters),
-            nameof(SqlCommandRunner.QueryRowSetsAsync) => runner.QueryRowSetsAsync(sql, parameters),
-            nameof(SqlCommandRunner.QueryAsync) => runner.QueryAsync<int>(sql, parameters),
-            nameof(SqlCommandRunner.QuerySingleOrDefaultAsync) => runner.QuerySingleOrDefaultAsync<int>(sql, parameters),
-            nameof(SqlCommandRunner.ExecuteScalarAsync) => runner.ExecuteScalarAsync<int>(sql, parameters),
-            nameof(SqlCommandRunner.ExecuteAsync) => runner.ExecuteAsync(sql, parameters),
-            _ => throw new ArgumentOutOfRangeException(nameof(method)),
-        });
-
-        Assert.IsType<SqlException>(error);
-        Assert.Empty(SqlMapper.GetCachedSQL().Where(entry => entry.Item2 == sql).Select(entry => entry.Item2));
-    }
-
-    [Theory]
     [InlineData(null, 30, null, null, "NeverBlock")]
     [InlineData(null, 2, 2, null, "NeverBlock")]
     [InlineData(7, 30, 7, null, "NeverBlock")]
@@ -637,22 +596,26 @@ public sealed class SqlFailureClassifierTests
     }
 
     [Theory]
-    [InlineData(null, 30, null, 5, PoolBlockingPeriod.NeverBlock)]
-    [InlineData(2, 30, null, 2, PoolBlockingPeriod.NeverBlock)]
-    [InlineData(12, 3, PoolBlockingPeriod.AlwaysBlock, 3, PoolBlockingPeriod.AlwaysBlock)]
+    [InlineData(null, 30, null, 5, "NeverBlock")]
+    [InlineData(2, 30, null, 2, "NeverBlock")]
+    [InlineData(12, 3, "AlwaysBlock", 3, "AlwaysBlock")]
     public void Connection_probe_disables_pooling_and_honors_both_timeout_caps(
-        int? connectSeconds, int commandSeconds, PoolBlockingPeriod? poolPolicy, int effectiveSeconds,
-        PoolBlockingPeriod effectivePoolPolicy)
+        int? connectSeconds, int commandSeconds, string? poolPolicy, int effectiveSeconds, string effectivePoolPolicy)
     {
-        var input = new SqlConnectionStringBuilder { DataSource = "test-host", InitialCatalog = "test-database", Pooling = true };
+        var input = new DbConnectionStringBuilder
+        {
+            ["Data Source"] = "test-host",
+            ["Initial Catalog"] = "test-database",
+            ["Pooling"] = true,
+        };
         if (connectSeconds is not null)
         {
-            input.ConnectTimeout = connectSeconds.Value;
+            input["Connect Timeout"] = connectSeconds.Value;
         }
 
         if (poolPolicy is not null)
         {
-            input.PoolBlockingPeriod = poolPolicy.Value;
+            input["Pool Blocking Period"] = poolPolicy;
         }
 
         var options = new DataStoreOptions
@@ -666,13 +629,13 @@ public sealed class SqlFailureClassifierTests
         };
 
         var probeOptions = SqlServerDataStore.CreateConnectionProbeOptions(options, maxConnectTimeoutSeconds: 5);
-        var effective = new SqlConnectionStringBuilder(probeOptions.ConnectionString);
+        var effective = new DbConnectionStringBuilder { ConnectionString = probeOptions.ConnectionString };
 
-        Assert.Equal(input.DataSource, effective.DataSource);
-        Assert.Equal(input.InitialCatalog, effective.InitialCatalog);
-        Assert.False(effective.Pooling);
-        Assert.Equal(effectiveSeconds, effective.ConnectTimeout);
-        Assert.Equal(effectivePoolPolicy, effective.PoolBlockingPeriod);
+        Assert.Equal(input["Data Source"], effective["Data Source"]);
+        Assert.Equal(input["Initial Catalog"], effective["Initial Catalog"]);
+        Assert.False(bool.Parse((string)effective["Pooling"]));
+        Assert.Equal(effectiveSeconds, int.Parse((string)effective["Connect Timeout"], CultureInfo.InvariantCulture));
+        Assert.Equal(effectivePoolPolicy, effective["Pool Blocking Period"]);
         Assert.Equal(commandSeconds, probeOptions.CommandTimeoutSeconds);
         Assert.Null(probeOptions.AuditSink);
         Assert.Null(probeOptions.RollbackFailureSink);
@@ -766,12 +729,12 @@ public sealed class SqlFailureClassifierTests
     public async Task Full_pool_waits_for_the_effective_connect_timeout_and_reuses_a_released_slot(
         int capacity, int connectSeconds, int commandSeconds, int effectiveSeconds)
     {
-        var builder = new SqlConnectionStringBuilder
+        var builder = new DbConnectionStringBuilder
         {
-            DataSource = ClosedLoopbackDataSource,
-            ApplicationName = $"pool-admission-{Guid.NewGuid():N}",
-            MaxPoolSize = capacity,
-            ConnectTimeout = connectSeconds,
+            ["Data Source"] = ClosedLoopbackDataSource,
+            ["Application Name"] = $"pool-admission-{Guid.NewGuid():N}",
+            ["Max Pool Size"] = capacity,
+            ["Connect Timeout"] = connectSeconds,
         };
         var admission = Assert.IsType<ConnectionAdmission>(AdmissionFor(builder.ConnectionString, commandSeconds));
         var acquired = 0;
@@ -787,7 +750,7 @@ public sealed class SqlFailureClassifierTests
             Assert.False(pending.IsCompleted);
             var timeout = await CaptureAsync<TimeoutException>(() => pending.WaitAsync(Watchdog));
             Assert.InRange(timer.Elapsed.TotalSeconds, effectiveSeconds - 0.2, effectiveSeconds + 4);
-            AssertHoldsNoConnectionText(timeout.Message, ClosedLoopbackDataSource, builder.ApplicationName);
+            AssertHoldsNoConnectionText(timeout.Message, ClosedLoopbackDataSource, (string)builder["Application Name"]);
 
             admission.Release();
             acquired--;
@@ -806,12 +769,12 @@ public sealed class SqlFailureClassifierTests
     [Fact]
     public void Pooling_disabled_bypasses_admission()
     {
-        var builder = new SqlConnectionStringBuilder
+        var builder = new DbConnectionStringBuilder
         {
-            DataSource = ClosedLoopbackDataSource,
-            ApplicationName = $"pool-admission-{Guid.NewGuid():N}",
-            Pooling = false,
-            MaxPoolSize = 1,
+            ["Data Source"] = ClosedLoopbackDataSource,
+            ["Application Name"] = $"pool-admission-{Guid.NewGuid():N}",
+            ["Pooling"] = false,
+            ["Max Pool Size"] = 1,
         };
 
         Assert.Null(AdmissionFor(builder.ConnectionString));
@@ -835,12 +798,12 @@ public sealed class SqlFailureClassifierTests
     [InlineData(int.MaxValue)]
     public async Task Cancelling_a_queued_pool_wait_preserves_the_token_and_leaves_the_slot_available(int connectSeconds)
     {
-        var builder = new SqlConnectionStringBuilder
+        var builder = new DbConnectionStringBuilder
         {
-            DataSource = ClosedLoopbackDataSource,
-            ApplicationName = $"pool-admission-{Guid.NewGuid():N}",
-            MaxPoolSize = 1,
-            ConnectTimeout = connectSeconds,
+            ["Data Source"] = ClosedLoopbackDataSource,
+            ["Application Name"] = $"pool-admission-{Guid.NewGuid():N}",
+            ["Max Pool Size"] = 1,
+            ["Connect Timeout"] = connectSeconds,
         };
         var admission = Assert.IsType<ConnectionAdmission>(AdmissionFor(builder.ConnectionString, connectSeconds));
         using var cancellation = new CancellationTokenSource();
@@ -865,28 +828,26 @@ public sealed class SqlFailureClassifierTests
     [Fact]
     public async Task An_open_failure_returns_the_slot_to_the_pool()
     {
-        var builder = new SqlConnectionStringBuilder(ClosedPortConnectionString())
+        var builder = new DbConnectionStringBuilder
         {
-            ApplicationName = $"pool-admission-{Guid.NewGuid():N}",
-            Pooling = true,
-            MaxPoolSize = 1,
-            ConnectTimeout = 1,
+            ConnectionString = ClosedPortConnectionString(),
+            ["Application Name"] = $"pool-admission-{Guid.NewGuid():N}",
+            ["Pooling"] = true,
+            ["Max Pool Size"] = 1,
+            ["Connect Timeout"] = 1,
         };
         var session = new SqlSession(new DataStoreOptions { ConnectionString = builder.ConnectionString });
         for (var i = 0; i < 2; i++)
         {
             var failure = await CaptureAsync<DataStoreUnavailableException>(() =>
                 session.WithConnectionAsync(_ => Task.CompletedTask, CancellationToken.None).WaitAsync(Watchdog));
-            // The second call must also reach SqlClient, not time out waiting for a leaked slot.
+            // The second call must also reach the provider, not time out waiting for a leaked slot.
             Assert.IsAssignableFrom<DbException>(failure.InnerException);
         }
     }
 
-    private static ConnectionAdmission? AdmissionFor(string connectionString, int commandTimeout = 30)
-    {
-        using var connection = new SqlConnection(SqlSession.NormalizeConnectionString(connectionString, commandTimeout));
-        return ConnectionAdmission.ForConnection(connection);
-    }
+    private static ConnectionAdmission? AdmissionFor(string connectionString, int commandTimeout = 30) =>
+        ConnectionAdmission.ForConnectionString(SqlSession.NormalizeConnectionString(connectionString, commandTimeout));
 
     private static Task[] OccupyTransactionWorkers(SemaphoreSlim release, TaskCompletionSource allStarted)
     {

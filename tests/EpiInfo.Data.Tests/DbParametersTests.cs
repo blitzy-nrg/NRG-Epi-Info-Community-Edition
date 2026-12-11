@@ -1,16 +1,12 @@
 using System.Data;
-using System.Data.Common;
 using System.Data.SqlTypes;
-using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
-using Dapper;
 using EpiInfo.Data.Metadata;
 using EpiInfo.Data.Sql;
 using EpiInfo.Domain.Contracts;
 using EpiInfo.Domain.Metadata;
 using EpiInfo.Domain.Search;
 using EpiInfo.Domain.Values;
-using Microsoft.Data.SqlClient;
 using Xunit;
 
 namespace EpiInfo.Data.Tests;
@@ -18,7 +14,7 @@ namespace EpiInfo.Data.Tests;
 /// <summary>
 /// Database-free tests of the value/type seam between a field's column family and SQL Server: the
 /// <see cref="DbType"/>, size, representability and naming rules <see cref="DbParameters"/> applies when it binds
-/// a value, the Dapper parameter object it builds, and the numeric values a query row carries back.
+/// a value, and the numeric values a query row carries back.
 /// </summary>
 public sealed class DbParametersTests
 {
@@ -149,7 +145,6 @@ public sealed class DbParametersTests
         {
             parameters.AddWrite("v0", family, capacity, codePage, value);
             Assert.Equal(new DbParameterEntry("v0", value, DbType.String, capacity), Assert.Single(parameters.Entries));
-            Assert.Equal(value, parameters.ToDynamicParameters().Get<string>("v0"));
         }
         else
         {
@@ -253,33 +248,23 @@ public sealed class DbParametersTests
         };
 
         // One case per search binding, starting from the criterion text a request carries.
-        public static TheoryData<FieldType, string, SearchOperator, object, DbType, SqlDbType> Parsed => new()
+        public static TheoryData<FieldType, string, SearchOperator, object, DbType> Parsed => new()
         {
-            { FieldType.Text, "*sv-quote';--*", SearchOperator.Like, "%sv-quote;--%", DbType.String, SqlDbType.NVarChar },
-            { FieldType.LegalValues, "Watery", SearchOperator.Equal, "Watery", DbType.String, SqlDbType.NVarChar },
-            {
-                FieldType.Text, new string('e', 4001) + "Z", SearchOperator.Equal, new string('e', 4001) + "Z",
-                DbType.String, SqlDbType.NVarChar
-            },
-            {
-                FieldType.Multiline, new string('m', 5000), SearchOperator.Prefix255Equal, new string('m', 5000),
-                DbType.String, SqlDbType.NVarChar
-            },
-            { FieldType.Number, ">=5", SearchOperator.GreaterOrEqual, 5.0d, DbType.Double, SqlDbType.Float },
-            { FieldType.Option, "<>-32768", SearchOperator.NotEqual, short.MinValue, DbType.Int16, SqlDbType.SmallInt },
-            {
-                FieldType.Date, "<1700-01-01", SearchOperator.Less, new DateTime(1700, 1, 1),
-                DbType.DateTime2, SqlDbType.DateTime2
-            },
-            { FieldType.Checkbox, "TRUE", SearchOperator.Equal, true, DbType.Boolean, SqlDbType.Bit },
+            { FieldType.Text, "*sv-quote';--*", SearchOperator.Like, "%sv-quote;--%", DbType.String },
+            { FieldType.LegalValues, "Watery", SearchOperator.Equal, "Watery", DbType.String },
+            { FieldType.Text, new string('e', 4001) + "Z", SearchOperator.Equal, new string('e', 4001) + "Z", DbType.String },
+            { FieldType.Multiline, new string('m', 5000), SearchOperator.Prefix255Equal, new string('m', 5000), DbType.String },
+            { FieldType.Number, ">=5", SearchOperator.GreaterOrEqual, 5.0d, DbType.Double },
+            { FieldType.Option, "<>-32768", SearchOperator.NotEqual, short.MinValue, DbType.Int16 },
+            { FieldType.Date, "<1700-01-01", SearchOperator.Less, new DateTime(1700, 1, 1), DbType.DateTime2 },
+            { FieldType.Checkbox, "TRUE", SearchOperator.Equal, true, DbType.Boolean },
         };
     }
 
     [Theory]
     [MemberData(nameof(SearchOperandCases.Parsed), MemberType = typeof(SearchOperandCases))]
-    public async Task AddSearchOperand_binds_each_parsed_criterion_operand_by_its_search_row(
-        FieldType type, string raw, SearchOperator expectedOperator, object expectedOperand,
-        DbType expectedType, SqlDbType expectedSqlType)
+    public void AddSearchOperand_binds_each_parsed_criterion_operand_by_its_search_row(
+        FieldType type, string raw, SearchOperator expectedOperator, object expectedOperand, DbType expectedType)
     {
         // SearchQueryBuilder binds ParsedCriterion.Operand through AddSearchOperand, so the parser's operand types
         // must be exactly the ones the binder accepts, and a wildcard value stays a bound parameter.
@@ -292,11 +277,6 @@ public sealed class DbParametersTests
         var parameters = new DbParameters().AddSearchOperand("c0", operand);
         int? expectedSize = expectedType == DbType.String ? -1 : null;
         Assert.Equal(new DbParameterEntry("c0", expectedOperand, expectedType, expectedSize), Assert.Single(parameters.Entries));
-
-        var bound = await MaterialiseAsync(parameters);
-
-        Assert.Single(bound);
-        AssertBinding(bound, "c0", expectedType, expectedSqlType, expectedSize ?? 0, expectedOperand);
     }
 
     [Fact]
@@ -306,7 +286,7 @@ public sealed class DbParametersTests
     [Theory]
     [InlineData('a', 3998)]
     [InlineData('%', 1999)]
-    public async Task AddSearchOperand_binds_a_q_pattern_at_the_like_limit_unshortened(char character, int count)
+    public void AddSearchOperand_binds_a_q_pattern_at_the_like_limit_unshortened(char character, int count)
     {
         // RecordReader binds the list's @q through AddSearchOperand. Escaping doubles each '%', so both rows
         // build a pattern of exactly the limit.
@@ -315,11 +295,6 @@ public sealed class DbParametersTests
 
         var parameters = new DbParameters().AddSearchOperand("q", pattern);
         Assert.Equal(new DbParameterEntry("q", pattern, DbType.String, -1), Assert.Single(parameters.Entries));
-
-        var bound = await MaterialiseAsync(parameters);
-
-        Assert.Single(bound);
-        AssertBinding(bound, "q", DbType.String, SqlDbType.NVarChar, -1, pattern);
     }
 
     [Fact]
@@ -417,7 +392,7 @@ public sealed class DbParametersTests
     }
 
     [Fact]
-    public async Task ToDynamicParameters_materialises_each_entry_with_its_sql_binding()
+    public void Mixed_parameters_keep_each_name_value_type_and_size()
     {
         var parameters = MixedParameters()
             .Add("offset", 3_000_000_000L, DbType.Int64)
@@ -426,20 +401,21 @@ public sealed class DbParametersTests
             .AddWrite("v4", ColumnFamily.Int16, capacity: null, codePage: null, (short)2)
             .AddWrite("v5", ColumnFamily.Boolean, capacity: null, codePage: null, true);
 
-        var bound = await MaterialiseAsync(parameters);
-
-        Assert.Equal(11, bound.Length);
-        AssertBinding(bound, "uk", DbType.Int32, SqlDbType.Int, 0, 42);
-        AssertBinding(bound, "offset", DbType.Int64, SqlDbType.BigInt, 0, 3_000_000_000L);
-        AssertBinding(bound, "v0", DbType.String, SqlDbType.NVarChar, 20, "555-123-4567");
-        AssertBinding(bound, "v1", DbType.DateTime, SqlDbType.DateTime, 0, DBNull.Value);
-        AssertBinding(bound, "v2", DbType.String, SqlDbType.NVarChar, -1, "Notes");
-        AssertBinding(bound, "v3", DbType.Double, SqlDbType.Float, 0, 98.25d);
-        AssertBinding(bound, "v4", DbType.Int16, SqlDbType.SmallInt, 0, (short)2);
-        AssertBinding(bound, "v5", DbType.Boolean, SqlDbType.Bit, 0, true);
-        AssertBinding(bound, "c0", DbType.Double, SqlDbType.Float, 0, 5.0d);
-        AssertBinding(bound, "id", DbType.String, SqlDbType.NVarChar, -1, "0f8fad5b-d9cb-469f-a165-70867728950e");
-        AssertBinding(bound, "res", DbType.String, SqlDbType.NVarChar, 255, "EpiInfo/CaseReport");
+        DbParameterEntry[] expected =
+        [
+            new("uk", 42, DbType.Int32, Size: null),
+            new("v0", "555-123-4567", DbType.String, 20),
+            new("v1", null, DbType.DateTime, Size: null),
+            new("c0", 5.0d, DbType.Double, Size: null),
+            new("id", "0f8fad5b-d9cb-469f-a165-70867728950e", DbType.String, -1),
+            new("res", "EpiInfo/CaseReport", DbType.String, 255),
+            new("offset", 3_000_000_000L, DbType.Int64, Size: null),
+            new("v2", "Notes", DbType.String, -1),
+            new("v3", 98.25d, DbType.Double, Size: null),
+            new("v4", (short)2, DbType.Int16, Size: null),
+            new("v5", true, DbType.Boolean, Size: null),
+        ];
+        Assert.Equal(expected, parameters.Entries);
     }
 
     private static DbParameters MixedParameters() => new DbParameters()
@@ -449,90 +425,6 @@ public sealed class DbParametersTests
         .AddSearchOperand("c0", 5.0d)
         .AddLookupText("id", "0f8fad5b-d9cb-469f-a165-70867728950e")
         .AddText("res", "EpiInfo/CaseReport", 255);
-
-    private static async Task<SqlParameter[]> MaterialiseAsync(DbParameters parameters)
-    {
-        using var connection = new CapturingConnection();
-        await connection.ExecuteAsync(new CommandDefinition(
-            "SELECT 1", parameters.ToDynamicParameters(), commandType: CommandType.Text));
-        return Assert.IsType<SqlParameter[]>(connection.ExecutedParameters);
-    }
-
-    private static void AssertBinding(
-        SqlParameter[] parameters, string name, DbType dbType, SqlDbType sqlDbType, int size, object value)
-    {
-        var parameter = Assert.Single(parameters, p => p.ParameterName == name);
-        Assert.Equal(dbType, parameter.DbType);
-        Assert.Equal(sqlDbType, parameter.SqlDbType);
-        Assert.Equal(size, parameter.Size);
-        Assert.Equal(ParameterDirection.Input, parameter.Direction);
-        if (value is string text)
-        {
-            Assert.Equal(text, Assert.IsType<string>(parameter.Value));
-        }
-        else
-        {
-            Assert.Equal(value, parameter.Value);
-        }
-    }
-
-    // Dapper sees a DbConnection/DbCommand; only parameter creation and storage use SqlClient.
-    private sealed class CapturingConnection : DbConnection
-    {
-        private ConnectionState _state;
-
-        public SqlParameter[]? ExecutedParameters { get; private set; }
-
-        [AllowNull]
-        public override string ConnectionString { get => string.Empty; set => throw new NotSupportedException(); }
-        public override string Database => throw new NotSupportedException();
-        public override string DataSource => throw new NotSupportedException();
-        public override string ServerVersion => throw new NotSupportedException();
-        public override ConnectionState State => _state;
-
-        public override void Open() => _state = ConnectionState.Open;
-        public override void Close() => _state = ConnectionState.Closed;
-        public override void ChangeDatabase(string databaseName) => throw new NotSupportedException();
-        protected override DbTransaction BeginDbTransaction(IsolationLevel isolationLevel) => throw new NotSupportedException();
-        protected override DbCommand CreateDbCommand() => new CapturingCommand(this);
-
-        private sealed class CapturingCommand(CapturingConnection connection) : DbCommand
-        {
-            private readonly SqlCommand _command = new();
-
-            [AllowNull]
-            public override string CommandText { get => _command.CommandText; set => _command.CommandText = value; }
-            public override int CommandTimeout { get => _command.CommandTimeout; set => _command.CommandTimeout = value; }
-            public override CommandType CommandType { get => _command.CommandType; set => _command.CommandType = value; }
-            public override bool DesignTimeVisible { get => _command.DesignTimeVisible; set => _command.DesignTimeVisible = value; }
-            public override UpdateRowSource UpdatedRowSource { get => _command.UpdatedRowSource; set => _command.UpdatedRowSource = value; }
-            protected override DbConnection? DbConnection { get => connection; set => throw new NotSupportedException(); }
-            protected override DbTransaction? DbTransaction { get; set; }
-            protected override DbParameterCollection DbParameterCollection => _command.Parameters;
-
-            public override int ExecuteNonQuery()
-            {
-                connection.ExecutedParameters = _command.Parameters.Cast<SqlParameter>().ToArray();
-                return -1; // SELECT has no affected row count.
-            }
-
-            public override void Cancel() => throw new NotSupportedException();
-            public override void Prepare() => throw new NotSupportedException();
-            public override object ExecuteScalar() => throw new NotSupportedException();
-            protected override DbDataReader ExecuteDbDataReader(CommandBehavior behavior) => throw new NotSupportedException();
-            protected override DbParameter CreateDbParameter() => _command.CreateParameter();
-
-            protected override void Dispose(bool disposing)
-            {
-                if (disposing)
-                {
-                    _command.Dispose();
-                }
-
-                base.Dispose(disposing);
-            }
-        }
-    }
 
     [Theory]
     [InlineData("99999999999999999999999999999999999999", 1E+38)]

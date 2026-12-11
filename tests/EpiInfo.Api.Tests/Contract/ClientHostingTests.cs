@@ -42,7 +42,7 @@ public sealed class ClientHostingTests : IAsyncLifetime
     private static readonly string[] HealthMembers = ["status"];
 
     private const string SymbolicLinkSkipReason =
-        "Cannot create symbolic links in the temp directory. On Windows this requires Developer Mode or SeCreateSymbolicLinkPrivilege.";
+        "G-12: see docs/parity-notes.md. Cannot create symbolic links in the temp directory. On Windows this requires Developer Mode or SeCreateSymbolicLinkPrivilege.";
 
     private static readonly Lazy<bool> CanCreateSymbolicLink = new(ProbeSymbolicLinkSupport);
 

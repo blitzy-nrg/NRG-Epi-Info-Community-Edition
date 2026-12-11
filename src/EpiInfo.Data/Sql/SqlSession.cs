@@ -56,7 +56,8 @@ namespace EpiInfo.Data.Sql;
 /// <list type="number">
 /// <item><description>A <see cref="DataStoreUnavailableException"/> whose
 /// <see cref="DataStoreUnavailableException.OutcomeUnknown"/> is true propagates unchanged: a commit was
-/// sent and not confirmed, so the API must answer 503 with <c>Save-Outcome: unknown</c>.</description></item>
+/// attempted but not confirmed. The server may have applied it, so the API must answer 503 with
+/// <c>Save-Outcome: unknown</c>.</description></item>
 /// <item><description>When the call's token is cancelled, an <see cref="OperationCanceledException"/>
 /// propagates: SqlClient often reports a cancelled command as a <see cref="SqlException"/>, which must not
 /// become a 503.</description></item>
@@ -131,7 +132,7 @@ internal sealed class SqlSession(DataStoreOptions options)
                     var normalized = NormalizeConnectionString(connectionString, _options.CommandTimeoutSeconds);
                     connection = new SqlConnection(normalized);
                     settings = new EffectiveConnectionSettings(
-                        normalized, connection.ConnectionTimeout, ConnectionAdmission.ForConnection(connection));
+                        normalized, connection.ConnectionTimeout, ConnectionAdmission.ForConnectionString(normalized));
                     Interlocked.CompareExchange(ref _effectiveConnection, settings, null);
                 }
                 else
@@ -383,11 +384,13 @@ internal sealed class ConnectionAdmission
         _timeoutMilliseconds = connectTimeoutSeconds * 1_000L;
     }
 
-    /// <summary>Gets the gate for an unopened connection created with validated, normalized options.</summary>
+    /// <summary>Gets the admission gate keyed by the exact string used to construct the connection.</summary>
+    /// <param name="connectionString">The validated, normalized connection string.</param>
     /// <returns>The shared gate, or null when pooling is disabled.</returns>
-    internal static ConnectionAdmission? ForConnection(SqlConnection connection)
+    /// <exception cref="ArgumentNullException"><paramref name="connectionString"/> is null.</exception>
+    internal static ConnectionAdmission? ForConnectionString(string connectionString)
     {
-        var connectionString = connection.ConnectionString;
+        ArgumentNullException.ThrowIfNull(connectionString);
         if (Pools.TryGetValue(connectionString, out var admission))
         {
             return admission;

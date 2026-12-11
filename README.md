@@ -42,7 +42,7 @@ The Windows Forms data entry workflow (`Epi.Windows.Enter`) is re-implemented as
   rm web/openapi/openapi.json web/src/api/schema.d.ts && git checkout -- web/openapi/openapi.json web/src/api/schema.d.ts
   ```
 
-The smoke test needs the port selected by `E2E_BASE_URL` to be free (5000 by default). Step 5 and the documented start both need port 5000 to be free.
+The smoke test needs the port selected by `E2E_BASE_URL` to be free (5000 by default). Step 5 and the start under "To use the application" both need port 5000 to be free.
 
 ### Environment variables
 
@@ -61,7 +61,7 @@ The API accepts exactly one plain-HTTP listen URL, `http://127.0.0.1:<port>`, wi
 
 Read [`testdata/README.md`](testdata/README.md) before choosing either Step 1 database path.
 
-Run the blocks below in order, in one `bash` shell that starts and ends at the repository root. Step 1 runs `set -euo pipefail`, so every command must exit 0 and the first failure stops the sequence. The commands name `EpiInfo.Web.sln` because the root also holds `Epi Info 7.sln`, so a bare `dotnet build` fails with MSB1011.
+Run only the numbered steps in order, in one `bash` shell that starts and ends at the repository root: choose one Step 1 block (the existing-server block replaces the Compose block), then run the Steps 2 to 4 block and all three Step 5 blocks (preparation, start/health/stop, and cleanup). Blocks marked optional are not part of the sequence; use each only in place of the indicated command in the existing-server Step 1 block. Step 1 runs `set -euo pipefail`, so every command must exit 0 and the first failure stops the sequence. The commands name `EpiInfo.Web.sln` because the root also holds `Epi Info 7.sln`, so a bare `dotnet build` fails with MSB1011.
 
 > **Warning:** the loader drops and recreates `EpiRehearsal` on the selected server (`testdata/sql/00_create_database.sql`). Point it only at a server where that database may be destroyed.
 
@@ -107,7 +107,7 @@ sa_pw_quoted=$(cs_quote "$MSSQL_SA_PASSWORD")
 export ConnectionStrings__EpiInfo="Server=${SQL_HOST};Database=EpiRehearsal;User Id=sa;Password=${sa_pw_quoted};TrustServerCertificate=True"
 ```
 
-**Keep the password out of history and verification arguments.** In an interactive Bash shell, replace the `MSSQL_SA_PASSWORD` export above with a silent prompt:
+**Optional, instead of the `MSSQL_SA_PASSWORD` export in the existing-server Step 1 block.** Use this silent prompt in an interactive Bash shell to keep the password out of shell history:
 
 ```bash
 IFS= read -rsp 'Password for sa: ' MSSQL_SA_PASSWORD
@@ -115,7 +115,7 @@ printf '\n'
 export MSSQL_SA_PASSWORD
 ```
 
-Replace the verification pipeline with:
+**Optional, instead of the `sqlcmd` verification pipeline in the existing-server Step 1 block.** Use `SQLCMDPASSWORD` to keep the password out of the verification command's arguments:
 
 ```bash
 SQLCMDPASSWORD="$MSSQL_SA_PASSWORD" sqlcmd -C -b -h -1 -W -s '|' -S "$SQL_HOST" -U sa -i testdata/sql/99_verify.sql \
@@ -128,7 +128,7 @@ Without `-P`, `sqlcmd` reads `SQLCMDPASSWORD` from its environment instead of it
 
 For direct verification immediately after loading, set `SQL_HOST` to the direct SQL endpoint and omit `-C` from the `SQLCMDPASSWORD` command above. ODBC `sqlcmd` 18.7 encrypts the connection and verifies the certificate chain and host name by default. If the host in `SQL_HOST` does not match the certificate name, pass the expected name with `-F '<host name in the certificate>'`. Use `-Ns` to require strict TDS 8.0 encryption only if the server is configured with a certificate for strict connections; otherwise, use the default verified `sqlcmd` connection without `-C`. The certificate's issuing CA must be trusted by the client's OS trust store.
 
-For direct API access, replace the `ConnectionStrings__EpiInfo` export above with the following, omitting `TrustServerCertificate`. If you loaded the database from another shell, run the password prompt and the `cs_quote` and `sa_pw_quoted` lines in the client shell first:
+**Optional, instead of the `ConnectionStrings__EpiInfo` export in the existing-server Step 1 block.** For direct API access, use this export without `TrustServerCertificate`. If you loaded the database from another shell, run the password prompt and the `cs_quote` and `sa_pw_quoted` lines in the client shell first:
 
 ```bash
 export ConnectionStrings__EpiInfo="Server=${SQL_HOST};Database=EpiRehearsal;User Id=sa;Password=${sa_pw_quoted};Encrypt=True;HostNameInCertificate=<host name in the certificate>"

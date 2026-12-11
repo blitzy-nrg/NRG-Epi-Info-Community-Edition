@@ -45,8 +45,9 @@ public enum SearchOperator
     GreaterOrEqual,
 
     /// <summary>
-    /// <c>col LIKE @p</c> with no <c>ESCAPE</c> clause, so <c>%</c>, <c>_</c>, <c>?</c> and <c>[</c> in the
-    /// operand keep their SQL Server meaning, as in legacy <c>CollectedDataProvider.GetSearchRecords</c>.
+    /// <c>col LIKE @p</c> with no <c>ESCAPE</c> clause. In the operand, <c>%</c>, <c>_</c> and <c>[</c>
+    /// keep their SQL Server pattern meaning. A <c>?</c> in the input selects the <c>LIKE</c> branch
+    /// but matches only itself, as in legacy <c>CollectedDataProvider.GetSearchRecords</c>.
     /// </summary>
     Like,
 

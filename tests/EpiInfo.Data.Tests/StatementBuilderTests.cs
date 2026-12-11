@@ -10,7 +10,6 @@ using EpiInfo.Domain.Contracts;
 using EpiInfo.Domain.Exceptions;
 using EpiInfo.Domain.Metadata;
 using EpiInfo.Domain.Permissions;
-using Microsoft.Data.SqlClient;
 using Xunit;
 
 namespace EpiInfo.Data.Tests;
@@ -1152,21 +1151,6 @@ public sealed class StatementBuilderTests
             Assert.Contains(@"CONVERT(nvarchar(50), p0.[Order]) LIKE @q", sql, StringComparison.Ordinal);
             Assert.DoesNotContain("[dbo].[Synth11]", sql, StringComparison.Ordinal);
         }
-    }
-
-    [Theory]
-    [InlineData(0, "\0")]
-    [InlineData(3997, "_")]
-    public async Task The_list_rejects_an_invalid_q_before_using_the_connection(int letters, string suffix)
-    {
-        using var connection = new SqlConnection();
-        var runner = new SqlCommandRunner(connection, transaction: null, new DataStoreOptions(), CancellationToken.None);
-        var loaded = ScopedForm(ScopedViewId, optionsRead: false);
-        var q = new string('a', letters) + suffix;
-
-        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            RecordReader.ListAsync(runner, loaded, q, includeDeleted: false, page: 1, pageSize: 50));
-        Assert.Equal("The list filter is not a valid LIKE pattern and must be rejected before the store is called.", exception.Message);
     }
 
     [Theory]

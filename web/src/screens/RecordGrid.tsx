@@ -4,6 +4,7 @@ import { ApiError, api } from '../api/client';
 import type { FieldDef, FormDefinition, ListResponse, RecordSummary, Scalar } from '../api/contract';
 import { ConnectionBanner } from '../components/ConnectionBanner';
 import { Notice } from '../components/Notice';
+import { fieldTraits } from '../fields/fieldRegistry';
 import { isBlankQuery } from '../state/recordSession';
 import { promptOf } from '../validation/messages';
 
@@ -70,7 +71,9 @@ function formatCell(value: Scalar | undefined, field: FieldDef | undefined): str
   }
   if (typeof value === 'number') {
     // An option field stores the 0-based index of its choice; the label is what the user picked.
-    const option = field?.fieldType === 'option' ? field.options?.find((choice) => choice.value === value) : undefined;
+    const option = field !== undefined && fieldTraits(field.fieldType).optionMembership === 'index'
+      ? field.options?.find((choice) => choice.value === value)
+      : undefined;
     return option === undefined ? String(value) : option.label;
   }
   return value;

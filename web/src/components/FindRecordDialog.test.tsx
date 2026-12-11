@@ -1274,6 +1274,27 @@ describe('RecordGrid', () => {
     };
   }
 
+  it('shows the option label but leaves the same value in a number field numeric', async () => {
+    const body: ListResponse = {
+      items: [{ globalRecordId: 'record-1', uniqueKey: 1, recStatus: 1, values: { Outcome: 0, AgeYears: 0 } }],
+      total: 1,
+      page: 1,
+      pageSize: 50,
+    };
+    configureApi({ baseUrl: BASE, fetch: () => Promise.resolve(respond(200, body)) });
+    render(
+      <RecordGrid
+        definition={{ ...definition, gridColumns: ['Outcome', 'AgeYears'] }}
+        includeDeleted={false}
+        onIncludeDeletedChange={vi.fn()}
+        onOpen={vi.fn()}
+      />,
+    );
+
+    await screen.findByRole('button', { name: 'Open' });
+    expect(screen.getAllByRole('cell').slice(0, 2).map((cell) => cell.textContent)).toEqual(['Recovered', '0']);
+  });
+
   it.each([
     { kind: 'sparse', total: 1, summary: 'Page 1 of 1, 1 record' },
     { kind: 'empty', total: 0, summary: 'Page 1 of 1, 0 records' },

@@ -6,6 +6,7 @@ import type { FetchLike } from '../api/client';
 import type { Diagnostic, FieldDef, FieldEventRequest, FieldEventResponse, FormDefinition } from '../api/contract';
 import { MessageDialog } from '../components/MessageDialog';
 import { Notice } from '../components/Notice';
+import { fieldTraits } from '../fields/fieldRegistry';
 import { PageFields } from '../fields/GroupSection';
 import { draftFromScalar } from '../state/recordSession';
 import type { FieldDraft } from '../validation/validateField';
@@ -418,6 +419,23 @@ describe('isEventField', () => {
     { fieldType: 'checkbox', readOnly: true, expected: false },
   ])('is $expected for a $fieldType field with readOnly $readOnly', ({ fieldType, readOnly, expected }) => {
     expect(isEventField(field(1, { name: 'Probe', fieldType, validation: { readOnly } }))).toBe(expected);
+  });
+});
+
+describe('fieldTraits click rules', () => {
+  it.each<{ fieldType: FieldDef['fieldType']; expected: ReturnType<typeof fieldTraits>['click'] }>([
+    { fieldType: 'label', expected: 'none' },
+    { fieldType: 'group', expected: 'none' },
+    { fieldType: 'text', expected: 'none' },
+    { fieldType: 'multiline', expected: 'none' },
+    { fieldType: 'number', expected: 'none' },
+    { fieldType: 'date', expected: 'none' },
+    { fieldType: 'checkbox', expected: 'anyClick' },
+    { fieldType: 'option', expected: 'anyClick' },
+    { fieldType: 'legalValues', expected: 'ownClick' },
+    { fieldType: 'unsupported', expected: 'none' },
+  ])('uses $expected for $fieldType', ({ fieldType, expected }) => {
+    expect(fieldTraits(fieldType).click).toBe(expected);
   });
 });
 
@@ -918,6 +936,16 @@ describe('useFieldEvents', () => {
     await settleQueue();
 
     expect(sent('FieldAfter')).toMatchObject(required ? [] : [{ fieldName, values: { [fieldName]: null } }]);
+  });
+
+  it('sends no request when a text field reports a control click', async () => {
+    autoReply = () => ok(emptyResponse());
+    renderHarness();
+
+    act(() => { events().onFieldClick(TRIGGER, 'value', true); });
+    await settleQueue();
+
+    expect(sentRequests()).toEqual([]);
   });
 
   it('raises FieldClick once for a checkbox click, carrying the toggled value', async () => {

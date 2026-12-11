@@ -1,5 +1,6 @@
 import { useId, useLayoutEffect, useRef, useState } from 'react';
 import type { ChangeEvent, FocusEvent, KeyboardEvent, ReactNode, RefObject } from 'react';
+import { goToMessage, readInteger } from '../state/recordSession';
 
 /** Publish a sticky bar's border-box block size for the document scrollport. */
 export function useStickyBarBlockSize<T extends HTMLElement>(
@@ -57,9 +58,6 @@ export type TopBarProps = {
   children?: ReactNode;
 };
 
-// After trimming, only optionally signed decimal digits form a position.
-const INTEGER = /^[+-]?\d+$/;
-
 // Native Tab scrolling can leave a partially visible control and its outline
 // clipped. Reveal the whole target without scrolling the document.
 function revealControl({ currentTarget: bar, target }: FocusEvent<HTMLElement>): void {
@@ -110,13 +108,12 @@ export function TopBar({
   const showMessage = invalid && count >= 1;
 
   function submitGoTo(): void {
-    const entry = draft.trim();
-    if (!INTEGER.test(entry)) {
+    const position = readInteger(draft);
+    if (position === null) {
       setInvalid(true);
       return;
     }
     setInvalid(false);
-    const position = Number(entry);
     onGoTo(Number.isSafeInteger(position) ? position : Math.sign(position) * Number.MAX_SAFE_INTEGER);
   }
 
@@ -170,7 +167,7 @@ export function TopBar({
         </button>
         {showMessage ? (
           <p id={messageId} role="alert" className="field-error">
-            {`Enter a position from 1 to ${count}.`}
+            {goToMessage(count)}
           </p>
         ) : null}
       </div>

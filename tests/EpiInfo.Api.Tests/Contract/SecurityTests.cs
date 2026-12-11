@@ -1,14 +1,27 @@
+using System.Data;
+using System.Data.Common;
+using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
+using Dapper;
 using EpiInfo.Api.Errors;
 using EpiInfo.Api.Hosting;
 using EpiInfo.Api.Tests.Infrastructure;
+using EpiInfo.Data;
+using EpiInfo.Data.Metadata;
+using EpiInfo.Data.Records;
+using EpiInfo.Data.Sql;
 using EpiInfo.Domain;
+using EpiInfo.Domain.Contracts;
 using EpiInfo.Domain.Exceptions;
+using EpiInfo.Domain.Metadata;
 using EpiInfo.Domain.Permissions;
+using EpiInfo.Domain.Search;
+using EpiInfo.Domain.Values;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Http;
@@ -1681,6 +1694,314 @@ public sealed class ApiHostProxyTests
             catch (OperationCanceledException) when (deadline.IsCancellationRequested)
             {
                 return;
+            }
+        }
+    }
+}
+
+/// <summary>
+/// Checks without a database that refused opens preserve their SQL error facts, values reach SQL Server commands as
+/// typed, sized parameters, request-varying statements stay out of Dapper's process-wide statement cache, and a
+/// malformed list filter is rejected before any statement uses the connection. Among the test projects, only this one
+/// declares the SqlClient and Dapper packages.
+/// </summary>
+public sealed class SqlProviderSafetyTests
+{
+    private const string ClosedLoopbackDataSource = "127.0.0.1,1";
+    private const int ScopedViewId = 17;
+
+    [Fact(Timeout = 60000)]
+    public async Task A_refused_open_preserves_the_provider_error_number_and_class()
+    {
+        var connectionString = ClosedPortConnectionString();
+        await using var connection = new SqlConnection(connectionString);
+
+        var refused = await CaptureAsync<SqlException>(() => connection.OpenAsync(CancellationToken.None));
+        var expectedFacts = new SqlErrorFacts(refused.Number, refused.Class);
+        var wrapped = new InvalidOperationException(null, new InvalidOperationException(null, refused));
+
+        Assert.Equal(expectedFacts, SqlErrorFacts.FromException(refused));
+        Assert.Equal(expectedFacts, SqlErrorFacts.FromException(wrapped));
+        var unavailable = Assert.IsType<DataStoreUnavailableException>(
+            SqlFailureClassifier.Classify(refused, duringOpen: true));
+        Assert.True(ReferenceEquals(refused, unavailable.InnerException),
+            "The classified failure does not preserve the original cause.");
+        Assert.False(unavailable.OutcomeUnknown);
+
+        var session = new SqlSession(new DataStoreOptions { ConnectionString = connectionString });
+        var sessionFailure = await CaptureAsync<DataStoreUnavailableException>(() =>
+            session.WithConnectionAsync(_ => Task.CompletedTask, CancellationToken.None));
+        Assert.False(sessionFailure.OutcomeUnknown);
+        var cause = Assert.IsType<SqlException>(sessionFailure.InnerException);
+        Assert.Equal(new SqlErrorFacts(cause.Number, cause.Class), SqlErrorFacts.FromException(cause));
+    }
+
+    [Theory]
+    [InlineData(nameof(SqlCommandRunner.QueryRowsAsync))]
+    [InlineData(nameof(SqlCommandRunner.QueryRowSetsAsync))]
+    [InlineData(nameof(SqlCommandRunner.QueryAsync))]
+    [InlineData(nameof(SqlCommandRunner.QuerySingleOrDefaultAsync))]
+    [InlineData(nameof(SqlCommandRunner.ExecuteScalarAsync))]
+    [InlineData(nameof(SqlCommandRunner.ExecuteAsync))]
+    public async Task Parameterized_statements_do_not_enter_the_cache(string method)
+    {
+        await using var connection = new SqlConnection(ClosedPortConnectionString());
+        var runner = new SqlCommandRunner(connection, transaction: null, new DataStoreOptions(), CancellationToken.None);
+        var sql = $"SELECT @value /* {Guid.NewGuid():N} */";
+        var parameters = new DbParameters().Add("value", 1, DbType.Int32);
+
+        // Dapper looks up the parameter reader before opening the connection, so no SQL Server is needed.
+        await CaptureAsync<SqlException>(() => method switch
+        {
+            nameof(SqlCommandRunner.QueryRowsAsync) => runner.QueryRowsAsync(sql, parameters),
+            nameof(SqlCommandRunner.QueryRowSetsAsync) => runner.QueryRowSetsAsync(sql, parameters),
+            nameof(SqlCommandRunner.QueryAsync) => runner.QueryAsync<int>(sql, parameters),
+            nameof(SqlCommandRunner.QuerySingleOrDefaultAsync) => runner.QuerySingleOrDefaultAsync<int>(sql, parameters),
+            nameof(SqlCommandRunner.ExecuteScalarAsync) => runner.ExecuteScalarAsync<int>(sql, parameters),
+            nameof(SqlCommandRunner.ExecuteAsync) => runner.ExecuteAsync(sql, parameters),
+            _ => throw new ArgumentOutOfRangeException(nameof(method)),
+        });
+
+        Assert.Empty(SqlMapper.GetCachedSQL().Where(entry => entry.Item2 == sql).Select(entry => entry.Item2));
+    }
+
+    [Theory]
+    [InlineData(0, "\0")]
+    [InlineData(3997, "_")]
+    public async Task The_list_rejects_an_invalid_q_before_using_the_connection(int letters, string suffix)
+    {
+        using var connection = new SqlConnection();
+        var runner = new SqlCommandRunner(connection, transaction: null, new DataStoreOptions(), CancellationToken.None);
+        var loaded = ScopedForm(ScopedViewId, optionsRead: false);
+        var q = new string('a', letters) + suffix;
+
+        var exception = await CaptureAsync<InvalidOperationException>(() =>
+            RecordReader.ListAsync(runner, loaded, q, includeDeleted: false, page: 1, pageSize: 50));
+        Assert.True(exception.Source == typeof(RecordReader).Assembly.GetName().Name &&
+            exception.Message == "The list filter is not a valid LIKE pattern and must be rejected before the store is called.",
+            "Expected the store's fixed list-filter error before the connection was used.");
+    }
+
+    [Fact]
+    public async Task ToDynamicParameters_materialises_each_entry_with_its_sql_binding()
+    {
+        var parameters = new DbParameters()
+            .Add("uk", 42, DbType.Int32)
+            .AddWrite("v0", ColumnFamily.Text, 20, codePage: null, "555-123-4567")
+            .AddWrite("v1", ColumnFamily.Date, capacity: null, codePage: null, value: null)
+            .AddSearchOperand("c0", 5.0d)
+            .AddLookupText("id", "0f8fad5b-d9cb-469f-a165-70867728950e")
+            .AddText("res", "EpiInfo/CaseReport", 255)
+            .Add("offset", 3_000_000_000L, DbType.Int64)
+            .AddWrite("v2", ColumnFamily.LongText, -1, codePage: null, "Notes")
+            .AddWrite("v3", ColumnFamily.Number, capacity: null, codePage: null, 98.25d)
+            .AddWrite("v4", ColumnFamily.Int16, capacity: null, codePage: null, (short)2)
+            .AddWrite("v5", ColumnFamily.Boolean, capacity: null, codePage: null, true);
+
+        var bound = await MaterialiseAsync(parameters);
+
+        Assert.Equal(11, bound.Length);
+        AssertBinding(bound, "uk", DbType.Int32, SqlDbType.Int, 0, 42);
+        AssertBinding(bound, "offset", DbType.Int64, SqlDbType.BigInt, 0, 3_000_000_000L);
+        AssertBinding(bound, "v0", DbType.String, SqlDbType.NVarChar, 20, "555-123-4567");
+        AssertBinding(bound, "v1", DbType.DateTime, SqlDbType.DateTime, 0, DBNull.Value);
+        AssertBinding(bound, "v2", DbType.String, SqlDbType.NVarChar, -1, "Notes");
+        AssertBinding(bound, "v3", DbType.Double, SqlDbType.Float, 0, 98.25d);
+        AssertBinding(bound, "v4", DbType.Int16, SqlDbType.SmallInt, 0, (short)2);
+        AssertBinding(bound, "v5", DbType.Boolean, SqlDbType.Bit, 0, true);
+        AssertBinding(bound, "c0", DbType.Double, SqlDbType.Float, 0, 5.0d);
+        AssertBinding(bound, "id", DbType.String, SqlDbType.NVarChar, -1, "0f8fad5b-d9cb-469f-a165-70867728950e");
+        AssertBinding(bound, "res", DbType.String, SqlDbType.NVarChar, 255, "EpiInfo/CaseReport");
+    }
+
+    [Theory]
+    [InlineData(ColumnFamily.Text, 65001, 4, "\U0001F600")]
+    [InlineData(ColumnFamily.Text, 65001, 4, "éé")]
+    [InlineData(ColumnFamily.Text, 65001, 4, "ééé")]
+    [InlineData(ColumnFamily.Text, 65001, 4, "éé\u00A0")]
+    [InlineData(ColumnFamily.Text, 1252, 4, "é€ab")]
+    [InlineData(ColumnFamily.LongText, 932, 4, "日本語")]
+    [InlineData(ColumnFamily.Text, 932, 4, "日本語 ")]
+    [InlineData(ColumnFamily.Text, 932, 5, "あいう")]
+    [InlineData(ColumnFamily.Text, 932, 5, "あい ")]
+    [InlineData(ColumnFamily.Text, null, 4, "\U0001F600 ")]
+    [InlineData(ColumnFamily.Text, 65001, -1, "é\U0001F600", 2000)]
+    public async Task Accepted_write_text_materialises_without_trimming_or_truncation(
+        ColumnFamily family, int? codePage, int capacity, string text, int repetitions = 1)
+    {
+        var value = string.Concat(Enumerable.Repeat(text, repetitions));
+        var parameters = new DbParameters().AddWrite("v0", family, capacity, codePage, value);
+        var entry = Assert.Single(parameters.Entries);
+        Assert.NotNull(entry.Size);
+
+        var bound = await MaterialiseAsync(parameters);
+
+        Assert.Single(bound);
+        AssertBinding(bound, "v0", entry.DbType, SqlDbType.NVarChar, entry.Size.Value, value);
+    }
+
+    public static TheoryData<FieldType, string, object, DbType, SqlDbType> ParsedSearchOperands => new()
+    {
+        { FieldType.Text, "*sv-quote';--*", "%sv-quote;--%", DbType.String, SqlDbType.NVarChar },
+        { FieldType.LegalValues, "Watery", "Watery", DbType.String, SqlDbType.NVarChar },
+        { FieldType.Text, new string('e', 4001) + "Z", new string('e', 4001) + "Z", DbType.String, SqlDbType.NVarChar },
+        { FieldType.Multiline, new string('m', 5000), new string('m', 5000), DbType.String, SqlDbType.NVarChar },
+        { FieldType.Number, ">=5", 5.0d, DbType.Double, SqlDbType.Float },
+        { FieldType.Option, "<>-32768", short.MinValue, DbType.Int16, SqlDbType.SmallInt },
+        { FieldType.Date, "<1700-01-01", new DateTime(1700, 1, 1), DbType.DateTime2, SqlDbType.DateTime2 },
+        { FieldType.Checkbox, "TRUE", true, DbType.Boolean, SqlDbType.Bit },
+    };
+
+    [Theory]
+    [MemberData(nameof(ParsedSearchOperands))]
+    public async Task Parsed_search_operands_materialise_with_their_sql_bindings(
+        FieldType type, string raw, object expectedOperand, DbType expectedType, SqlDbType expectedSqlType)
+    {
+        var operand = SearchCriterionParser.ParseValidated(type, raw).Operand;
+        Assert.NotNull(operand);
+        var parameters = new DbParameters().AddSearchOperand("c0", operand);
+
+        var bound = await MaterialiseAsync(parameters);
+
+        Assert.Single(bound);
+        AssertBinding(bound, "c0", expectedType, expectedSqlType, expectedType == DbType.String ? -1 : 0, expectedOperand);
+    }
+
+    [Theory]
+    [InlineData('a', 3998)]
+    [InlineData('%', 1999)]
+    public async Task A_q_pattern_at_the_like_limit_materialises_unshortened(char character, int count)
+    {
+        Assert.True(LikePatterns.TryBuildContains(new string(character, count), out var pattern));
+        Assert.Equal(4000, pattern.Length);
+        var parameters = new DbParameters().AddSearchOperand("q", pattern);
+
+        var bound = await MaterialiseAsync(parameters);
+
+        Assert.Single(bound);
+        AssertBinding(bound, "q", DbType.String, SqlDbType.NVarChar, -1, pattern);
+    }
+
+    private static string ClosedPortConnectionString() => new SqlConnectionStringBuilder
+    {
+        DataSource = ClosedLoopbackDataSource,
+        InitialCatalog = "EpiRehearsal",
+        UserID = "probe",
+        ConnectTimeout = 1,
+        ConnectRetryCount = 0,
+        Encrypt = SqlConnectionEncryptOption.Mandatory,
+        TrustServerCertificate = true,
+        Pooling = false,
+    }.ConnectionString;
+
+    private static LoadedForm ScopedForm(int viewId, bool optionsRead)
+    {
+        const string table = "Survey";
+        var raw = new RawFormMetadata(new RawView(viewId, table), [], []);
+        var resolution = PhysicalSchema.Resolve(
+            [new(table, "UniqueKey", "int", 4), new(table, "RecStatus", "smallint", 2),
+                new(table, "FKEY", "nvarchar", 510), new(table, "GlobalRecordId", "nvarchar", 510)],
+            raw, []);
+        var built = FormDefinitionBuilder.Build(resolution.Raw);
+        return new LoadedForm(built.Definition, FormSchema.Create(built.Definition, resolution), built.Notes, optionsRead);
+    }
+
+    // Report only types so an unexpected provider failure never exposes its message.
+    private static async Task<T> CaptureAsync<T>(Func<Task> call) where T : Exception
+    {
+        var failure = await Record.ExceptionAsync(call);
+        if (failure is T expected && failure.GetType() == typeof(T))
+        {
+            return expected;
+        }
+
+        Assert.Fail(failure is null
+            ? $"Expected {typeof(T).FullName}, but the call completed."
+            : $"Expected {typeof(T).FullName}, but {failure.GetType().FullName} was thrown.");
+        throw new UnreachableException();
+    }
+
+    private static async Task<SqlParameter[]> MaterialiseAsync(DbParameters parameters)
+    {
+        using var connection = new CapturingConnection();
+        var failure = await Record.ExceptionAsync(() => connection.ExecuteAsync(new CommandDefinition(
+            "SELECT 1", parameters.ToDynamicParameters(), commandType: CommandType.Text)));
+        Assert.True(failure is null, $"Parameter materialisation failed with {failure?.GetType().FullName}.");
+        return Assert.IsType<SqlParameter[]>(connection.ExecutedParameters);
+    }
+
+    private static void AssertBinding(
+        SqlParameter[] parameters, string name, DbType dbType, SqlDbType sqlDbType, int size, object value)
+    {
+        var parameter = Assert.Single(parameters, p => p.ParameterName == name);
+        Assert.Equal(dbType, parameter.DbType);
+        Assert.Equal(sqlDbType, parameter.SqlDbType);
+        Assert.Equal(size, parameter.Size);
+        Assert.Equal(ParameterDirection.Input, parameter.Direction);
+        if (value is string text)
+        {
+            Assert.Equal(text, Assert.IsType<string>(parameter.Value));
+        }
+        else
+        {
+            Assert.Equal(value, parameter.Value);
+        }
+    }
+
+    // Dapper sees a DbConnection/DbCommand; only parameter creation and storage use SqlClient.
+    private sealed class CapturingConnection : DbConnection
+    {
+        private ConnectionState _state;
+
+        public SqlParameter[]? ExecutedParameters { get; private set; }
+
+        [AllowNull]
+        public override string ConnectionString { get => string.Empty; set => throw new NotSupportedException(); }
+        public override string Database => throw new NotSupportedException();
+        public override string DataSource => throw new NotSupportedException();
+        public override string ServerVersion => throw new NotSupportedException();
+        public override ConnectionState State => _state;
+
+        public override void Open() => _state = ConnectionState.Open;
+        public override void Close() => _state = ConnectionState.Closed;
+        public override void ChangeDatabase(string databaseName) => throw new NotSupportedException();
+        protected override DbTransaction BeginDbTransaction(IsolationLevel isolationLevel) => throw new NotSupportedException();
+        protected override DbCommand CreateDbCommand() => new CapturingCommand(this);
+
+        private sealed class CapturingCommand(CapturingConnection connection) : DbCommand
+        {
+            private readonly SqlCommand _command = new();
+
+            [AllowNull]
+            public override string CommandText { get => _command.CommandText; set => _command.CommandText = value; }
+            public override int CommandTimeout { get => _command.CommandTimeout; set => _command.CommandTimeout = value; }
+            public override CommandType CommandType { get => _command.CommandType; set => _command.CommandType = value; }
+            public override bool DesignTimeVisible { get => _command.DesignTimeVisible; set => _command.DesignTimeVisible = value; }
+            public override UpdateRowSource UpdatedRowSource { get => _command.UpdatedRowSource; set => _command.UpdatedRowSource = value; }
+            protected override DbConnection? DbConnection { get => connection; set => throw new NotSupportedException(); }
+            protected override DbTransaction? DbTransaction { get; set; }
+            protected override DbParameterCollection DbParameterCollection => _command.Parameters;
+
+            public override int ExecuteNonQuery()
+            {
+                connection.ExecutedParameters = _command.Parameters.Cast<SqlParameter>().ToArray();
+                return -1; // SELECT has no affected row count.
+            }
+
+            public override void Cancel() => throw new NotSupportedException();
+            public override void Prepare() => throw new NotSupportedException();
+            public override object ExecuteScalar() => throw new NotSupportedException();
+            protected override DbDataReader ExecuteDbDataReader(CommandBehavior behavior) => throw new NotSupportedException();
+            protected override DbParameter CreateDbParameter() => _command.CreateParameter();
+
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing)
+                {
+                    _command.Dispose();
+                }
+
+                base.Dispose(disposing);
             }
         }
     }

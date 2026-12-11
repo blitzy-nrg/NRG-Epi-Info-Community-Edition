@@ -81,6 +81,11 @@ type FieldTypeTraits = Readonly<{
   optionMembership: 'none' | 'index' | 'exact';
   typeMessage: 'none' | 'text' | 'number' | 'date' | 'boolean';
   find: FindOperand | null;
+  /**
+   * Checkbox and radio clicks raise FieldClick after the toggle. A legal-values mouse click raises it only when
+   * the select is the target; bubbled option clicks and change events raise none.
+   */
+  click: 'none' | 'anyClick' | 'ownClick';
 }>;
 
 type FieldRegistration = Readonly<{ renderer: FieldRenderer; traits: FieldTypeTraits }>;
@@ -94,6 +99,7 @@ const noValue: FieldTypeTraits = {
   optionMembership: 'none',
   typeMessage: 'none',
   find: null,
+  click: 'none',
 };
 
 const findText: FindOperand = { kind: 'text', takesOperator: false, initialOperand: '', emptyOperandBlocked: false };
@@ -101,7 +107,7 @@ const textValue: FieldTypeTraits = {
   ...noValue, valueFamily: 'text', emptyStringIsEmpty: true, checksTextLength: true, typeMessage: 'text', find: findText,
 };
 
-/** Editor rendering, validation and Find share one entry per contract field type. */
+/** Rendering and field behavior share one entry per contract field type. */
 const registry: Readonly<Record<FieldType, FieldRegistration>> = {
   label: { renderer: labelRenderer, traits: noValue },
   group: { renderer: groupRenderer, traits: noValue },
@@ -127,7 +133,7 @@ const registry: Readonly<Record<FieldType, FieldRegistration>> = {
     renderer: checkboxRenderer,
     traits: {
       ...noValue,
-      valueFamily: 'boolean', typeMessage: 'boolean',
+      valueFamily: 'boolean', typeMessage: 'boolean', click: 'anyClick',
       find: { kind: 'booleanSelect', takesOperator: false, initialOperand: 'true', emptyOperandBlocked: false },
     },
   },
@@ -135,13 +141,13 @@ const registry: Readonly<Record<FieldType, FieldRegistration>> = {
     renderer: optionRenderer,
     traits: {
       ...noValue,
-      valueFamily: 'index', optionMembership: 'index', typeMessage: 'number',
+      valueFamily: 'index', optionMembership: 'index', typeMessage: 'number', click: 'anyClick',
       find: { kind: 'optionSelect', takesOperator: true, initialOperand: '', emptyOperandBlocked: true },
     },
   },
   legalValues: {
     renderer: legalValuesRenderer,
-    traits: { ...textValue, optionMembership: 'exact', find: { ...findText, kind: 'datalist' } },
+    traits: { ...textValue, optionMembership: 'exact', click: 'ownClick', find: { ...findText, kind: 'datalist' } },
   },
   unsupported: { renderer: unsupportedRenderer, traits: noValue },
 };
@@ -161,4 +167,9 @@ export function fieldRenderer(field: FieldDef): FieldRenderer {
 
 export function isGroupField(field: FieldDef): boolean {
   return fieldRenderer(field).kind === 'group';
+}
+
+/** A data field has a column and holds a value. */
+export function isDataField(field: FieldDef): boolean {
+  return fieldTraits(field.fieldType).valueFamily !== 'none';
 }

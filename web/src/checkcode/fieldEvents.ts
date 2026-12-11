@@ -8,6 +8,7 @@ import type {
   FormDefinition,
   Scalar,
 } from '../api/contract';
+import { fieldTraits, isDataField } from '../fields/fieldRegistry';
 import type { FieldHandlers } from '../fields/GroupSection';
 import { dataFieldsOf, draftFromScalar } from '../state/recordSession';
 import type { FieldPatch, FieldState } from '../state/recordSession';
@@ -90,31 +91,6 @@ export type FieldEvents = {
   drain: () => Promise<void>;
 };
 
-type FieldType = FieldDef['fieldType'];
-
-// The data types: a field of one of these has a column, so it holds a value check code can read. Label, group and
-// unsupported fields (relate fields and command buttons among them) raise no event.
-const EVENT_FIELD_TYPES: ReadonlySet<FieldType> = new Set<FieldType>([
-  'text',
-  'multiline',
-  'number',
-  'date',
-  'checkbox',
-  'option',
-  'legalValues',
-]);
-
-// Which control clicks raise FieldClick. Checkbox and radio clicks fire after the control toggles, as in legacy.
-// A legal-values control reports a click only after a primary mouse press on the <select> and a release, with
-// no selection change between release and click. The click must target the <select> itself; clicks that bubble
-// from an <option> are ignored. A keyboard commit or change alone reaches check code through FieldAfter on blur.
-type ClickRule = 'anyClick' | 'ownClick';
-const CLICK_RULES: Readonly<Partial<Record<FieldType, ClickRule>>> = {
-  checkbox: 'anyClick',
-  option: 'anyClick',
-  legalValues: 'ownClick',
-};
-
 const NO_DIALOGS: readonly FieldEventDialog[] = [];
 const NO_NOTICES: NoticeState = { entries: [], acknowledgedFailures: new Set<string>() };
 
@@ -123,7 +99,7 @@ const NO_NOTICES: NoticeState = { entries: [], acknowledgedFailures: new Set<str
  * legacy, so it is never entered, left or clicked.
  */
 export function isEventField(field: FieldDef): boolean {
-  return EVENT_FIELD_TYPES.has(field.fieldType) && !field.validation.readOnly;
+  return isDataField(field) && !field.validation.readOnly;
 }
 
 function draftIn(drafts: Readonly<Record<string, FieldDraft>>, name: string): FieldDraft {
@@ -259,8 +235,8 @@ function createSession(): Session {
  * FieldBefore fires when a field gains focus. FieldAfter fires when it loses focus holding a value that passes client
  * validation (`validateField`): the required, type, length, range, pattern and option checks. Building the request is
  * separate: the client coerces the field drafts to JSON scalars without running `validateField` on the payload.
- * FieldClick fires per the click rules above, carrying the control's post-click value. Nothing fires while `active`
- * is false, so a deleted record and a record being loaded raise no events.
+ * FieldClick follows the registry's click rule, carrying the control's post-click value. Nothing fires while
+ * `active` is false, so a deleted record and a record being loaded raise no events.
  *
  * Every qualifying event joins the session's queue in trigger order. One request is in flight at a time, with a
  * 35-second deadline measured from send time. Each request uses the drafts left by earlier responses; effects,
@@ -452,7 +428,7 @@ export function useFieldEvents(options: UseFieldEventsOptions): FieldEvents {
 
   const onFieldClick = useCallback<ClickHandler>(
     (field, draft, fromControlItself) => {
-      const rule = CLICK_RULES[field.fieldType];
+      const rule = fieldTraits(field.fieldType).click;
       if (rule === 'anyClick' || (rule === 'ownClick' && fromControlItself)) {
         enqueue('FieldClick', field, draft);
       }

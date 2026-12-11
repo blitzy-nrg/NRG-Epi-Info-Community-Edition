@@ -1,6 +1,7 @@
 import { ApiError, isUncertainSave } from '../api/client';
 import type { Api } from '../api/client';
 import type { FieldDef, FormDefinition, RecordDto, Scalar, Values } from '../api/contract';
+import { isDataField } from '../fields/fieldRegistry';
 import { requiredMessage } from '../validation/messages';
 import { isEmptyDraft, validateField } from '../validation/validateField';
 import type { FieldDraft } from '../validation/validateField';
@@ -225,10 +226,6 @@ export type DataField = { field: FieldDef; pageName: string };
 /** The outcome of a go-to entry: the clamped position, or the message that rejects the entry. */
 export type GoToResult = { position: number } | { message: string };
 
-function isDataField(field: FieldDef): boolean {
-  return field.fieldType !== 'label' && field.fieldType !== 'group' && field.fieldType !== 'unsupported';
-}
-
 /** Every data field, in page position, then tabIndex, order: the order the definition already holds. */
 export function dataFieldsOf(definition: FormDefinition): DataField[] {
   return definition.pages.flatMap((page) =>
@@ -288,7 +285,8 @@ export function clampPosition(p: number, count: number): number {
   return Math.min(Math.max(p, 1), count);
 }
 
-function readInteger(text: string): number | null {
+/** Converts trimmed, optionally signed decimal digits to a number; all other input returns null. */
+export function readInteger(text: string): number | null {
   const entry = text.trim();
   return INTEGER_ENTRY.test(entry) ? Number(entry) : null;
 }
@@ -1643,7 +1641,6 @@ export function createSessionController(
       }
     });
   }
-
 
   return {
     async mount() {
