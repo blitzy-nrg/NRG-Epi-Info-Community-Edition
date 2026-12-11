@@ -290,6 +290,22 @@ public static class FakeForms
             Field(Score, FieldType.Number, "Score", 2, RecordsPageId),
         ]));
 
+    /// <summary>A form for field-event tests with a text field named after a save-stamp column.</summary>
+    internal static FakeForm WithSaveStampField(string stampName)
+    {
+        const int pageId = 9051;
+        return Build(
+            905,
+            "SaveStampForm",
+            program: null,
+            records: [],
+            new PageDef(pageId, "Main", 1,
+            [
+                Field(TextField, FieldType.Text, "Text field", 1, pageId),
+                Field(stampName, FieldType.Text, null, 2, pageId),
+            ]));
+    }
+
     public static IReadOnlyList<FakeForm> All() => [Empty(), Required(), Typed(), WithRecords()];
 
     private static FakeForm Build(

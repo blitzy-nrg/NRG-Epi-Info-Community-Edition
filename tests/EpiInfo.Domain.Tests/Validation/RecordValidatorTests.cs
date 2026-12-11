@@ -183,9 +183,42 @@ public class RecordValidatorTests
             ("LastName", Str("Smith")))));
 
         Assert.Equal(new[] { "LastName", RequiredField }, SortedKeys(outcome));
-        Assert.DoesNotContain(
-            outcome.Values.Keys,
-            key => FormIndex.SystemNames.Contains(key, StringComparer.OrdinalIgnoreCase));
+        Assert.Equal(new[] { "UniqueKey", "RecStatus", "GlobalRecordId", "FKEY" }, FormIndex.SystemNames);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SaveDropsValuesForStampNamedTextFieldsWithoutAnError(bool asUpdate)
+    {
+        var definition = Form.Definition;
+        var page = definition.Pages[0];
+        var stamp = Field("LASTSaveTime", FieldType.Text, null, page.Fields.Count + 1, page.PageId);
+        var index = new FormIndex(definition with
+        {
+            Pages = [page with { Fields = [.. page.Fields, stamp] }, .. definition.Pages.Skip(1)],
+        });
+        var values = WithRequired(("lastSaveTime", Str("caller-stamp")));
+
+        var outcome = AssertValid(asUpdate
+            ? RecordValidator.ValidateUpdate(index, values, Stored((RequiredField, "kept")))
+            : RecordValidator.ValidateCreate(index, values));
+
+        Assert.Equal(new[] { RequiredField }, SortedKeys(outcome));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SaveReportsAbsentStampNamesAsSupplied(bool asUpdate)
+    {
+        string[] names = ["FIRSTSaveLogonName", "firstSaveTime", "lastSAVELogonName", "LASTSAVETIME"];
+        var outcome = Validate(asUpdate, WithRequired([.. names.Select(name => (name, Str("caller-stamp")))]));
+
+        Assert.Equal("unknown_field", outcome.Code);
+        Assert.Equal(names, outcome.Errors.Select(error => error.Key));
+        Assert.All(outcome.Errors, error => Assert.Equal(new[] { "Unknown field." }, error.Messages));
+        Assert.Empty(outcome.Values);
     }
 
     // Read-only values are shown but never written, even when they would fail their own checks.

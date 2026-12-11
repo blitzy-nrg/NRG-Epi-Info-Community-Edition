@@ -513,6 +513,10 @@ public sealed class SearchCriterionParserTests
     [InlineData(" Age")]
     [InlineData(" ")]
     [InlineData("\t")]
+    [InlineData("FIRSTSaveLogonName")]
+    [InlineData("firstSaveTime")]
+    [InlineData("lastSAVELogonName")]
+    [InlineData("LASTSAVETIME")]
     public void UnknownFieldIsKeyedByTheNameAsSupplied(string name)
     {
         var outcome = ValidateCriteria(new SearchCriterion(name, "x"));
@@ -541,6 +545,25 @@ public sealed class SearchCriterionParserTests
         AssertFailure(outcome, OutcomeCodes.UnsupportedField, (storedName, [ValidationMessages.UnsupportedFieldHere]));
         Assert.Equal(storedName, Index.Resolve(name).StoredName);
         Assert.Equal(name, storedName, ignoreCase: true);
+    }
+
+    [Theory]
+    [InlineData("firstSaveLogonName")]
+    [InlineData("firstSaveTime")]
+    [InlineData("lastSaveLogonName")]
+    [InlineData("lastSaveTime")]
+    public void StampNamedTextFieldsAreUnsupportedUnderTheirStoredName(string storedName)
+    {
+        var field = Field(storedName, FieldType.Text, storedName, 1, 1);
+        var page = new PageDef(1, "Page 1", 1, [field]);
+        var index = new FormIndex(new FormDefinition(7, "SearchForm", [page], [], []));
+        var suppliedName = storedName.ToUpperInvariant();
+
+        var outcome = SearchCriteriaValidator.Validate(index, [new SearchCriterion(suppliedName, "x")]);
+
+        AssertFailure(outcome, "unsupported_field", (storedName, [ValidationMessages.UnsupportedFieldHere]));
+        Assert.Equal(new FieldResolution(FieldClass.NonData, storedName, field, page), index.Resolve(suppliedName));
+        Assert.Empty(index.DataFields);
     }
 
     [Fact]

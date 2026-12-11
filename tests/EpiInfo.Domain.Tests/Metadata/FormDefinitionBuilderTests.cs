@@ -431,6 +431,10 @@ public sealed class FormDefinitionBuilderTests
     [Theory]
     [InlineData("PROBE", "shares its name, ignoring case, with field 'pROBE'", true)]
     [InlineData("recstatus", "is shadowed by system name 'RecStatus'", false)]
+    [InlineData("firstsavelogonname", "is reserved as save-stamp name 'FirstSaveLogonName'", false)]
+    [InlineData("firstsavetime", "is reserved as save-stamp name 'FirstSaveTime'", false)]
+    [InlineData("lastsavelogonname", "is reserved as save-stamp name 'LastSaveLogonName'", false)]
+    [InlineData("lastsavetime", "is reserved as save-stamp name 'LastSaveTime'", false)]
     [InlineData("", "has a blank name and cannot be addressed", false)]
     public void AlternateColumnNotesSayTheColumnIsNotUsedWhenTheFieldNameIsUnaddressable(
         string name, string problem, bool collides)
@@ -440,6 +444,7 @@ public sealed class FormDefinitionBuilderTests
             Field(name, pageId: SecondPageId, column: Col("varchar", 20), fieldId: 2));
 
         Assert.Equal(FieldType.Unsupported, FieldNamed(result.Definition, name).FieldType);
+        Assert.DoesNotContain(name, result.Definition.GridColumns);
         Assert.Equal(collides ? FieldType.Unsupported : FieldType.Text, FieldNamed(result.Definition, "pROBE").FieldType);
         var expected = new List<MetadataNote>();
         if (collides)

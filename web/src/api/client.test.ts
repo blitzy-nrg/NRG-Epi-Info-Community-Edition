@@ -195,6 +195,8 @@ const fieldEventResponse: FieldEventResponse = {
 
 type SentRequest = {
   method: string;
+  mode: RequestMode;
+  redirect: RequestRedirect;
   path: string;
   query: URLSearchParams;
   contentType: string | null;
@@ -227,6 +229,8 @@ async function lastRequest(transport: Mock<FetchLike> = stub): Promise<SentReque
   const body: unknown = sentText === '' ? undefined : JSON.parse(sentText);
   return {
     method: request.method,
+    mode: request.mode,
+    redirect: request.redirect,
     path: url.pathname,
     query: url.searchParams,
     contentType: request.headers.get('Content-Type'),
@@ -468,6 +472,8 @@ const routes: Route[] = [
 
 function expectSent(sent: SentRequest, route: Route): void {
   expect(sent.method).toBe(route.method);
+  expect(sent.mode).toBe('same-origin');
+  expect(sent.redirect).toBe('error');
   expect(sent.path).toBe(route.path);
   expect([...sent.query.entries()]).toStrictEqual(route.query);
   // A body-less request carries no Content-Type; every body is JSON.
@@ -780,8 +786,9 @@ describe('uncertain save outcome', () => {
     expect(stub).toHaveBeenCalledTimes(1);
   });
 
+  // With redirect: 'error', fetch rejects with the same TypeError as a refused connection, so a redirected create POST stays uncertain.
   const transportFailures: { name: string; rejection: Error }[] = [
-    { name: 'a refused connection', rejection: new TypeError('Failed to fetch') },
+    { name: 'a refused connection or a rejected redirect', rejection: new TypeError('Failed to fetch') },
     { name: 'an aborted request', rejection: new DOMException('The operation was aborted.', 'AbortError') },
   ];
 
@@ -801,6 +808,33 @@ describe('uncertain save outcome', () => {
     expect(error.cause).toBe(rejection);
     expect(isUncertainSave(error)).toBe(true);
     expect(stub).toHaveBeenCalledTimes(1);
+  });
+
+  const redirectFailures: { name: string; call: (target: Api) => Promise<unknown> }[] = [
+    { name: 'updateRecord', call: (target) => target.updateRecord(1, RECORD_ID, saveBody) },
+    { name: 'deleteRecord', call: (target) => target.deleteRecord(1, RECORD_ID) },
+    { name: 'runFieldEvent', call: (target) => target.runFieldEvent(1, fieldEventBody) },
+  ];
+
+  it.each(redirectFailures)('maps a rejected redirect on $name to a network failure without resending', async ({ call }) => {
+    const rejection = new TypeError('Failed to fetch');
+    stub.mockRejectedValueOnce(rejection);
+
+    const error = await failureOf(call(client));
+
+    expect(stub).toHaveBeenCalledTimes(1);
+    const sent = stub.mock.lastCall?.[0];
+    expect(sent?.mode).toBe('same-origin');
+    expect(sent?.redirect).toBe('error');
+    expectApiError(error, {
+      status: 0,
+      code: 'network_error',
+      detail: NETWORK_DETAIL,
+      errors: null,
+      network: true,
+      saveOutcomeUnknown: false,
+    });
+    expect(error.cause).toBe(rejection);
   });
 
   const notApiErrors: { name: string; value: unknown }[] = [

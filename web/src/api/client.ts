@@ -25,7 +25,10 @@ export type FetchLike = (request: Request) => Promise<Response>;
 
 /** Where and how a client built by {@link createApi} sends its requests. */
 export type ApiOptions = {
-  /** Prefix of every request URL; `''` gives same-origin relative `/api/...` URLs. */
+  /**
+   * Prefix of every request URL; `''` gives relative URLs. In a browser, an absolute base must match the page's origin.
+   * Requests use `mode: 'same-origin'` and `redirect: 'error'`; a rejected redirect is a transport failure.
+   */
   baseUrl: string;
   /** Replaces `globalThis.fetch`, which is otherwise looked up on every call. */
   fetch?: FetchLike;
@@ -378,7 +381,9 @@ function bodyOf<T>(outcome: Outcome, accepts: Guard<T>): T {
 
 /** Builds a client over {@link ApiOptions}; the shared {@link api} delegates to one of these. */
 export function createApi(options: ApiOptions): Api {
-  const client = createClient<paths>({ baseUrl: options.baseUrl });
+  // Reject redirects before they can forward save or field-event bodies to another origin.
+  // A rejected redirect is a transport failure, so a failed create POST stays uncertain.
+  const client = createClient<paths>({ baseUrl: options.baseUrl, mode: 'same-origin', redirect: 'error' });
   const base: FetchLike = options.fetch ?? ((request) => globalThis.fetch(request));
 
   return {

@@ -165,6 +165,8 @@ public sealed class FieldEventContractTests
         {
             { Body(Quote(FieldAfter), text, $"{{{Quote(UnknownName)}:\"x\"}}"), UnknownName },
             { Body(Quote(FieldAfter), Quote("nosuch"), "{}"), "nosuch" },
+            { Body(Quote(FieldAfter), text, "{\"LASTSaveTime\":\"caller-stamp\"}"), "LASTSaveTime" },
+            { Body(Quote(FieldAfter), Quote("lastSaveTime"), "{}"), "lastSaveTime" },
         };
     }
 
@@ -209,6 +211,26 @@ public sealed class FieldEventContractTests
         var supplied = OtherCasing(storedName);
 
         using var response = await PostFieldEventAsync(host, Body(Quote("FieldBefore"), Quote(supplied), "{}"));
+
+        var problem = await ProblemAssert.AssertProblemAsync(
+            response, StatusCodes.Status400BadRequest, ProblemCodes.UnsupportedField);
+        ProblemAssert.AssertErrors(problem, (storedName, [UnsupportedFieldMessage]));
+        Assert.Empty(interpreter.Calls);
+    }
+
+    [Theory]
+    [InlineData("firstSaveLogonName")]
+    [InlineData("firstSaveTime")]
+    [InlineData("lastSaveLogonName")]
+    [InlineData("lastSaveTime")]
+    public async Task A_stamp_named_text_field_is_unsupported_as_an_event_target(string storedName)
+    {
+        var form = FakeForms.WithSaveStampField(storedName);
+        var interpreter = new RecordingInterpreter();
+        await using var host = await StartAsync(interpreter, new FakeDataStore(form));
+
+        using var response = await PostFieldEventAsync(
+            host, Body(Quote(FieldAfter), Quote(OtherCasing(storedName)), "{}"), form.Definition.ViewId);
 
         var problem = await ProblemAssert.AssertProblemAsync(
             response, StatusCodes.Status400BadRequest, ProblemCodes.UnsupportedField);
@@ -277,6 +299,29 @@ public sealed class FieldEventContractTests
         Assert.Equal(text.Name, call.FieldName);
         Assert.Equal(TypedDataFields().Select(field => field.Name), call.Values.Select(entry => entry.Key));
         Assert.Equal("abc", ValueOf(call, text.Name));
+    }
+
+    [Theory]
+    [InlineData("firstSaveLogonName")]
+    [InlineData("firstSaveTime")]
+    [InlineData("lastSaveLogonName")]
+    [InlineData("lastSaveTime")]
+    public async Task A_stamp_named_text_field_is_dropped_from_the_interpreter_values(string storedName)
+    {
+        var form = FakeForms.WithSaveStampField(storedName);
+        var interpreter = new RecordingInterpreter();
+        await using var host = await StartAsync(interpreter, new FakeDataStore(form));
+        var values = new JsonObject { [OtherCasing(storedName)] = "caller-stamp", [FakeForms.TextField] = "abc" };
+
+        using var response = await PostFieldEventAsync(
+            host, Body(Quote(FieldAfter), Quote(FakeForms.TextField), values.ToJsonString()), form.Definition.ViewId);
+
+        await ReadJsonAsync(response);
+        var call = Assert.Single(interpreter.Calls);
+        Assert.Equal(FakeForms.TextField, call.FieldName);
+        var value = Assert.Single(call.Values);
+        Assert.Equal(FakeForms.TextField, value.Key);
+        Assert.Equal("abc", value.Value);
     }
 
     [Fact]
@@ -682,11 +727,12 @@ public sealed class FieldEventContractTests
             Interpreter = interpreter,
         });
 
-    private static Task<HttpResponseMessage> PostFieldEventAsync(ApiHost host, string body) =>
+    private static Task<HttpResponseMessage> PostFieldEventAsync(
+        ApiHost host, string body, int viewId = FakeForms.TypedViewId) =>
         ContractHttp.SendAsync(
             host.Client,
             HttpMethod.Post,
-            $"/api/forms/{FakeForms.TypedViewId}/checkcode/field-event",
+            $"/api/forms/{viewId}/checkcode/field-event",
             ContractHttp.Json(body));
 
     private static string FormPath(FakeForm form) => $"/api/forms/{form.Definition.ViewId}";

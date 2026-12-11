@@ -15,8 +15,8 @@ public enum FieldClass
     Data,
 
     /// <summary>
-    /// A label, group or unsupported field, a stored blank name, or a name that two or more definition fields
-    /// share ignoring case; the name has no addressable value.
+    /// A label, group or unsupported field, a field named like a save-stamp column, a stored blank name, or
+    /// a name that two or more definition fields share ignoring case; the name has no addressable value.
     /// </summary>
     NonData,
 
@@ -55,7 +55,8 @@ public sealed record FieldResolution(FieldClass Class, string StoredName, FieldD
 /// Pages and fields are walked in the order the definition gives them, which is page position, then tab
 /// index. When fields share a name ignoring case, it resolves as non-data with the first row for diagnostics,
 /// not to any row's value. A blank name resolves as non-data only when it exactly matches a stored blank name.
-/// A system name always resolves as system, even when a definition row has that name. The builder uses these
+/// A system name always resolves as system, even when a definition row has that name. A save-stamp name
+/// resolves as non-data when a definition row has that name and as unknown otherwise. The builder uses these
 /// same rules to keep affected rows visible without publishing them as data fields.
 /// </para>
 /// </remarks>
@@ -65,6 +66,10 @@ public sealed class FormIndex
 
     // Holds the canonical spellings above; HashSet.TryGetValue returns the stored spelling for any casing.
     private static readonly HashSet<string> SystemNameSet = new(SystemNameList, StringComparer.OrdinalIgnoreCase);
+
+    private static readonly string[] SaveStampNameList = ["FirstSaveLogonName", "FirstSaveTime", "LastSaveLogonName", "LastSaveTime"];
+
+    private static readonly HashSet<string> SaveStampNameSet = new(SaveStampNameList, StringComparer.OrdinalIgnoreCase);
 
     // One immutable resolution per reachable field name, built once, so Resolve allocates nothing for a field.
     private readonly Dictionary<string, FieldResolution> byName;
@@ -125,8 +130,8 @@ public sealed class FormIndex
     /// </summary>
     /// <remarks>
     /// Exactly the addressable data fields are listed, so every entry's <see cref="FieldDef.Name"/> resolves
-    /// back to that entry and no stored name appears twice. Stored blank names and case-insensitive collisions
-    /// resolve as non-data and are left out, as are fields shadowed by system names.
+    /// back to that entry and no stored name appears twice. Stored blank names, case-insensitive collisions and
+    /// fields with save-stamp names resolve as non-data and are left out, as are fields shadowed by system names.
     /// </remarks>
     public IReadOnlyList<FieldDef> DataFields { get; }
 
@@ -191,8 +196,9 @@ public sealed class FormIndex
     {
         private readonly ILookup<string, string> byName = names.ToLookup(name => name, StringComparer.OrdinalIgnoreCase);
 
-        // Returns why the name cannot address a data field, or null if the name is usable. Ambiguous and
-        // explicitly stored blank names still resolve to a definition field; system names do not.
+        // Returns why the name cannot address a data field, or null if the name is usable. Ambiguous names,
+        // explicitly stored blank names and save-stamp names still resolve to their definition row; system
+        // names do not.
         internal string? GetProblem(string name, out bool resolvesToField)
         {
             resolvesToField = false;
@@ -208,6 +214,11 @@ public sealed class FormIndex
             }
 
             resolvesToField = true;
+            if (SaveStampNameSet.TryGetValue(name, out var saveStampName))
+            {
+                return $"is reserved as save-stamp name '{saveStampName}'";
+            }
+
             var group = byName[name];
             if (!group.Skip(1).Any())
             {
