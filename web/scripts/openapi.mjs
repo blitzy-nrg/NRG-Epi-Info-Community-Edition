@@ -53,8 +53,8 @@ const CAPTURE_LIMIT_BYTES = 1024 * 1024;
 const HANDSHAKE_LINE_BYTES = 64 * 1024;
 const LOCK_TIMEOUT_MS = 30_000;
 const LOCK_STALE_MS = 120_000;
-const LOCK_LABEL = 'web/openapi/.openapi-publish.lock';
-const lockPath = path.join(webDir, 'openapi', '.openapi-publish.lock');
+const LOCK_LABEL = 'web/openapi/.openapi-publish.lock.tmp';
+const lockPath = path.join(webDir, 'openapi', '.openapi-publish.lock.tmp');
 const USAGE = 'usage: node scripts/openapi.mjs <generate|check>';
 const HELP = `${USAGE}
 
@@ -831,7 +831,7 @@ function staleLock({ pid, file }) {
 
 /** Serializes stale removal so two waiters cannot unlink each other's replacement lock. */
 async function reapStaleLock(observed) {
-  const claim = `${lockPath}.${observed.file.dev}-${observed.file.ino}.reap`;
+  const claim = `${lockPath}.${observed.file.dev}-${observed.file.ino}.reap.tmp`;
   let handle;
   try {
     handle = await open(claim, 'wx');
