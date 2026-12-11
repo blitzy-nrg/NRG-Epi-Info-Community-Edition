@@ -18,7 +18,7 @@
 // and reads no fixtures. On import, e2e/support/env.js reads E2E_BASE_URL and SQL_HOST and validates the URL
 // without throwing. The spec's throwing URL and connection-setting checks, the scenario-file read and
 // every SQL probe call run only when the test body executes.
-// No message built here holds the connection string or any of its parts.
+// No message built here holds the connection string or secret; SQL endpoints use a validated label.
 
 import { test, expect } from '@playwright/test';
 import { execFileSync } from 'node:child_process';
@@ -27,7 +27,9 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
-import { probeEnvironment, requireConnectionString, requireValidBaseURL } from './support/env.js';
+import {
+  probeEnvironment, probeFailure, requireConnectionString, requireValidBaseURL, sqlHostLabel, stopProbeTree,
+} from './support/env.js';
 
 const specPath = fileURLToPath(import.meta.url);
 const webDir = fileURLToPath(new URL('..', import.meta.url));
@@ -65,20 +67,43 @@ const SKELETON_MESSAGE = 'Check code evaluation is not available in this build.'
 const PASSED = 'passed';
 const NOT_DELIVERED = 'not-delivered';
 const TIMED_OUT = 'failed: timed out after 30 s';
+const DIAGNOSTIC_LABEL_LIMIT = 64;
 
-/** Only fixed reasons and metadata identifiers belong in this error's message. */
+/** Only fixed reasons, validated SQL host labels and escaped metadata labels belong in this message. */
 class SmokeFailure extends Error {}
+
+function escapeDiagnosticControls(message) {
+  return message.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, (point) => {
+    const hex = point.codePointAt(0).toString(16);
+    return hex.length <= 4 ? `\\u${hex.padStart(4, '0')}` : `\\u{${hex}}`;
+  });
+}
+
+/** Bounds each dynamic label by code points before escaping it; leaves fixed diagnostics intact. */
+function diagnosticLabel(value) {
+  const text = typeof value === 'string' || typeof value === 'number' ? String(value) : '(invalid label)';
+  let label = '';
+  let length = 0;
+  for (const point of text) {
+    if (length === DIAGNOSTIC_LABEL_LIMIT) {
+      return `${escapeDiagnosticControls(label)}…`;
+    }
+    label += point;
+    length += 1;
+  }
+  return escapeDiagnosticControls(label);
+}
 
 function failureReason(error) {
   if (error instanceof SmokeFailure) {
-    return error.message;
+    return escapeDiagnosticControls(error.message);
   }
   if (error?.name === 'TimeoutError') {
     return 'a browser action timed out';
   }
   const matcher = error?.matcherResult?.name;
   return typeof matcher === 'string' && /^to[A-Z][A-Za-z]+$/.test(matcher)
-    ? `assertion ${matcher} failed`
+    ? `assertion ${diagnosticLabel(matcher)} failed`
     : 'unexpected error';
 }
 
@@ -126,7 +151,7 @@ function sameName(left, right) {
 function fieldByName(definition, name) {
   const field = allFields(definition).find((candidate) => sameName(candidate.name, name));
   if (field === undefined) {
-    throw new SmokeFailure(`${definition.name} has no field named ${name}`);
+    throw new SmokeFailure(`${diagnosticLabel(definition.name)} has no field named ${diagnosticLabel(name)}`);
   }
   return field;
 }
@@ -134,7 +159,9 @@ function fieldByName(definition, name) {
 function pageOf(definition, field) {
   const owner = definition.pages.find((page) => page.pageId === field.pageId);
   if (owner === undefined) {
-    throw new SmokeFailure(`${definition.name} has no page ${field.pageId} for field ${field.name}`);
+    throw new SmokeFailure(
+      `${diagnosticLabel(definition.name)} has no page ${diagnosticLabel(field.pageId)} for field ${diagnosticLabel(field.name)}`,
+    );
   }
   return owner;
 }
@@ -147,7 +174,7 @@ function hasUniqueLabel(definition, field) {
 function formNamed(forms, name) {
   const summary = forms.find((form) => form.name === name);
   if (summary === undefined) {
-    throw new SmokeFailure(`GET /api/forms does not list ${name}`);
+    throw new SmokeFailure(`GET /api/forms does not list ${diagnosticLabel(name)}`);
   }
   return summary;
 }
@@ -163,13 +190,13 @@ function chooseMarkerField(definition) {
     if (field.fieldType === 'text' && readOnly === false && pattern === null &&
         (maxLength === null || maxLength >= EDITED_MARKER_LENGTH)) {
       if (!hasUniqueLabel(definition, field)) {
-        throw new SmokeFailure(`The marker field ${field.name} shares its label with another field of its page`);
+        throw new SmokeFailure(`The marker field ${diagnosticLabel(field.name)} shares its label with another field of its page`);
       }
       return field;
     }
   }
   throw new SmokeFailure(
-    `No grid column of ${definition.name} is a writable text field with no pattern and a capacity of at least ` +
+    `No grid column of ${diagnosticLabel(definition.name)} is a writable text field with no pattern and a capacity of at least ` +
       `${EDITED_MARKER_LENGTH} characters`,
   );
 }
@@ -180,69 +207,15 @@ function chooseVisibleField(definition, page) {
     DATA_FIELD_TYPES.has(candidate.fieldType) && !/[\r\n]/.test(labelOf(candidate)) &&
     hasUniqueLabel(definition, candidate));
   if (field === undefined) {
-    throw new SmokeFailure(`Page ${page.name} of ${definition.name} has no uniquely labelled data field`);
+    throw new SmokeFailure(`Page ${diagnosticLabel(page.name)} of ${diagnosticLabel(definition.name)} has no uniquely labelled data field`);
   }
   return field;
 }
 
 async function getJson(request, path) {
   const response = await request.get(path);
-  expect(response.status(), `GET ${path}`).toBe(200);
+  expect(response.status(), `GET ${diagnosticLabel(path)}`).toBe(200);
   return response.json();
-}
-
-function probeFailure(error, timeoutMs) {
-  if (error.code === 'ETIMEDOUT') {
-    return `timed out after ${timeoutMs / 1000} s`;
-  }
-  if (error.code === 'ENOENT') {
-    return 'dotnet could not be started';
-  }
-  switch (error.status) {
-    case 1: return 'usage/configuration error';
-    case 2: return 'SQL Server at SQL_HOST unreachable or login refused';
-    case 3: return 'wrong database or rehearsal metadata not loaded';
-    case 4: return 'query failure';
-    default: return error.signal ?? 'unexpected exit';
-  }
-}
-
-/** Signals only the probe's POSIX process group; ESRCH means no members remain. */
-function signalProbeGroup(pid, signal) {
-  try {
-    process.kill(-pid, signal);
-    return true;
-  } catch (error) {
-    if (error.code === 'ESRCH') {
-      return false;
-    }
-    throw error;
-  }
-}
-
-/** Allows up to 2 s for each signal to take effect without busy-waiting. */
-function stopProbeTree(pid) {
-  if (!signalProbeGroup(pid, 0)) {
-    return true;
-  }
-  const sleeper = new Int32Array(new SharedArrayBuffer(4));
-  for (const signal of ['SIGTERM', 'SIGKILL']) {
-    if (!signalProbeGroup(pid, signal)) {
-      return true;
-    }
-    const deadline = performance.now() + 2_000;
-    while (signalProbeGroup(pid, 0)) {
-      const remaining = deadline - performance.now();
-      if (remaining <= 0) {
-        break;
-      }
-      Atomics.wait(sleeper, 0, 0, Math.min(100, remaining));
-    }
-    if (!signalProbeGroup(pid, 0)) {
-      return true;
-    }
-  }
-  return false;
 }
 
 /**
@@ -250,11 +223,11 @@ function stopProbeTree(pid) {
  * stdout line, because `dotnet run` may print build output first.
  */
 function probe(args, { testInfo, startedAt, timeoutMs = PROBE_TIMEOUT_MS }) {
-  const mode = args[0];
+  const mode = diagnosticLabel(args[0]);
   // A synchronous child blocks Playwright's timer. Reserve time for tree cleanup, reporting and teardown.
   const timeout = Math.min(timeoutMs, testInfo.timeout - (Date.now() - startedAt) - 15_000);
   if (timeout <= 0) {
-    throw new SmokeFailure(`sql-probe ${mode}: no test time remains for the probe`);
+    throw new SmokeFailure(`sql-probe ${mode}: no test time remains for the probe (SQL_HOST=${sqlHostLabel()})`);
   }
 
   let stdout;
@@ -276,10 +249,10 @@ function probe(args, { testInfo, startedAt, timeoutMs = PROBE_TIMEOUT_MS }) {
       const cleanupFailure = 'the probe process tree could not be stopped';
       try {
         if (!stopProbeTree(error.pid)) {
-          reason = cleanupFailure;
+          reason += `; ${cleanupFailure}`;
         }
       } catch {
-        reason = cleanupFailure;
+        reason += `; ${cleanupFailure}`;
       }
     }
     throw new SmokeFailure(`sql-probe ${mode}: ${reason}`);
@@ -294,10 +267,10 @@ function probeRow(table, globalRecordId, budget) {
   try {
     row = JSON.parse(line);
   } catch {
-    throw new SmokeFailure(`sql-probe ${table}: printed no JSON row`);
+    throw new SmokeFailure(`sql-probe ${diagnosticLabel(table)}: printed no JSON row`);
   }
   if (row !== null && (typeof row !== 'object' || Object.getPrototypeOf(row) !== Object.prototype)) {
-    throw new SmokeFailure(`sql-probe ${table}: printed no JSON row`);
+    throw new SmokeFailure(`sql-probe ${diagnosticLabel(table)}: printed no JSON row`);
   }
   return row;
 }
@@ -305,11 +278,11 @@ function probeRow(table, globalRecordId, budget) {
 /** A probed column, found ignoring case, as the catalog spelling may differ from the metadata name. */
 function columnOf(row, column) {
   if (row === null) {
-    throw new SmokeFailure(`The probed row holding ${column} is missing`);
+    throw new SmokeFailure(`The probed row holding ${diagnosticLabel(column)} is missing`);
   }
   const key = Object.keys(row).find((candidate) => sameName(candidate, column));
   if (key === undefined) {
-    throw new SmokeFailure(`The probed row has no column ${column}`);
+    throw new SmokeFailure(`The probed row has no column ${diagnosticLabel(column)}`);
   }
   return row[key];
 }
@@ -515,7 +488,7 @@ async function runP1Step(page, testInfo, results, step, body) {
 function scenarioById(scenarios, id) {
   const scenario = scenarios.find((candidate) => candidate.id === id);
   if (scenario === undefined) {
-    throw new SmokeFailure(`The scenario catalog has no ${id}`);
+    throw new SmokeFailure(`The scenario catalog has no ${diagnosticLabel(id)}`);
   }
   return scenario;
 }
@@ -524,7 +497,7 @@ function scenarioById(scenarios, id) {
 function eventFieldOf(scenario) {
   const dot = scenario.event.indexOf('.');
   if (dot <= 0) {
-    throw new SmokeFailure(`Scenario ${scenario.id} has no field event`);
+    throw new SmokeFailure(`Scenario ${diagnosticLabel(scenario.id)} has no field event`);
   }
   return scenario.event.slice(0, dot);
 }
@@ -533,7 +506,7 @@ function givenValue(scenario, name) {
   const key = Object.keys(scenario.given).find((candidate) => sameName(candidate, name));
   const value = key === undefined ? undefined : scenario.given[key];
   if (typeof value !== 'string') {
-    throw new SmokeFailure(`Scenario ${scenario.id} gives no text value for ${name}`);
+    throw new SmokeFailure(`Scenario ${diagnosticLabel(scenario.id)} gives no text value for ${diagnosticLabel(name)}`);
   }
   return value;
 }
@@ -557,7 +530,7 @@ async function fieldEventEffect(openPage, definition) {
 
   const expected = Object.keys(enables.expect);
   if (expected.length !== 1) {
-    throw new SmokeFailure(`Scenario ${enables.id} expects ${expected.length} fields, not one`);
+    throw new SmokeFailure(`Scenario ${diagnosticLabel(enables.id)} expects ${diagnosticLabel(expected.length)} fields, not one`);
   }
   const triggerField = fieldByName(definition, eventFieldOf(enables));
   const targetField = fieldByName(definition, expected[0]);
@@ -569,12 +542,14 @@ async function fieldEventEffect(openPage, definition) {
   // Comment Legal fields take the column rule, so both are text inputs that take the scenario values as typed.
   for (const field of [triggerField, targetField]) {
     if (field.fieldType !== 'text') {
-      throw new SmokeFailure(`${field.name} is ${field.fieldType}, not the text input the scenarios type into`);
+      throw new SmokeFailure(
+        `${diagnosticLabel(field.name)} is ${diagnosticLabel(field.fieldType)}, not the text input the scenarios type into`,
+      );
     }
   }
   for (const field of [triggerField, targetField, beforeField]) {
     if (!hasUniqueLabel(definition, field)) {
-      throw new SmokeFailure(`${field.name} shares its label with another field of its page`);
+      throw new SmokeFailure(`${diagnosticLabel(field.name)} shares its label with another field of its page`);
     }
   }
 
@@ -608,14 +583,14 @@ async function fieldEventEffect(openPage, definition) {
   const beforeResponse = fieldEvent('FieldBefore', beforeField);
   await (await control(beforeField)).click(P1_WAIT);
   await leave();
-  expect((await beforeResponse()).status(), `FieldBefore ${beforeField.name}`).toBe(200);
+  expect((await beforeResponse()).status(), `FieldBefore ${diagnosticLabel(beforeField.name)}`).toBe(200);
   await settled();
   await expect(await control(targetField)).toBeDisabled(P1_WAIT);
 
   const firstAfterResponse = fieldEvent('FieldAfter', triggerField);
   await (await control(triggerField)).fill(firstTriggerValue, P1_WAIT);
   await leave();
-  expect((await firstAfterResponse()).status(), `FieldAfter ${triggerField.name}`).toBe(200);
+  expect((await firstAfterResponse()).status(), `FieldAfter ${diagnosticLabel(triggerField.name)}`).toBe(200);
   await settled();
   await expect(await control(targetField)).toBeEnabled(P1_WAIT);
 
@@ -627,7 +602,7 @@ async function fieldEventEffect(openPage, definition) {
   const secondAfterResponse = fieldEvent('FieldAfter', triggerField);
   await (await control(triggerField)).fill(secondTriggerValue, P1_WAIT);
   await leave();
-  expect((await secondAfterResponse()).status(), `FieldAfter ${triggerField.name}`).toBe(200);
+  expect((await secondAfterResponse()).status(), `FieldAfter ${diagnosticLabel(triggerField.name)}`).toBe(200);
   await settled();
   const target = await control(targetField);
   await expect(target).toBeDisabled(P1_WAIT);
@@ -664,7 +639,7 @@ async function narrowLayout(openPage, definition) {
     'measuring the layout width',
   );
   if (scrollWidth > clientWidth) {
-    throw new SmokeFailure(`horizontal scroll: scrollWidth ${scrollWidth} > clientWidth ${clientWidth}`);
+    throw new SmokeFailure(`horizontal scroll: scrollWidth ${diagnosticLabel(scrollWidth)} > clientWidth ${diagnosticLabel(clientWidth)}`);
   }
   return PASSED;
 }
@@ -679,11 +654,12 @@ test('SC-2 Data Entry workflow', async ({ page, request }, testInfo) => {
     try {
       requireValidBaseURL();
       requireConnectionString();
-    } catch {
-      throw new SmokeFailure('invalid browser URL or missing SQL connection settings');
+    } catch (error) {
+      // The settings helpers throw fixed diagnostics with no raw values, apart from a validated SQL host label.
+      throw new SmokeFailure(error.message);
     }
     if (probe(['--identity'], { ...budget, timeoutMs: FIRST_PROBE_TIMEOUT_MS }) !== EXPECTED_DATABASE) {
-      throw new SmokeFailure('sql-probe --identity: did not print the expected database name');
+      throw new SmokeFailure(`sql-probe --identity: did not print the expected database name (SQL_HOST=${sqlHostLabel()})`);
     }
 
     const forms = await getJson(request, '/api/forms');
@@ -803,12 +779,12 @@ test('SC-2 Data Entry workflow', async ({ page, request }, testInfo) => {
         field.fieldType === 'text' && !/[\r\n]/.test(labelOf(field)) && hasUniqueLabel(caseDef, field) &&
         typeof columnOf(stored, field.name) === 'string' && columnOf(stored, field.name) !== '');
       if (sample === undefined) {
-        throw new SmokeFailure(`Record 2 of ${CASE_REPORT} stores no text value on page ${shownPage.name}`);
+        throw new SmokeFailure(`Record 2 of ${CASE_REPORT} stores no text value on page ${diagnosticLabel(shownPage.name)}`);
       }
       await expectInputValue(
         controlOf(editor, sample),
         columnOf(stored, sample.name),
-        `record load displays the stored value of ${sample.name}`,
+        `record load displays the stored value of ${diagnosticLabel(sample.name)}`,
       );
       // Let browser request events reach the recorder after the synchronous probe.
       await waitForFieldEventsIdle();
@@ -911,7 +887,7 @@ test('SC-2 Data Entry workflow', async ({ page, request }, testInfo) => {
       Array.from(select.options, (option) => ({ value: option.value, text: option.text })));
     const choice = choices.find((option) => option.value === markerField.name || option.text.trim() === markerLabel);
     if (choice === undefined) {
-      throw new SmokeFailure(`Find does not offer ${markerField.name}`);
+      throw new SmokeFailure(`Find does not offer ${diagnosticLabel(markerField.name)}`);
     }
     await picker.selectOption(choice.value);
     await button(dialog, 'Add criterion').click();

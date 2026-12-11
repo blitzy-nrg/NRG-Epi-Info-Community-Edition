@@ -76,6 +76,10 @@ public sealed class CheckCodeRuntimeException : Exception
 /// programmer error in the caller's tree and propagates from <see cref="Run"/>. Explicit stacks track
 /// pending branch statements and function arguments without growing the call stack for nested constructs.
 /// </para>
+/// <para>
+/// A work or diagnostic limit exception is also excluded from the fallback. It abandons the entire event,
+/// discarding its accumulated effects and diagnostics and returning only the limit warning.
+/// </para>
 /// </remarks>
 public static class Evaluator
 {
@@ -109,9 +113,9 @@ public static class Evaluator
     /// it is consulted before accepting an assignment.
     /// </param>
     /// <returns>
-    /// <see cref="FieldEventResponse.Empty"/> when no section matches. Otherwise the effects of the sections, every
-    /// field name in the stored casing of its <paramref name="values"/> key, with the diagnostics in order: each
-    /// section's parse warnings, followed by the infos and errors raised while it ran.
+    /// <see cref="FieldEventResponse.Empty"/> when no section matches. If the event exceeds its work or diagnostic
+    /// limit, returns only one fixed warning and no effects. Otherwise returns the effects in stored field-name casing
+    /// and every diagnostic in order: each section's parse warnings, followed by the infos and errors it raised.
     /// </returns>
     /// <exception cref="ArgumentNullException">An argument is null.</exception>
     /// <exception cref="ArgumentException"><paramref name="eventKeyword"/> is not one of the three section names.</exception>
@@ -144,12 +148,19 @@ public static class Evaluator
         }
 
         var context = new RunContext(formName, values);
-        foreach (EventSection section in sections)
+        try
         {
-            context.RunSection(section);
-        }
+            foreach (EventSection section in sections)
+            {
+                context.RunSection(section);
+            }
 
-        return context.ToResponse();
+            return context.ToResponse();
+        }
+        catch (EvaluationLimitException exception)
+        {
+            return FieldEventResponse.Empty with { Diagnostics = [exception.Warning] };
+        }
     }
 
     /// <summary>
@@ -304,6 +315,7 @@ public static class Evaluator
         private readonly IAssignmentTargetCheck? assignmentTargetCheck;
         private readonly EffectSet effects = new();
         private readonly List<Diagnostic> diagnostics = [];
+        private long evaluationWork;
 
         public RunContext(string formName, IReadOnlyDictionary<string, object?> values)
         {
@@ -325,7 +337,7 @@ public static class Evaluator
             {
                 if (!IsGeocodeInfo(warning))
                 {
-                    diagnostics.Add(warning.ToDiagnostic(formName));
+                    AddDiagnostic(warning.ToDiagnostic(formName));
                 }
             }
 
@@ -335,6 +347,7 @@ public static class Evaluator
             {
                 for (int i = work.Index; i < work.Statements.Count; i++)
                 {
+                    ChargeWork(1);
                     IReadOnlyList<Statement>? branch = Execute(work.Statements[i]);
                     if (branch is { Count: > 0 })
                     {
@@ -391,7 +404,7 @@ public static class Evaluator
                         break;
                     case GeocodeStatement geocode:
                         // GEOCODE needs an external service; its fields are not resolved and nothing changes.
-                        diagnostics.Add(GeocodeSkipDiagnostic.Create(geocode.Line).ToDiagnostic(formName));
+                        AddDiagnostic(GeocodeSkipDiagnostic.Create(geocode.Line).ToDiagnostic(formName));
                         break;
                 }
             }
@@ -399,9 +412,10 @@ public static class Evaluator
             {
                 AddError(statement.Line, exception.Command ?? keyword, exception.Message);
             }
-            // NotSupportedException marks a node type the parser never builds: a defect of the caller's tree rather than
-            // of the check code, so it propagates instead of becoming a diagnostic.
-            catch (Exception exception) when (exception is not NotSupportedException)
+            // NotSupportedException marks a node type the parser never builds: a defect of the caller's tree rather
+            // than of the check code, so it propagates instead of becoming a diagnostic.
+            // A work or diagnostic limit breach is not a statement error either: it abandons the whole event.
+            catch (Exception exception) when (exception is not (NotSupportedException or EvaluationLimitException))
             {
                 // The exception's own message can quote values, so a fixed sentence is reported instead.
                 AddError(statement.Line, keyword, StatementFailedMessage);
@@ -487,6 +501,7 @@ public static class Evaluator
                     FalseLiteral => false,
                     _ => throw UnknownNode(expression),
                 };
+                ChargeWork(value is string text ? 1L + text.Length : 1L);
 
                 while (true)
                 {
@@ -548,8 +563,33 @@ public static class Evaluator
             }
         }
 
+        private void ChargeWork(long units)
+        {
+            evaluationWork += units;
+            if (evaluationWork > CheckCodeLimits.MaxEvaluationWork)
+            {
+                throw new EvaluationLimitException(CheckCodeLimits.EventWorkExceeded(formName));
+            }
+        }
+
+        private void AddDiagnostic(Diagnostic diagnostic)
+        {
+            if (diagnostics.Count >= CheckCodeLimits.MaxDiagnostics)
+            {
+                throw new EvaluationLimitException(CheckCodeLimits.EventDiagnosticsExceeded(formName));
+            }
+
+            diagnostics.Add(diagnostic);
+        }
+
         private void AddError(int line, string command, string message) =>
-            diagnostics.Add(new Diagnostic(DiagnosticSeverity.Error, formName, line, command, message));
+            AddDiagnostic(new Diagnostic(DiagnosticSeverity.Error, formName, line, command, message));
+    }
+
+    /// <summary>Unwinds one event without exposing any of its accumulated state.</summary>
+    private sealed class EvaluationLimitException(Diagnostic warning) : Exception(warning.Message)
+    {
+        public Diagnostic Warning { get; } = warning;
     }
 
     /// <summary>A field of the working record: its stored name and its current value.</summary>

@@ -126,9 +126,10 @@ internal static class MetadataReader
         """;
 
     // metaViews.CheckCode exists in the seeded schema and in the active legacy creator (C-01).
+    // Use a non-supplementary-character collation so LEFT counts UTF-16 code units even on an SC database.
     private const string CheckCodeQuery =
         """
-        SELECT [ViewId], [CheckCode]
+        SELECT [ViewId], LEFT(CONVERT(nvarchar(max), [CheckCode]) COLLATE Latin1_General_100_BIN2, @maxLength) AS [CheckCode]
         FROM [dbo].[metaViews]
         WHERE [ViewId] = @viewId
         """;
@@ -202,8 +203,11 @@ internal static class MetadataReader
     /// <param name="runner">The call's runner.</param>
     /// <param name="viewId">The caller-supplied form id.</param>
     /// <returns>
-    /// The program text exactly as stored, neither trimmed nor re-encoded, because diagnostic line numbers are
-    /// 1-based lines of this text; null when the column is NULL, empty or white space only.
+    /// For text within the length limit, the program text exactly as stored, neither trimmed nor re-encoded, because
+    /// diagnostic line numbers are 1-based lines of this text; null when the column is NULL, empty or white space only.
+    /// An oversized program is returned as a prefix one code unit longer than
+    /// <see cref="CheckCodeLimits.MaxProgramLength"/>, even when that prefix is blank, so it is rejected rather than
+    /// executed.
     /// </returns>
     /// <exception cref="ArgumentNullException"><paramref name="runner"/> is null.</exception>
     /// <exception cref="FormNotFoundException"><paramref name="viewId"/> is not in <c>metaViews</c>.</exception>
@@ -211,10 +215,12 @@ internal static class MetadataReader
     {
         ArgumentNullException.ThrowIfNull(runner);
 
-        var row = await runner.QuerySingleOrDefaultAsync<CheckCodeRow>(CheckCodeQuery, ViewIdParameters(viewId))
+        var parameters = ViewIdParameters(viewId).Add("maxLength", CheckCodeLimits.MaxProgramLength + 1, DbType.Int32);
+        var row = await runner.QuerySingleOrDefaultAsync<CheckCodeRow>(CheckCodeQuery, parameters)
             ?? throw new FormNotFoundException(viewId);
 
-        return string.IsNullOrWhiteSpace(row.CheckCode) ? null : row.CheckCode;
+        var program = row.CheckCode;
+        return CheckCodeLimits.IsTooLong(program) || !string.IsNullOrWhiteSpace(program) ? program : null;
     }
 
     /// <summary>

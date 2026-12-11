@@ -367,15 +367,17 @@ public sealed class ValidationIntegrationTests(IntegrationFixture fixture)
             }
         }
 
-        await using var connection = await _fixture.Database.OpenAsync(ct);
-        string[] catalog = [.. await connection.QueryAsync<string>(new CommandDefinition(
-            "SELECT [name] FROM sys.tables WHERE [schema_id] = SCHEMA_ID(N'dbo')", cancellationToken: ct))];
+        return await _fixture.Database.RunAsync("resolve the form tables", async connection =>
+        {
+            string[] catalog = [.. await connection.QueryAsync<string>(new CommandDefinition(
+                "SELECT [name] FROM sys.tables WHERE [schema_id] = SCHEMA_ID(N'dbo')", cancellationToken: ct))];
 
-        var pageTables = pageIds.ToDictionary(
-            pageId => pageId,
-            pageId => CatalogSpelling(catalog, storedName + pageId.ToString(CultureInfo.InvariantCulture)));
+            var pageTables = pageIds.ToDictionary(
+                pageId => pageId,
+                pageId => CatalogSpelling(catalog, storedName + pageId.ToString(CultureInfo.InvariantCulture)));
 
-        return new FormContext(viewId, CatalogSpelling(catalog, storedName), fields, pageTables);
+            return new FormContext(viewId, CatalogSpelling(catalog, storedName), fields, pageTables);
+        }, ct);
     }
 
     // POSTs the invalid values beside a fresh marker in the marker field, then proves by direct SQL that the base
@@ -475,65 +477,68 @@ public sealed class ValidationIntegrationTests(IntegrationFixture fixture)
         Assert.Equal(upper, field.Upper.GetDouble());
     }
 
-    private async Task<int> CountBaseRowsAsync(FormContext form, CancellationToken ct)
-    {
-        await using var connection = await _fixture.Database.OpenAsync(ct);
-        return await connection.ExecuteScalarAsync<int>(new CommandDefinition(
-            $"SELECT COUNT(*) FROM {QuoteTable(form.BaseTable)}", cancellationToken: ct));
-    }
+    private Task<int> CountBaseRowsAsync(FormContext form, CancellationToken ct) =>
+        _fixture.Database.RunAsync("count the base rows", connection => connection.ExecuteScalarAsync<int>(
+            new CommandDefinition($"SELECT COUNT(*) FROM {QuoteTable(form.BaseTable)}", cancellationToken: ct)), ct);
 
     private async Task<int> CountMarkedRowsAsync(
         FormContext form, FieldFacts field, string marker, CancellationToken ct)
     {
         var table = form.TableOf(field);
-        await using var connection = await _fixture.Database.OpenAsync(ct);
-        var column = CatalogSpelling(await ColumnsAsync(connection, table, ct), field.Name);
-        return await connection.ExecuteScalarAsync<int>(new CommandDefinition(
-            $"SELECT COUNT(*) FROM {QuoteTable(table)} WHERE {QuoteName(column)} = @marker",
-            new { marker },
-            cancellationToken: ct));
+        return await _fixture.Database.RunAsync("count the marked rows", async connection =>
+        {
+            var column = CatalogSpelling(await ColumnsAsync(connection, table, ct), field.Name);
+            return await connection.ExecuteScalarAsync<int>(new CommandDefinition(
+                $"SELECT COUNT(*) FROM {QuoteTable(table)} WHERE {QuoteName(column)} = @marker",
+                new { marker },
+                cancellationToken: ct));
+        }, ct);
     }
 
-    private async Task<IReadOnlyList<string>> ReadGlobalRecordIdsAsync(
-        string table, CancellationToken ct, (string FieldName, string Value)? marker = null)
-    {
-        await using var connection = await _fixture.Database.OpenAsync(ct);
-        var columns = await ColumnsAsync(connection, table, ct);
-        var keyColumn = CatalogSpelling(columns, "GlobalRecordId");
-        var predicate = marker is { } filter
-            ? $" WHERE {QuoteName(CatalogSpelling(columns, filter.FieldName))} = @marker"
-            : string.Empty;
-        return [.. await connection.QueryAsync<string>(new CommandDefinition(
-            $"SELECT {QuoteName(keyColumn)} FROM {QuoteTable(table)}{predicate}",
-            marker is { } match ? new { marker = match.Value } : null,
-            cancellationToken: ct))];
-    }
+    private Task<IReadOnlyList<string>> ReadGlobalRecordIdsAsync(
+        string table, CancellationToken ct, (string FieldName, string Value)? marker = null) =>
+        _fixture.Database.RunAsync<IReadOnlyList<string>>("read the record IDs", async connection =>
+        {
+            var columns = await ColumnsAsync(connection, table, ct);
+            var keyColumn = CatalogSpelling(columns, "GlobalRecordId");
+            var predicate = marker is { } filter
+                ? $" WHERE {QuoteName(CatalogSpelling(columns, filter.FieldName))} = @marker"
+                : string.Empty;
+            return [.. await connection.QueryAsync<string>(new CommandDefinition(
+                $"SELECT {QuoteName(keyColumn)} FROM {QuoteTable(table)}{predicate}",
+                marker is { } match ? new { marker = match.Value } : null,
+                cancellationToken: ct))];
+        }, ct);
 
     private async Task<string?> ReadTextColumnAsync(FormContext form, FieldFacts field, string id, CancellationToken ct)
     {
         var table = form.TableOf(field);
-        await using var connection = await _fixture.Database.OpenAsync(ct);
-        var column = CatalogSpelling(await ColumnsAsync(connection, table, ct), field.Name);
-        var rows = await connection.QueryAsync<string?>(new CommandDefinition(
-            $"SELECT {QuoteName(column)} FROM {QuoteTable(table)} WHERE [GlobalRecordId] = @id",
-            new { id },
-            cancellationToken: ct));
-        return Assert.Single(rows);
+        return await _fixture.Database.RunAsync("read the text column", async connection =>
+        {
+            var column = CatalogSpelling(await ColumnsAsync(connection, table, ct), field.Name);
+            var rows = await connection.QueryAsync<string?>(new CommandDefinition(
+                $"SELECT {QuoteName(column)} FROM {QuoteTable(table)} WHERE [GlobalRecordId] = @id",
+                new { id },
+                cancellationToken: ct));
+            return Assert.Single(rows);
+        }, ct);
     }
 
     private async Task SetTextColumnAsync(
         FormContext form, FieldFacts field, string id, string value, CancellationToken ct)
     {
         var table = form.TableOf(field);
-        await using var connection = await _fixture.Database.OpenAsync(ct);
-        var columns = await ColumnsAsync(connection, table, ct);
-        var column = CatalogSpelling(columns, field.Name);
-        var keyColumn = CatalogSpelling(columns, "GlobalRecordId");
-        var affected = await connection.ExecuteAsync(new CommandDefinition(
-            $"UPDATE {QuoteTable(table)} SET {QuoteName(column)} = @value WHERE {QuoteName(keyColumn)} = @id",
-            new { value, id },
-            cancellationToken: ct));
-        Assert.Equal(1, affected);
+        await _fixture.Database.RunAsync("set the text column", async connection =>
+        {
+            var columns = await ColumnsAsync(connection, table, ct);
+            var column = CatalogSpelling(columns, field.Name);
+            var keyColumn = CatalogSpelling(columns, "GlobalRecordId");
+            var affected = await connection.ExecuteAsync(new CommandDefinition(
+                $"UPDATE {QuoteTable(table)} SET {QuoteName(column)} = @value WHERE {QuoteName(keyColumn)} = @id",
+                new { value, id },
+                cancellationToken: ct));
+            Assert.Equal(1, affected);
+        }, ct);
     }
 
     // Every column of the record's base row and of each page row, named and ordered by sys.columns.
@@ -541,28 +546,30 @@ public sealed class ValidationIntegrationTests(IntegrationFixture fixture)
         FormContext form, string id, CancellationToken ct)
     {
         var snapshot = new Dictionary<string, IReadOnlyList<KeyValuePair<string, object?>>>(StringComparer.Ordinal);
-        await using var connection = await _fixture.Database.OpenAsync(ct);
-        foreach (var table in form.AllTables)
+        await _fixture.Database.RunAsync("read the record snapshot", async connection =>
         {
-            var columns = await ColumnsAsync(connection, table, ct);
-            Assert.NotEmpty(columns);
-
-            var selectList = string.Join(", ", columns.Select(QuoteName));
-            await using DbDataReader reader = await connection.ExecuteReaderAsync(new CommandDefinition(
-                $"SELECT {selectList} FROM {QuoteTable(table)} WHERE [GlobalRecordId] = @id",
-                new { id },
-                cancellationToken: ct));
-            Assert.True(await reader.ReadAsync(ct), $"{table} holds no row of the test's record");
-
-            var row = new List<KeyValuePair<string, object?>>(reader.FieldCount);
-            for (var i = 0; i < reader.FieldCount; i++)
+            foreach (var table in form.AllTables)
             {
-                row.Add(new KeyValuePair<string, object?>(reader.GetName(i), Normalize(reader.GetValue(i))));
-            }
+                var columns = await ColumnsAsync(connection, table, ct);
+                Assert.NotEmpty(columns);
 
-            Assert.False(await reader.ReadAsync(ct), $"{table} holds more than one row of the test's record");
-            snapshot.Add(table, row);
-        }
+                var selectList = string.Join(", ", columns.Select(QuoteName));
+                await using DbDataReader reader = await connection.ExecuteReaderAsync(new CommandDefinition(
+                    $"SELECT {selectList} FROM {QuoteTable(table)} WHERE [GlobalRecordId] = @id",
+                    new { id },
+                    cancellationToken: ct));
+                Assert.True(await reader.ReadAsync(ct), $"{table} holds no row of the test's record");
+
+                var row = new List<KeyValuePair<string, object?>>(reader.FieldCount);
+                for (var i = 0; i < reader.FieldCount; i++)
+                {
+                    row.Add(new KeyValuePair<string, object?>(reader.GetName(i), Normalize(reader.GetValue(i))));
+                }
+
+                Assert.False(await reader.ReadAsync(ct), $"{table} holds more than one row of the test's record");
+                snapshot.Add(table, row);
+            }
+        }, ct);
 
         return snapshot;
     }

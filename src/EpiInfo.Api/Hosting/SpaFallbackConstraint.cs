@@ -40,6 +40,10 @@ public sealed class SpaFallbackConstraint : IRouteConstraint
     /// Classifies the first segment ignoring case. All leading slashes and backslashes are skipped,
     /// and either separator ends the segment.
     /// </summary>
+    /// <remarks>
+    /// Classification is lexical; <see cref="ClientAssets"/> also applies it to resolved root-relative
+    /// file paths and rejects filesystem alias syntax so an alias cannot reach a reserved dist directory.
+    /// </remarks>
     /// <param name="path">A request path, as in <c>HttpRequest.Path</c>.</param>
     /// <returns>The reserved segment or <see cref="ReservedPathSegment.None"/>.</returns>
     public static ReservedPathSegment ClassifyFirstSegment(PathString path) => ClassifyFirstSegment(path.Value.AsSpan());

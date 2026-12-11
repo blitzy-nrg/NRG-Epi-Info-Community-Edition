@@ -12,7 +12,8 @@ namespace EpiInfo.CheckCode.Tests;
 /// (<c>Epi.Core.EnterInterpreter/Rules/Rule_CompareExp.cs</c> L73-230, with the Boolean words of
 /// <c>EnterRule.cs</c> L64-85), the invariant culture that replaces legacy's workstation culture, <c>NOT</c> and
 /// <c>AND</c> (<c>Rule_AndExp.cs</c>), the literals of <c>Rule_Value.cs</c> L74-82, the effect rules of every
-/// supported command, identifier resolution, event selection and runtime errors. Every case is database-free.
+/// supported command, identifier resolution, event selection, runtime errors and all-or-nothing work limits.
+/// Every case is database-free.
 /// </summary>
 /// <remarks>
 /// Values carry the CLR types of the column families (<see cref="string"/>, <see cref="double"/>,
@@ -458,6 +459,70 @@ public sealed class EvaluatorTests
     }
 
     [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public void WorkBoundaryReturnsAllEffectsOrAbandonsTheEvent(int excess)
+    {
+        const int Comparisons = 32;
+        const int TextLength = CheckCodeLimits.MaxEvaluationWork / Comparisons - 6;
+        string text = new string(' ', TextLength - 1) + "a";
+        string lastLiteral = "a" + new string(' ', excess);
+        string body = "ENABLE First\n"
+            + string.Concat(Enumerable.Repeat("IF X = \" a\" THEN ENABLE Last END-IF\n", Comparisons - 1))
+            + $"IF X = \"{lastLiteral}\" THEN ENABLE Final END-IF";
+
+        // One earlier ENABLE, then each IF, both operands (one plus text length), and its THEN ENABLE.
+        int work = 1 + (Comparisons - 1) * ComparisonWork(text.Length, 2) + ComparisonWork(text.Length, lastLiteral.Length);
+        Assert.Equal(CheckCodeLimits.MaxEvaluationWork + excess, work);
+        Assert.False(CheckCodeLimits.IsTooLong(Wrap(body)));
+
+        var response = Run(body, ("X", text), ("First", null), ("Last", null), ("Final", null));
+        if (excess == 0)
+        {
+            Assert.Equal(new[] { "First", "Last", "Final" }, response.Enabled);
+            Assert.Empty(response.Diagnostics);
+        }
+        else
+        {
+            AssertWorkLimitAbandonsEvent(response);
+        }
+
+        static int ComparisonWork(int leftLength, int rightLength) => 1 + (1 + leftLength) + (1 + rightLength) + 1;
+    }
+
+    [Theory]
+    [InlineData("ignore-case text")]
+    [InlineData("padded text")]
+    [InlineData("numeric text")]
+    [InlineData("Boolean text")]
+    [InlineData("assignment")]
+    public void RepeatedLongOperandsExhaustTheWorkBudgetOfAnInLimitProgram(string shape)
+    {
+        const int Length = 500_000;
+        (string Statement, string Text, object? Right) input = shape switch
+        {
+            "ignore-case text" => ("IF X = Y THEN ENABLE B END-IF", new string('a', Length), new string('A', Length)),
+            "padded text" => ("IF X = Y THEN ENABLE B END-IF", new string(' ', Length - 1) + "a", "a"),
+            "numeric text" => ("IF X = Y THEN ENABLE B END-IF", new string(' ', Length - 1) + "5", 5.0),
+            "Boolean text" => ("IF Y = X THEN ENABLE B END-IF", new string('a', Length), true),
+            "assignment" => ("ASSIGN B = X", new string('a', Length), null),
+            _ => throw new ArgumentOutOfRangeException(nameof(shape)),
+        };
+        string body = "ENABLE B\n" + string.Concat(Enumerable.Repeat(input.Statement + "\n", 8_000));
+        Assert.False(CheckCodeLimits.IsTooLong(Wrap(body)));
+
+        AssertWorkLimitAbandonsEvent(Run(body, ("X", input.Text), ("Y", input.Right), ("B", null)));
+    }
+
+    private static void AssertWorkLimitAbandonsEvent(FieldEventResponse response)
+    {
+        Assert.Equal(new Diagnostic(DiagnosticSeverity.Warning, FormName, null, "CHECKCODE",
+            "The field event exceeds the check-code evaluation work limit; it was not run."),
+            Assert.Single(response.Diagnostics));
+        Assert.Equal(FieldEventResponse.Empty, response with { Diagnostics = FieldEventResponse.Empty.Diagnostics });
+    }
+
+    [Theory]
     [InlineData(65, false)]
     [InlineData(65, true)]
     [InlineData(500, false)]
@@ -479,7 +544,7 @@ public sealed class EvaluatorTests
 
         NestingTestStack.Run(depth, smallStack, () =>
         {
-            FieldEventResponse response = Run(body,
+            FieldEventResponse response = RunDeepProgram(body,
                 ("A", "1"), ("Start", new DateTime(2000, 1, 1)), ("Finish", new DateTime(2020, 1, 1)),
                 ("Result", 123), ("First", null), ("Inner", null), ("Parent", null), ("Last", null));
 
@@ -508,7 +573,7 @@ public sealed class EvaluatorTests
 
         NestingTestStack.Run(depth, smallStack, () =>
         {
-            FieldEventResponse response = Run(body, ("Result", 123), ("First", null), ("Last", null));
+            FieldEventResponse response = RunDeepProgram(body, ("Result", 123), ("First", null), ("Last", null));
 
             Assert.Equal(new[] { "First", "Last" }, response.Enabled);
             Assert.Empty(response.Assigned);
@@ -1203,6 +1268,20 @@ public sealed class EvaluatorTests
         }
 
         return new CheckCodeInterpreter().Run(FormName, Wrap(body), "FieldAfter", EventField, record);
+    }
+
+    // Exercise the same nesting even when the public interpreter rejects the program on length alone.
+    private static FieldEventResponse RunDeepProgram(string body, params (string Name, object? Value)[] values)
+    {
+        string program = Wrap(body);
+        if (!CheckCodeLimits.IsTooLong(program))
+        {
+            return Run(body, values);
+        }
+
+        var record = ToRecord(values);
+        record.TryAdd(EventField, null);
+        return Evaluator.Run(Parser.Parse(program), FormName, "After", EventField, record);
     }
 
     /// <summary>Runs <paramref name="program"/> for one event over a record of <paramref name="values"/>.</summary>

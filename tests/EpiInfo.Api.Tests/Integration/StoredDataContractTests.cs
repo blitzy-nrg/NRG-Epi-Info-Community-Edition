@@ -540,7 +540,7 @@ public sealed class StoredDataContractTests
         var countSecondPage = new CommandDefinition(
             $"SELECT COUNT(*) FROM {QuoteTable(secondPage.Name)} WHERE {QuoteColumn(idColumn)} = @id",
             new { id = repairOwned.Id }, cancellationToken: ct);
-        Assert.True(await connection.QuerySingleAsync<int>(countSecondPage) == 0, "The repair record must start without a second-page row.");
+        Assert.True(await CountPageRowsAsync(connection, countSecondPage, ct) == 0, "The repair record must start without a second-page row.");
 
         var repairValue = repairField.Json(updated: true);
         var (repairStart, repairEnd, repaired) = await SendTimedAsync(host.Client, HttpMethod.Put, $"{recordsPath}/{repairOwned.Id}",
@@ -548,7 +548,7 @@ public sealed class StoredDataContractTests
         using (repaired)
         {
             Assert.True(repaired.StatusCode == HttpStatusCode.OK, "PUT repair must return 200.");
-            Assert.True(await connection.QuerySingleAsync<int>(countSecondPage) == 1, "PUT repair must add exactly one second-page row.");
+            Assert.True(await CountPageRowsAsync(connection, countSecondPage, ct) == 1, "PUT repair must add exactly one second-page row.");
             await AssertOwnsRecordAsync(connection, tables, repairOwned, repairMarker, ct);
             var afterRepair = await ReadRowsAsync(connection, tables, repairOwned.Id, ct);
             var repairedPage = afterRepair.Pages[secondPage.Name];
@@ -568,42 +568,46 @@ public sealed class StoredDataContractTests
         }
     }
 
-    private static async Task<OwnedRecord> InsertRepairRecordAsync(
+    private static Task<int> CountPageRowsAsync(SqlConnection connection, CommandDefinition command, CancellationToken ct) =>
+        TestDatabase.GuardAsync(connection, "count matching page rows", () => connection.QuerySingleAsync<int>(command), ct);
+
+    private static Task<OwnedRecord> InsertRepairRecordAsync(
         SqlConnection connection, FormTables tables, TableInfo firstPage, SuppliedValue markerField, string marker,
-        (string LogonName, DateTime Time) firstSave, (string LogonName, DateTime Time) lastSave, CancellationToken ct)
-    {
-        var beforeInsert = await ReadIdentityAsync(connection, tables, ct);
-        var id = Guid.NewGuid().ToString("D");
-        var baseTable = tables.Base;
-        string[] contractColumns =
-        [
-            GlobalRecordIdColumn, RecStatusColumn, ForeignKeyColumn, FirstSaveLogonNameColumn, FirstSaveTimeColumn,
-            LastSaveLogonNameColumn, LastSaveTimeColumn,
-        ];
-        var baseColumns = string.Join(", ", contractColumns.Select(column => QuoteColumn(baseTable.Column(column))));
-        await using var transaction = await connection.BeginTransactionAsync(ct);
-        var uniqueKey = await connection.QuerySingleAsync<int>(new CommandDefinition(
-            $"INSERT INTO {QuoteTable(baseTable.Name)} ({baseColumns}) " +
-            $"OUTPUT INSERTED.{QuoteColumn(baseTable.Column(UniqueKeyColumn))} " +
-            "VALUES (@id, @status, @parent, @firstLogon, @firstTime, @lastLogon, @lastTime)",
-            new
-            {
-                id,
-                status = (short)1,
-                parent = (string?)null,
-                firstLogon = firstSave.LogonName,
-                firstTime = firstSave.Time,
-                lastLogon = lastSave.LogonName,
-                lastTime = lastSave.Time,
-            }, transaction, cancellationToken: ct));
-        var affected = await connection.ExecuteAsync(new CommandDefinition(
-            $"INSERT INTO {QuoteTable(firstPage.Name)} ({QuoteColumn(firstPage.Column(GlobalRecordIdColumn))}, " +
-            $"{QuoteColumn(markerField.Column)}) VALUES (@id, @marker)",
-            new { id, marker }, transaction, cancellationToken: ct));
-        Assert.True(affected == 1, "The repair setup must insert exactly one first-page row.");
-        await transaction.CommitAsync(ct);
-        return new OwnedRecord(id, uniqueKey, beforeInsert, markerField with { Initial = marker, Updated = marker + UpdateSuffix });
-    }
+        (string LogonName, DateTime Time) firstSave, (string LogonName, DateTime Time) lastSave, CancellationToken ct) =>
+        TestDatabase.GuardAsync(connection, "insert the repair record", async () =>
+        {
+            var beforeInsert = await ReadIdentityAsync(connection, tables, ct);
+            var id = Guid.NewGuid().ToString("D");
+            var baseTable = tables.Base;
+            string[] contractColumns =
+            [
+                GlobalRecordIdColumn, RecStatusColumn, ForeignKeyColumn, FirstSaveLogonNameColumn, FirstSaveTimeColumn,
+                LastSaveLogonNameColumn, LastSaveTimeColumn,
+            ];
+            var baseColumns = string.Join(", ", contractColumns.Select(column => QuoteColumn(baseTable.Column(column))));
+            await using var transaction = await connection.BeginTransactionAsync(ct);
+            var uniqueKey = await connection.QuerySingleAsync<int>(new CommandDefinition(
+                $"INSERT INTO {QuoteTable(baseTable.Name)} ({baseColumns}) " +
+                $"OUTPUT INSERTED.{QuoteColumn(baseTable.Column(UniqueKeyColumn))} " +
+                "VALUES (@id, @status, @parent, @firstLogon, @firstTime, @lastLogon, @lastTime)",
+                new
+                {
+                    id,
+                    status = (short)1,
+                    parent = (string?)null,
+                    firstLogon = firstSave.LogonName,
+                    firstTime = firstSave.Time,
+                    lastLogon = lastSave.LogonName,
+                    lastTime = lastSave.Time,
+                }, transaction, cancellationToken: ct));
+            var affected = await connection.ExecuteAsync(new CommandDefinition(
+                $"INSERT INTO {QuoteTable(firstPage.Name)} ({QuoteColumn(firstPage.Column(GlobalRecordIdColumn))}, " +
+                $"{QuoteColumn(markerField.Column)}) VALUES (@id, @marker)",
+                new { id, marker }, transaction, cancellationToken: ct));
+            Assert.True(affected == 1, "The repair setup must insert exactly one first-page row.");
+            await transaction.CommitAsync(ct);
+            return new OwnedRecord(id, uniqueKey, beforeInsert, markerField with { Initial = marker, Updated = marker + UpdateSuffix });
+        }, ct);
 
     // The stored-data contract's logon stamp: the Windows identity on Windows, as legacy writes it, and the process
     // user name on every other platform.
@@ -883,96 +887,102 @@ public sealed class StoredDataContractTests
 
     // The base table is metaViews.Name and each page table metaViews.Name + PageId, in Position, then PageId, order,
     // each at its catalog spelling, with its columns in column_id order.
-    private static async Task<FormTables> ReadFormTablesAsync(SqlConnection connection, string form, CancellationToken ct)
-    {
-        // Names are compared here, not in SQL, so the database collation cannot decide a match.
-        var views = await connection.QueryAsync<(int ViewId, string Name)>(new CommandDefinition(
-            "SELECT [ViewId], [Name] FROM [dbo].[metaViews]", cancellationToken: ct));
-        var view = Assert.Single(views, row => string.Equals(row.Name, form, StringComparison.Ordinal));
-
-        var pages = await connection.QueryAsync<(int PageId, int Position)>(new CommandDefinition(
-            "SELECT [PageId], [Position] FROM [dbo].[metaPages] WHERE [ViewId] = @viewId ORDER BY [Position], [PageId]",
-            new { viewId = view.ViewId },
-            cancellationToken: ct));
-
-        var catalog = (await connection.QueryAsync<string>(new CommandDefinition(
-            "SELECT [name] FROM sys.tables WHERE [schema_id] = SCHEMA_ID(N'dbo')", cancellationToken: ct))).ToArray();
-
-        var baseTable = await ReadTableAsync(connection, CatalogSpelling(catalog, view.Name), pageId: null, ct);
-        var pageTables = new List<TableInfo>();
-        foreach (var page in pages)
+    private static Task<FormTables> ReadFormTablesAsync(SqlConnection connection, string form, CancellationToken ct) =>
+        TestDatabase.GuardAsync(connection, "read form table metadata", async () =>
         {
-            var name = CatalogSpelling(catalog, view.Name + page.PageId.ToString(CultureInfo.InvariantCulture));
-            pageTables.Add(await ReadTableAsync(connection, name, page.PageId, ct));
-        }
+            // Names are compared here, not in SQL, so the database collation cannot decide a match.
+            var views = await connection.QueryAsync<(int ViewId, string Name)>(new CommandDefinition(
+                "SELECT [ViewId], [Name] FROM [dbo].[metaViews]", cancellationToken: ct));
+            var view = Assert.Single(views, row => string.Equals(row.Name, form, StringComparison.Ordinal));
 
-        Assert.True(pageTables.Count > 0, $"{form} has no page table");
-        return new FormTables(view.ViewId, baseTable, pageTables);
-    }
+            var pages = await connection.QueryAsync<(int PageId, int Position)>(new CommandDefinition(
+                "SELECT [PageId], [Position] FROM [dbo].[metaPages] WHERE [ViewId] = @viewId ORDER BY [Position], [PageId]",
+                new { viewId = view.ViewId },
+                cancellationToken: ct));
+
+            var catalog = (await connection.QueryAsync<string>(new CommandDefinition(
+                "SELECT [name] FROM sys.tables WHERE [schema_id] = SCHEMA_ID(N'dbo')", cancellationToken: ct))).ToArray();
+
+            var baseTable = await ReadTableAsync(connection, CatalogSpelling(catalog, view.Name), pageId: null, ct);
+            var pageTables = new List<TableInfo>();
+            foreach (var page in pages)
+            {
+                var name = CatalogSpelling(catalog, view.Name + page.PageId.ToString(CultureInfo.InvariantCulture));
+                pageTables.Add(await ReadTableAsync(connection, name, page.PageId, ct));
+            }
+
+            Assert.True(pageTables.Count > 0, $"{form} has no page table");
+            return new FormTables(view.ViewId, baseTable, pageTables);
+        }, ct);
 
     // An exact match wins; otherwise exactly one table may match ignoring case.
     private static string CatalogSpelling(IReadOnlyList<string> catalog, string name) =>
         catalog.FirstOrDefault(table => string.Equals(table, name, StringComparison.Ordinal))
         ?? Assert.Single(catalog, table => string.Equals(table, name, StringComparison.OrdinalIgnoreCase));
 
-    private static async Task<TableInfo> ReadTableAsync(
-        SqlConnection connection, string name, int? pageId, CancellationToken ct)
-    {
-        var columns = (await connection.QueryAsync<string>(new CommandDefinition(
-            "SELECT [name] FROM sys.columns WHERE [object_id] = OBJECT_ID(@qualifiedName) ORDER BY [column_id]",
-            new { qualifiedName = QuoteTable(name) },
-            cancellationToken: ct))).ToArray();
-        Assert.True(columns.Length > 0, $"sys.columns lists no column of {name}");
-        return new TableInfo(name, pageId, columns);
-    }
-
-    private static async Task<List<T>> ReadSeedRowsAsync<T>(
-        SqlConnection connection, TableInfo table, string[] ids, CancellationToken ct, params string[] columns)
-    {
-        var select = string.Join(", ", columns.Select(column => QuoteColumn(table.Column(column))));
-        var sql = $"SELECT {select} FROM {QuoteTable(table.Name)} WHERE {QuoteColumn(table.Column(GlobalRecordIdColumn))} IN @ids";
-        var result = new List<T>();
-        // Dapper expands @ids into parameters; batch below SQL Server's parameter limit.
-        foreach (var batch in ids.Chunk(500))
+    private static Task<TableInfo> ReadTableAsync(
+        SqlConnection connection, string name, int? pageId, CancellationToken ct) =>
+        TestDatabase.GuardAsync(connection, "read table columns", async () =>
         {
-            result.AddRange(await connection.QueryAsync<T>(new CommandDefinition(sql, new { ids = batch }, cancellationToken: ct)));
-        }
+            var columns = (await connection.QueryAsync<string>(new CommandDefinition(
+                "SELECT [name] FROM sys.columns WHERE [object_id] = OBJECT_ID(@qualifiedName) ORDER BY [column_id]",
+                new { qualifiedName = QuoteTable(name) },
+                cancellationToken: ct))).ToArray();
+            Assert.True(columns.Length > 0, $"sys.columns lists no column of {name}");
+            return new TableInfo(name, pageId, columns);
+        }, ct);
 
-        return result;
-    }
-
-    private static async Task<FormIdentity> ReadIdentityAsync(SqlConnection connection, FormTables tables, CancellationToken ct)
-    {
-        var baseRows = (await connection.QueryAsync<(string Id, int UniqueKey)>(new CommandDefinition(
-            $"{BaseIdentityQuery(tables.Base)} ORDER BY {QuoteColumn(tables.Base.Column(UniqueKeyColumn))}",
-            cancellationToken: ct))).ToArray();
-        var pageIds = new Dictionary<string, string[]>(StringComparer.Ordinal);
-        foreach (var page in tables.Pages)
+    private static Task<List<T>> ReadSeedRowsAsync<T>(
+        SqlConnection connection, TableInfo table, string[] ids, CancellationToken ct, params string[] columns) =>
+        TestDatabase.GuardAsync(connection, "read seeded rows", async () =>
         {
-            pageIds.Add(page.Name, await ReadPageIdsAsync(connection, page, ct));
-        }
+            var select = string.Join(", ", columns.Select(column => QuoteColumn(table.Column(column))));
+            var sql = $"SELECT {select} FROM {QuoteTable(table.Name)} WHERE {QuoteColumn(table.Column(GlobalRecordIdColumn))} IN @ids";
+            var result = new List<T>();
+            // Dapper expands @ids into parameters; batch below SQL Server's parameter limit.
+            foreach (var batch in ids.Chunk(500))
+            {
+                result.AddRange(await connection.QueryAsync<T>(new CommandDefinition(sql, new { ids = batch }, cancellationToken: ct)));
+            }
 
-        return new FormIdentity(baseRows, pageIds);
-    }
+            return result;
+        }, ct);
+
+    private static Task<FormIdentity> ReadIdentityAsync(SqlConnection connection, FormTables tables, CancellationToken ct) =>
+        TestDatabase.GuardAsync(connection, "read record identities", async () =>
+        {
+            var baseRows = (await connection.QueryAsync<(string Id, int UniqueKey)>(new CommandDefinition(
+                $"{BaseIdentityQuery(tables.Base)} ORDER BY {QuoteColumn(tables.Base.Column(UniqueKeyColumn))}",
+                cancellationToken: ct))).ToArray();
+            var pageIds = new Dictionary<string, string[]>(StringComparer.Ordinal);
+            foreach (var page in tables.Pages)
+            {
+                pageIds.Add(page.Name, await ReadPageIdsAsync(connection, page, ct));
+            }
+
+            return new FormIdentity(baseRows, pageIds);
+        }, ct);
 
     private static string BaseIdentityQuery(TableInfo table) =>
         $"SELECT {QuoteColumn(table.Column(GlobalRecordIdColumn))}, {QuoteColumn(table.Column(UniqueKeyColumn))} " +
         $"FROM {QuoteTable(table.Name)}";
 
-    private static async Task<string[]> ReadPageIdsAsync(SqlConnection connection, TableInfo page, CancellationToken ct) =>
-        (await connection.QueryAsync<string>(new CommandDefinition(
-            $"SELECT {QuoteColumn(page.Column(GlobalRecordIdColumn))} FROM {QuoteTable(page.Name)}",
-            cancellationToken: ct))).Order(StringComparer.Ordinal).ToArray();
+    private static Task<string[]> ReadPageIdsAsync(SqlConnection connection, TableInfo page, CancellationToken ct) =>
+        TestDatabase.GuardAsync(connection, "read page record identifiers", async () =>
+            (await connection.QueryAsync<string>(new CommandDefinition(
+                $"SELECT {QuoteColumn(page.Column(GlobalRecordIdColumn))} FROM {QuoteTable(page.Name)}",
+                cancellationToken: ct))).Order(StringComparer.Ordinal).ToArray(), ct);
 
-    private static async Task<OwnedRecord> ProveCreatedRecordAsync(
+    private static Task<OwnedRecord> ProveCreatedRecordAsync(
         SqlConnection connection, FormTables tables, FormIdentity beforePost, string id, int uniqueKey,
-        IReadOnlyList<SuppliedValue> supplied, string marker, CancellationToken ct)
-    {
-        var markerField = supplied.Single(value => string.Equals(value.Field, MarkerField, StringComparison.OrdinalIgnoreCase));
-        var owned = new OwnedRecord(id, uniqueKey, beforePost, markerField);
-        await AssertOwnsRecordAsync(connection, tables, owned, marker, ct);
-        return owned;
-    }
+        IReadOnlyList<SuppliedValue> supplied, string marker, CancellationToken ct) =>
+        TestDatabase.GuardAsync(connection, "verify the created record", async () =>
+        {
+            var markerField = supplied.Single(value => string.Equals(value.Field, MarkerField, StringComparison.OrdinalIgnoreCase));
+            var owned = new OwnedRecord(id, uniqueKey, beforePost, markerField);
+            await AssertOwnsRecordAsync(connection, tables, owned, marker, ct);
+            return owned;
+        }, ct);
 
     // The snapshots retain duplicate rows: only one occurrence of the owned identity may have been added.
     private static bool HasOnlyOwnedRowAdded<T>(IReadOnlyList<T> before, IReadOnlyList<T> after, T owned)
@@ -982,23 +992,24 @@ public sealed class StoredDataContractTests
             before.SequenceEqual(after.Where(row => !comparer.Equals(row, owned)));
     }
 
-    private static async Task AssertOwnsRecordAsync(
+    private static Task AssertOwnsRecordAsync(
         SqlConnection connection, FormTables tables, OwnedRecord owned, string expectedMarker, CancellationToken ct,
-        string? intentionallyMissingPage = null)
-    {
-        var identity = await ReadIdentityAsync(connection, tables, ct);
-        var id = owned.Id;
-        // Also check the SQL match used by writes, which follows the column collation.
-        var baseRows = (await connection.QueryAsync<(string Id, int UniqueKey)>(new CommandDefinition(
-            $"{BaseIdentityQuery(tables.Base)} WHERE {QuoteColumn(tables.Base.Column(GlobalRecordIdColumn))} = @id",
-            new { id }, cancellationToken: ct))).ToArray();
-        var page = tables.Pages.Single(table => table.Name == owned.MarkerField.Table);
-        var markers = (await connection.QueryAsync<string?>(new CommandDefinition(
-            $"SELECT {QuoteColumn(owned.MarkerField.Column)} FROM {QuoteTable(page.Name)} " +
-            $"WHERE {QuoteColumn(page.Column(GlobalRecordIdColumn))} = @id",
-            new { id }, cancellationToken: ct))).ToArray();
-        AssertOwnedIdentity(owned, identity, baseRows, markers, expectedMarker, intentionallyMissingPage);
-    }
+        string? intentionallyMissingPage = null) =>
+        TestDatabase.GuardAsync(connection, "verify record ownership", async () =>
+        {
+            var identity = await ReadIdentityAsync(connection, tables, ct);
+            var id = owned.Id;
+            // Also check the SQL match used by writes, which follows the column collation.
+            var baseRows = (await connection.QueryAsync<(string Id, int UniqueKey)>(new CommandDefinition(
+                $"{BaseIdentityQuery(tables.Base)} WHERE {QuoteColumn(tables.Base.Column(GlobalRecordIdColumn))} = @id",
+                new { id }, cancellationToken: ct))).ToArray();
+            var page = tables.Pages.Single(table => table.Name == owned.MarkerField.Table);
+            var markers = (await connection.QueryAsync<string?>(new CommandDefinition(
+                $"SELECT {QuoteColumn(owned.MarkerField.Column)} FROM {QuoteTable(page.Name)} " +
+                $"WHERE {QuoteColumn(page.Column(GlobalRecordIdColumn))} = @id",
+                new { id }, cancellationToken: ct))).ToArray();
+            AssertOwnedIdentity(owned, identity, baseRows, markers, expectedMarker, intentionallyMissingPage);
+        }, ct);
 
     private static void AssertOwnedIdentity(
         OwnedRecord owned, FormIdentity identity, IReadOnlyList<(string Id, int UniqueKey)> baseRows,
@@ -1020,64 +1031,67 @@ public sealed class StoredDataContractTests
     }
 
     // Snapshot the sentinel setup itself so only the API call is responsible for differences after this point.
-    private static async Task<FormRows> SetLastSaveSentinelAsync(
+    private static Task<FormRows> SetLastSaveSentinelAsync(
         SqlConnection connection, FormTables tables, OwnedRecord owned, string expectedMarker, FormRows before,
-        (string LogonName, DateTime Time) sentinel, CancellationToken ct)
-    {
-        var nameColumn = tables.Base.Column(LastSaveLogonNameColumn);
-        var timeColumn = tables.Base.Column(LastSaveTimeColumn);
-        await AssertOwnsRecordAsync(connection, tables, owned, expectedMarker, ct);
-        var affected = await connection.ExecuteAsync(new CommandDefinition(
-            $"UPDATE {QuoteTable(tables.Base.Name)} SET {QuoteColumn(nameColumn)} = @name, {QuoteColumn(timeColumn)} = @time " +
-            $"WHERE {QuoteColumn(tables.Base.Column(GlobalRecordIdColumn))} = @id " +
-            $"AND {QuoteColumn(tables.Base.Column(UniqueKeyColumn))} = @uniqueKey",
-            new { name = sentinel.LogonName, time = sentinel.Time, id = owned.Id, uniqueKey = owned.UniqueKey },
-            cancellationToken: ct));
-        Assert.True(affected == 1, "The sentinel update must affect exactly one owned base row.");
-
-        var snapshot = await ReadRowsAsync(connection, tables, owned.Id, ct);
-        Assert.True(Equals(sentinel.LogonName, snapshot.Base[nameColumn]), "The sentinel logon name was not stored.");
-        Assert.True(Equals(sentinel.Time, snapshot.Base[timeColumn]), "The sentinel time was not stored.");
-        AssertUnchangedExcept(before.Base, snapshot.Base, nameColumn, timeColumn);
-        foreach (var page in tables.Pages)
+        (string LogonName, DateTime Time) sentinel, CancellationToken ct) =>
+        TestDatabase.GuardAsync(connection, "update the last-save sentinel", async () =>
         {
-            AssertUnchangedExcept(before.Pages[page.Name], snapshot.Pages[page.Name]);
-        }
+            var nameColumn = tables.Base.Column(LastSaveLogonNameColumn);
+            var timeColumn = tables.Base.Column(LastSaveTimeColumn);
+            await AssertOwnsRecordAsync(connection, tables, owned, expectedMarker, ct);
+            var affected = await connection.ExecuteAsync(new CommandDefinition(
+                $"UPDATE {QuoteTable(tables.Base.Name)} SET {QuoteColumn(nameColumn)} = @name, {QuoteColumn(timeColumn)} = @time " +
+                $"WHERE {QuoteColumn(tables.Base.Column(GlobalRecordIdColumn))} = @id " +
+                $"AND {QuoteColumn(tables.Base.Column(UniqueKeyColumn))} = @uniqueKey",
+                new { name = sentinel.LogonName, time = sentinel.Time, id = owned.Id, uniqueKey = owned.UniqueKey },
+                cancellationToken: ct));
+            Assert.True(affected == 1, "The sentinel update must affect exactly one owned base row.");
 
-        return snapshot;
-    }
+            var snapshot = await ReadRowsAsync(connection, tables, owned.Id, ct);
+            Assert.True(Equals(sentinel.LogonName, snapshot.Base[nameColumn]), "The sentinel logon name was not stored.");
+            Assert.True(Equals(sentinel.Time, snapshot.Base[timeColumn]), "The sentinel time was not stored.");
+            AssertUnchangedExcept(before.Base, snapshot.Base, nameColumn, timeColumn);
+            foreach (var page in tables.Pages)
+            {
+                AssertUnchangedExcept(before.Pages[page.Name], snapshot.Pages[page.Name]);
+            }
 
-    private static async Task<FormRows> ReadRowsAsync(
-        SqlConnection connection, FormTables tables, string id, CancellationToken ct)
-    {
-        var baseRow = await ReadRowAsync(connection, tables.Base, id, ct);
-        var pageRows = new Dictionary<string, IReadOnlyDictionary<string, object?>>(StringComparer.Ordinal);
-        foreach (var page in tables.Pages)
+            return snapshot;
+        }, ct);
+
+    private static Task<FormRows> ReadRowsAsync(
+        SqlConnection connection, FormTables tables, string id, CancellationToken ct) =>
+        TestDatabase.GuardAsync(connection, "read the base and page rows", async () =>
         {
-            pageRows.Add(page.Name, await ReadRowAsync(connection, page, id, ct));
-        }
+            var baseRow = await ReadRowAsync(connection, tables.Base, id, ct);
+            var pageRows = new Dictionary<string, IReadOnlyDictionary<string, object?>>(StringComparer.Ordinal);
+            foreach (var page in tables.Pages)
+            {
+                pageRows.Add(page.Name, await ReadRowAsync(connection, page, id, ct));
+            }
 
-        return new FormRows(baseRow, pageRows);
-    }
+            return new FormRows(baseRow, pageRows);
+        }, ct);
 
     // Every column of the table, read as SqlClient types it (nvarchar and ntext: string, float: double, bit: bool,
     // datetime: DateTime), with NULL as null; the table must hold exactly one row with the id.
-    private static async Task<IReadOnlyDictionary<string, object?>> ReadRowAsync(
-        SqlConnection connection, TableInfo table, string id, CancellationToken ct)
-    {
-        var sql = $"SELECT {string.Join(", ", table.Columns.Select(QuoteColumn))} FROM {QuoteTable(table.Name)} " +
-            $"WHERE {QuoteColumn(table.Column(GlobalRecordIdColumn))} = @id";
-        var rows = (await connection.QueryAsync(new CommandDefinition(sql, new { id }, cancellationToken: ct))).ToArray();
-        Assert.True(rows.Length == 1, "The snapshot must contain exactly one row for the record id.");
-
-        var row = new Dictionary<string, object?>(StringComparer.Ordinal);
-        foreach (var (column, value) in (IDictionary<string, object>)rows[0])
+    private static Task<IReadOnlyDictionary<string, object?>> ReadRowAsync(
+        SqlConnection connection, TableInfo table, string id, CancellationToken ct) =>
+        TestDatabase.GuardAsync<IReadOnlyDictionary<string, object?>>(connection, "read a stored row", async () =>
         {
-            row.Add(column, value is DBNull ? null : value);
-        }
+            var sql = $"SELECT {string.Join(", ", table.Columns.Select(QuoteColumn))} FROM {QuoteTable(table.Name)} " +
+                $"WHERE {QuoteColumn(table.Column(GlobalRecordIdColumn))} = @id";
+            var rows = (await connection.QueryAsync(new CommandDefinition(sql, new { id }, cancellationToken: ct))).ToArray();
+            Assert.True(rows.Length == 1, "The snapshot must contain exactly one row for the record id.");
 
-        return row;
-    }
+            var row = new Dictionary<string, object?>(StringComparer.Ordinal);
+            foreach (var (column, value) in (IDictionary<string, object>)rows[0])
+            {
+                row.Add(column, value is DBNull ? null : value);
+            }
+
+            return row;
+        }, ct);
 
     /// <summary>
     /// Chooses values from writable fields on each page. It requires the marker in <see cref="MarkerField"/> and uses

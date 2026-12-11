@@ -3,8 +3,15 @@ using System.Net;
 using System.Net.Sockets;
 using System.Text.RegularExpressions;
 using Microsoft.Data.SqlClient;
+using Xunit.Sdk;
 
 namespace EpiInfo.Api.Tests.Infrastructure;
+
+/// <summary>Replaces a provider failure at the direct-SQL boundary with a report-safe message.</summary>
+public sealed class DirectSqlException : Exception
+{
+    internal DirectSqlException(string message) : base(message) { }
+}
 
 /// <summary>
 /// The connection rule shared by every test that reaches SQL Server, and mirrored by
@@ -13,8 +20,9 @@ namespace EpiInfo.Api.Tests.Infrastructure;
 /// form from <c>SQL_HOST</c> (default <see cref="DefaultSqlHost"/>) and <c>MSSQL_SA_PASSWORD</c>.
 /// </summary>
 /// <remarks>
-/// No other file in this project builds a connection string. Messages use <see cref="HostLabel"/> instead of
-/// quoting raw host settings, secrets or connection strings.
+/// No other file in this project builds a connection string. The direct-SQL boundary reports failures using a
+/// fixed operation, a <see cref="HostLabel"/>, and the exception type and SQL error number, never provider text
+/// or an inner exception. Assertions, cancellation, and already-sanitized failures pass through unchanged.
 /// </remarks>
 public sealed class TestDatabase
 {
@@ -122,21 +130,167 @@ public sealed class TestDatabase
 
     /// <summary>
     /// Opens a new connection over <see cref="ConnectionString"/> for direct-SQL assertions. The caller owns and
-    /// disposes the returned connection; a connection that fails to open is disposed before the exception propagates.
+    /// disposes the returned connection. On failure the connection is disposed before the boundary reports the
+    /// failure as <see cref="DirectSqlException"/> or propagates cancellation.
     /// </summary>
     public async Task<SqlConnection> OpenAsync(CancellationToken ct = default)
     {
-        var connection = new SqlConnection(ConnectionString);
+        return await ExecuteGuardedAsync(DataSource, "open a connection", async () =>
+        {
+            var connection = new SqlConnection(ConnectionString);
+            try
+            {
+                await connection.OpenAsync(ct);
+                return connection;
+            }
+            catch
+            {
+                await connection.DisposeAsync();
+                throw;
+            }
+        }, ct);
+    }
+
+    /// <summary>Runs direct SQL on a new connection and disposes it when the work finishes.</summary>
+    /// <remarks>
+    /// <paramref name="operation"/> is fixed text describing the step, never a value, identifier, ID, or marker.
+    /// Deliberately thrown exceptions are reported by type only, unless they are assertions, cancellation, or
+    /// already-sanitized failures, which pass through unchanged.
+    /// </remarks>
+    public Task<T> RunAsync<T>(string operation, Func<SqlConnection, Task<T>> work, CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(operation);
+        ArgumentNullException.ThrowIfNull(work);
+        return ExecuteGuardedAsync(DataSource, operation, async () =>
+        {
+            await using var connection = await OpenAsync(ct);
+            return await work(connection);
+        }, ct);
+    }
+
+    /// <inheritdoc cref="RunAsync{T}(string, Func{SqlConnection, Task{T}}, CancellationToken)"/>
+    public Task RunAsync(string operation, Func<SqlConnection, Task> work, CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(operation);
+        ArgumentNullException.ThrowIfNull(work);
+        return ExecuteGuardedAsync(DataSource, operation, async () =>
+        {
+            await using var connection = await OpenAsync(ct);
+            await work(connection);
+        }, ct);
+    }
+
+    /// <summary>Runs direct SQL on a caller-owned connection without disposing it.</summary>
+    /// <remarks>
+    /// <paramref name="operation"/> is fixed text describing the step, never a value, identifier, ID, or marker.
+    /// Deliberately thrown exceptions are reported by type only, unless they are assertions, cancellation, or
+    /// already-sanitized failures, which pass through unchanged.
+    /// </remarks>
+    public static Task<T> GuardAsync<T>(SqlConnection connection, string operation, Func<Task<T>> work, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(connection);
+        ArgumentException.ThrowIfNullOrWhiteSpace(operation);
+        ArgumentNullException.ThrowIfNull(work);
+        return ExecuteGuardedAsync(connection.DataSource, operation, work, ct);
+    }
+
+    /// <inheritdoc cref="GuardAsync{T}(SqlConnection, string, Func{Task{T}}, CancellationToken)"/>
+    public static Task GuardAsync(SqlConnection connection, string operation, Func<Task> work, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(connection);
+        ArgumentException.ThrowIfNullOrWhiteSpace(operation);
+        ArgumentNullException.ThrowIfNull(work);
+        return ExecuteGuardedAsync(connection.DataSource, operation, work, ct);
+    }
+
+    /// <inheritdoc cref="GuardAsync{T}(SqlConnection, string, Func{Task{T}}, CancellationToken)"/>
+    public static T Guard<T>(SqlConnection connection, string operation, Func<T> work)
+    {
+        ArgumentNullException.ThrowIfNull(connection);
+        ArgumentException.ThrowIfNullOrWhiteSpace(operation);
+        ArgumentNullException.ThrowIfNull(work);
+        var dataSource = connection.DataSource;
         try
         {
-            await connection.OpenAsync(ct);
-            return connection;
+            return work();
         }
-        catch
+        catch (Exception e)
         {
-            await connection.DisposeAsync();
+            if (ReportSafeFailure(e, dataSource, operation, CancellationToken.None) is { } failure)
+            {
+                throw failure;
+            }
+
             throw;
         }
+    }
+
+    private static async Task<T> ExecuteGuardedAsync<T>(string dataSource, string operation, Func<Task<T>> work, CancellationToken ct)
+    {
+        try
+        {
+            return await work();
+        }
+        catch (Exception e)
+        {
+            if (ReportSafeFailure(e, dataSource, operation, ct) is { } failure)
+            {
+                throw failure;
+            }
+
+            throw;
+        }
+    }
+
+    private static async Task ExecuteGuardedAsync(string dataSource, string operation, Func<Task> work, CancellationToken ct)
+    {
+        try
+        {
+            await work();
+        }
+        catch (Exception e)
+        {
+            if (ReportSafeFailure(e, dataSource, operation, ct) is { } failure)
+            {
+                throw failure;
+            }
+
+            throw;
+        }
+    }
+
+    private static Exception? ReportSafeFailure(Exception e, string dataSource, string operation, CancellationToken ct)
+    {
+        if (e is XunitException or OperationCanceledException or DirectSqlException)
+        {
+            return null;
+        }
+
+        return ct.IsCancellationRequested
+            ? new OperationCanceledException($"Direct SQL canceled while attempting to {operation}", ct)
+            : new DirectSqlException($"Direct SQL could not {operation} (SQL_HOST={HostLabel(dataSource)}; {DescribeFailure(e)})");
+    }
+
+    // SqlClient messages can quote object names or values; report only the type and the SQL Server error number.
+    internal static string DescribeFailure(Exception e) =>
+        e is SqlException sql ? $"{nameof(SqlException)} {sql.Number}" : e.GetType().Name;
+
+    internal static TestDatabase ClosedPort(string marker) => new(ClosedPortConnectionString(marker), ClosedPortDataSource);
+
+    /// <summary>
+    /// Uses a fresh, unique login name supplied by the caller so SQL Server rejects it with 18456 without trying
+    /// the configured principal's credentials, regardless of the original authentication mode.
+    /// </summary>
+    internal TestDatabase WithUnknownLogin(string marker)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(marker);
+        var builder = new SqlConnectionStringBuilder(ConnectionString);
+        builder.IntegratedSecurity = false;
+        builder.Authentication = SqlAuthenticationMethod.SqlPassword;
+        builder.UserID = marker;
+        builder.Password = marker;
+        builder.Pooling = false;
+        return new TestDatabase(builder.ConnectionString, builder.DataSource);
     }
 
     /// <summary>

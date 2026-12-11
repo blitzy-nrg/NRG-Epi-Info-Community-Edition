@@ -26,7 +26,7 @@ namespace EpiInfo.Api.Services;
 public sealed class FormService
 {
     /// <summary>The <see cref="Diagnostic.Command"/> of the warning that replaces a failed analysis.</summary>
-    public const string AnalysisFailedCommand = "CHECKCODE";
+    public const string AnalysisFailedCommand = CheckCodeLimits.Command;
 
     /// <summary>The <see cref="Diagnostic.Message"/> of the warning that replaces a failed analysis.</summary>
     public const string AnalysisFailedMessage = "Check code could not be analysed.";

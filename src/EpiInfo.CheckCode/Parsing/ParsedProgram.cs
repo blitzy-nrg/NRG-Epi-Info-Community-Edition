@@ -56,7 +56,7 @@ public sealed record BlockLocation(string Field, string Event, int Line)
 /// Every parse warning (statement, <c>IF</c>, section, field-block and program level, unsupported blocks included)
 /// plus one <see cref="EpiInfo.Domain.Contracts.DiagnosticSeverity.Info"/> per <c>GEOCODE</c> statement of the
 /// program, including in skipped constructs. Findings are ordered by line ascending with ties in the order they
-/// were raised. This is exactly what <c>Analyze</c> returns.
+/// were raised. This is exactly what <c>Analyze</c> returns for a program within the interpreter's limits.
 /// </param>
 public sealed record ParsedProgram(
     IReadOnlyList<FieldBlock> FieldBlocks,

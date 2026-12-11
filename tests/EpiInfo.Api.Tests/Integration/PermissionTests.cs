@@ -124,9 +124,11 @@ public sealed class PermissionTests(IntegrationFixture fixture, ITestOutputHelpe
         var expectedTables = tables.All.ToArray();
 
         var runner = new SqlCommandRunner(connection, transaction: null, new DataStoreOptions(), ct);
-        var loaded = await MetadataReader.LoadStructureAsync(runner, viewId);
+        var loaded = await TestDatabase.GuardAsync(connection, "load the form structure", () =>
+            MetadataReader.LoadStructureAsync(runner, viewId), ct);
         var statement = Assert.Single(PermissionReader.BuildStatements(loaded.Schema));
-        var results = await runner.QueryAsync<PermissionReader.PermissionRow>(statement.Sql, statement.Parameters);
+        var results = await TestDatabase.GuardAsync(connection, "read permission rows", () =>
+            runner.QueryAsync<PermissionReader.PermissionRow>(statement.Sql, statement.Parameters), ct);
         var rows = results.OrderBy(row => row.Ordinal).ToArray();
 
         Assert.Equal(Enumerable.Range(0, expectedTables.Length), rows.Select(row => row.Ordinal));
@@ -152,7 +154,8 @@ public sealed class PermissionTests(IntegrationFixture fixture, ITestOutputHelpe
                 probeParameters.Add(entry.Name, entry.Name == name ? null : entry.Value, entry.DbType, entry.Size);
             }
 
-            var probed = await runner.QueryAsync<PermissionReader.PermissionRow>(statement.Sql, probeParameters);
+            var probed = await TestDatabase.GuardAsync(connection, "probe a permission binding", () =>
+                runner.QueryAsync<PermissionReader.PermissionRow>(statement.Sql, probeParameters), ct);
             var expected = rows.Select(result => result.Ordinal == row.Ordinal
                 ? result with { CanInsert = null, CanUpdate = null }
                 : result);
@@ -179,21 +182,24 @@ public sealed class PermissionTests(IntegrationFixture fixture, ITestOutputHelpe
         var viewId = _fixture.ViewIds[WrittenForm];
 
         await using var connection = await _fixture.Database.OpenAsync(ct);
-        Assert.Null(await connection.ExecuteScalarAsync<int?>(new CommandDefinition(
-            "SELECT OBJECT_ID(@object)", new { @object = QuoteTable(MissingPageTable) }, cancellationToken: ct)));
+        Assert.Null(await TestDatabase.GuardAsync(connection, "check for the missing table", () =>
+            connection.ExecuteScalarAsync<int?>(new CommandDefinition(
+                "SELECT OBJECT_ID(@object)", new { @object = QuoteTable(MissingPageTable) }, cancellationToken: ct)), ct));
 
         var runner = new SqlCommandRunner(connection, transaction: null, new DataStoreOptions(), ct);
-        var catalog = await PhysicalSchema.ReadCatalogAsync(runner);
+        var catalog = await TestDatabase.GuardAsync(connection, "read the physical catalog", () =>
+            PhysicalSchema.ReadCatalogAsync(runner), ct);
         var raw = new RawFormMetadata(new RawView(viewId, WrittenForm), [new RawPage(MissingPageId, "Missing page", 0)], []);
-        var otherFormRows = await connection.QueryAsync<(int ViewId, string Name, int? PageId)>(new CommandDefinition(
-            """
-            SELECT v.[ViewId], v.[Name], p.[PageId]
-            FROM [dbo].[metaViews] AS v
-            LEFT JOIN [dbo].[metaPages] AS p ON p.[ViewId] = v.[ViewId]
-            WHERE v.[ViewId] <> @viewId
-            """,
-            new { viewId },
-            cancellationToken: ct));
+        var otherFormRows = await TestDatabase.GuardAsync(connection, "read the other forms and pages", () =>
+            connection.QueryAsync<(int ViewId, string Name, int? PageId)>(new CommandDefinition(
+                """
+                SELECT v.[ViewId], v.[Name], p.[PageId]
+                FROM [dbo].[metaViews] AS v
+                LEFT JOIN [dbo].[metaPages] AS p ON p.[ViewId] = v.[ViewId]
+                WHERE v.[ViewId] <> @viewId
+                """,
+                new { viewId },
+                cancellationToken: ct)), ct);
         var otherForms = otherFormRows.GroupBy(row => (row.ViewId, row.Name))
             .Select(group => new FormTableNames(
                 group.Key.ViewId,
@@ -206,7 +212,8 @@ public sealed class PermissionTests(IntegrationFixture fixture, ITestOutputHelpe
             otherForms);
         var schema = FormSchema.Create(FormDefinitionBuilder.Build(resolution.Raw).Definition, resolution);
         var statement = Assert.Single(PermissionReader.BuildStatements(schema));
-        var rows = await runner.QueryAsync<PermissionReader.PermissionRow>(statement.Sql, statement.Parameters);
+        var rows = await TestDatabase.GuardAsync(connection, "read missing-page permission rows", () =>
+            runner.QueryAsync<PermissionReader.PermissionRow>(statement.Sql, statement.Parameters), ct);
 
         Assert.Equal(resolvePage ? 2 : 1, statement.TableCount);
         Assert.Equal(!resolvePage, statement.ChecksCatalog);
@@ -235,9 +242,10 @@ public sealed class PermissionTests(IntegrationFixture fixture, ITestOutputHelpe
         {
             Assert.Null(pageCheck.CanInsert);
             Assert.Null(pageCheck.CanUpdate);
-            var (isSysadmin, principalId) = await connection.QuerySingleAsync<(int? IsSysadmin, int PrincipalId)>(
-                new CommandDefinition("SELECT IS_SRVROLEMEMBER(N'sysadmin'), DATABASE_PRINCIPAL_ID()",
-                    cancellationToken: ct));
+            var (isSysadmin, principalId) = await TestDatabase.GuardAsync(connection, "check catalog visibility", () =>
+                connection.QuerySingleAsync<(int? IsSysadmin, int PrincipalId)>(
+                    new CommandDefinition("SELECT IS_SRVROLEMEMBER(N'sysadmin'), DATABASE_PRINCIPAL_ID()",
+                        cancellationToken: ct)), ct);
             var catalogComplete = isSysadmin == 1 || principalId == 1;
             Assert.Equal(-1, pageCheck.Ordinal);
             Assert.Equal(catalogComplete ? 1 : 0, pageCheck.CatalogComplete);
@@ -285,108 +293,108 @@ public sealed class PermissionTests(IntegrationFixture fixture, ITestOutputHelpe
 
     // Expected permissions: HAS_PERMS_BY_NAME on the base table (metaViews.Name) and on each page table
     // (metaViews.Name + PageId, in Position order), each in its catalog spelling and bound as [dbo].[<name>].
-    private async Task<PermissionOracle> ReadOracleAsync(string formName, int viewId, CancellationToken ct)
-    {
-        await using var connection = await _fixture.Database.OpenAsync(ct);
-        var tables = await ReadFormTablesAsync(connection, formName, viewId, ct);
-
-        var rows = new List<TablePermission>();
-        foreach (var table in tables.All)
+    private Task<PermissionOracle> ReadOracleAsync(string formName, int viewId, CancellationToken ct) =>
+        _fixture.Database.RunAsync("read the form permissions", async connection =>
         {
-            var canInsert = await ReadTablePermissionAsync(connection, table, "INSERT", ct);
-            var canUpdate = await ReadTablePermissionAsync(connection, table, "UPDATE", ct);
-            rows.Add(new TablePermission(table, canInsert == Granted, canUpdate == Granted));
-        }
+            var tables = await ReadFormTablesAsync(connection, formName, viewId, ct);
 
-        return new PermissionOracle(tables.PageTables, rows);
-    }
+            var rows = new List<TablePermission>();
+            foreach (var table in tables.All)
+            {
+                var canInsert = await ReadTablePermissionAsync(connection, table, "INSERT", ct);
+                var canUpdate = await ReadTablePermissionAsync(connection, table, "UPDATE", ct);
+                rows.Add(new TablePermission(table, canInsert == Granted, canUpdate == Granted));
+            }
+
+            return new PermissionOracle(tables.PageTables, rows);
+        }, ct);
 
     private static Task<int?> ReadTablePermissionAsync(
         SqlConnection connection, string table, string permission, CancellationToken ct) =>
-        connection.QuerySingleAsync<int?>(new CommandDefinition(
-            PermissionSql, new { @object = QuoteTable(table), permission }, cancellationToken: ct));
+        TestDatabase.GuardAsync(connection, "read the table permissions", () =>
+            connection.QuerySingleAsync<int?>(new CommandDefinition(
+                PermissionSql, new { @object = QuoteTable(table), permission }, cancellationToken: ct)), ct);
 
-    private static async Task<FormTables> ReadFormTablesAsync(
-        SqlConnection connection, string formName, int viewId, CancellationToken ct)
-    {
-        var viewName = await connection.QuerySingleAsync<string>(new CommandDefinition(
-            "SELECT [Name] FROM [dbo].[metaViews] WHERE [ViewId] = @viewId",
-            new { viewId },
-            cancellationToken: ct));
-        Assert.Equal(formName, viewName);
+    private static Task<FormTables> ReadFormTablesAsync(
+        SqlConnection connection, string formName, int viewId, CancellationToken ct) =>
+        TestDatabase.GuardAsync(connection, "read the form tables", async () =>
+        {
+            var viewName = await connection.QuerySingleAsync<string>(new CommandDefinition(
+                "SELECT [Name] FROM [dbo].[metaViews] WHERE [ViewId] = @viewId",
+                new { viewId },
+                cancellationToken: ct));
+            Assert.Equal(formName, viewName);
 
-        var pageIds = await connection.QueryAsync<int>(new CommandDefinition(
-            "SELECT [PageId] FROM [dbo].[metaPages] WHERE [ViewId] = @viewId ORDER BY [Position], [PageId]",
-            new { viewId },
-            cancellationToken: ct));
+            var pageIds = await connection.QueryAsync<int>(new CommandDefinition(
+                "SELECT [PageId] FROM [dbo].[metaPages] WHERE [ViewId] = @viewId ORDER BY [Position], [PageId]",
+                new { viewId },
+                cancellationToken: ct));
 
-        var catalog = await ReadCatalogTablesAsync(connection, ct);
-        return new FormTables(
-            CatalogSpelling(catalog, viewName, "table"),
-            [.. pageIds.Select(pageId => CatalogSpelling(catalog, PageTableName(viewName, pageId), "table"))]);
-    }
+            var catalog = await ReadCatalogTablesAsync(connection, ct);
+            return new FormTables(
+                CatalogSpelling(catalog, viewName, "table"),
+                [.. pageIds.Select(pageId => CatalogSpelling(catalog, PageTableName(viewName, pageId), "table"))]);
+        }, ct);
 
     // Where the marker field and the record status are stored: the page table of the field's metaFields.PageId
     // and the base table, with every name in its catalog spelling.
-    private async Task<RecordLocation> ReadRecordLocationAsync(int viewId, CancellationToken ct)
-    {
-        await using var connection = await _fixture.Database.OpenAsync(ct);
-        var tables = await ReadFormTablesAsync(connection, WrittenForm, viewId, ct);
+    private Task<RecordLocation> ReadRecordLocationAsync(int viewId, CancellationToken ct) =>
+        _fixture.Database.RunAsync("read where the record values are stored", async connection =>
+        {
+            var tables = await ReadFormTablesAsync(connection, WrittenForm, viewId, ct);
 
-        // Names are compared here, not in SQL, so the database collation cannot decide the match.
-        var fields = await connection.QueryAsync<(string Name, int? PageId)>(new CommandDefinition(
-            "SELECT [Name], [PageId] FROM [dbo].[metaFields] WHERE [ViewId] = @viewId",
-            new { viewId },
-            cancellationToken: ct));
-        var field = Assert.Single(fields, row => string.Equals(row.Name, MarkerField, StringComparison.Ordinal));
-        Assert.True(field.PageId is not null, $"{WrittenForm}.{MarkerField} has no PageId");
+            // Names are compared here, not in SQL, so the database collation cannot decide the match.
+            var fields = await connection.QueryAsync<(string Name, int? PageId)>(new CommandDefinition(
+                "SELECT [Name], [PageId] FROM [dbo].[metaFields] WHERE [ViewId] = @viewId",
+                new { viewId },
+                cancellationToken: ct));
+            var field = Assert.Single(fields, row => string.Equals(row.Name, MarkerField, StringComparison.Ordinal));
+            Assert.True(field.PageId is not null, $"{WrittenForm}.{MarkerField} has no PageId");
 
-        var catalog = await ReadCatalogTablesAsync(connection, ct);
-        var pageTable = CatalogSpelling(catalog, PageTableName(WrittenForm, field.PageId.Value), "table");
-        Assert.Contains(pageTable, tables.PageTables);
+            var catalog = await ReadCatalogTablesAsync(connection, ct);
+            var pageTable = CatalogSpelling(catalog, PageTableName(WrittenForm, field.PageId.Value), "table");
+            Assert.Contains(pageTable, tables.PageTables);
 
-        var pageColumns = await ReadCatalogColumnsAsync(connection, pageTable, ct);
-        var baseColumns = await ReadCatalogColumnsAsync(connection, tables.BaseTable, ct);
+            var pageColumns = await ReadCatalogColumnsAsync(connection, pageTable, ct);
+            var baseColumns = await ReadCatalogColumnsAsync(connection, tables.BaseTable, ct);
 
-        return new RecordLocation(
-            tables.BaseTable,
-            CatalogSpelling(baseColumns, "GlobalRecordId", "column"),
-            CatalogSpelling(baseColumns, "RecStatus", "column"),
-            pageTable,
-            CatalogSpelling(pageColumns, "GlobalRecordId", "column"),
-            CatalogSpelling(pageColumns, MarkerField, "column"));
-    }
+            return new RecordLocation(
+                tables.BaseTable,
+                CatalogSpelling(baseColumns, "GlobalRecordId", "column"),
+                CatalogSpelling(baseColumns, "RecStatus", "column"),
+                pageTable,
+                CatalogSpelling(pageColumns, "GlobalRecordId", "column"),
+                CatalogSpelling(pageColumns, MarkerField, "column"));
+        }, ct);
 
-    private async Task<string?> ReadStoredTextAsync(RecordLocation location, string recordId, CancellationToken ct)
-    {
-        await using var connection = await _fixture.Database.OpenAsync(ct);
-        return await connection.QuerySingleAsync<string?>(new CommandDefinition(
-            $"SELECT {QuoteName(location.MarkerColumn)} FROM {QuoteTable(location.PageTable)} " +
-            $"WHERE {QuoteName(location.PageKeyColumn)} = @id",
-            new { id = recordId },
-            cancellationToken: ct));
-    }
+    private Task<string?> ReadStoredTextAsync(RecordLocation location, string recordId, CancellationToken ct) =>
+        _fixture.Database.RunAsync("read the stored text", connection =>
+            connection.QuerySingleAsync<string?>(new CommandDefinition(
+                $"SELECT {QuoteName(location.MarkerColumn)} FROM {QuoteTable(location.PageTable)} " +
+                $"WHERE {QuoteName(location.PageKeyColumn)} = @id",
+                new { id = recordId },
+                cancellationToken: ct)), ct);
 
-    private async Task<int> ReadStoredStatusAsync(RecordLocation location, string recordId, CancellationToken ct)
-    {
-        await using var connection = await _fixture.Database.OpenAsync(ct);
-        return await connection.QuerySingleAsync<int>(new CommandDefinition(
-            $"SELECT CAST({QuoteName(location.StatusColumn)} AS int) FROM {QuoteTable(location.BaseTable)} " +
-            $"WHERE {QuoteName(location.BaseKeyColumn)} = @id",
-            new { id = recordId },
-            cancellationToken: ct));
-    }
+    private Task<int> ReadStoredStatusAsync(RecordLocation location, string recordId, CancellationToken ct) =>
+        _fixture.Database.RunAsync("read the stored status", connection =>
+            connection.QuerySingleAsync<int>(new CommandDefinition(
+                $"SELECT CAST({QuoteName(location.StatusColumn)} AS int) FROM {QuoteTable(location.BaseTable)} " +
+                $"WHERE {QuoteName(location.BaseKeyColumn)} = @id",
+                new { id = recordId },
+                cancellationToken: ct)), ct);
 
-    private static async Task<string[]> ReadCatalogTablesAsync(SqlConnection connection, CancellationToken ct) =>
-        [.. await connection.QueryAsync<string>(new CommandDefinition(
-            "SELECT [name] FROM sys.tables WHERE [schema_id] = SCHEMA_ID(N'dbo')", cancellationToken: ct))];
+    private static Task<string[]> ReadCatalogTablesAsync(SqlConnection connection, CancellationToken ct) =>
+        TestDatabase.GuardAsync<string[]>(connection, "read the catalog tables", async () =>
+            [.. await connection.QueryAsync<string>(new CommandDefinition(
+                "SELECT [name] FROM sys.tables WHERE [schema_id] = SCHEMA_ID(N'dbo')", cancellationToken: ct))], ct);
 
-    private static async Task<string[]> ReadCatalogColumnsAsync(
+    private static Task<string[]> ReadCatalogColumnsAsync(
         SqlConnection connection, string table, CancellationToken ct) =>
-        [.. await connection.QueryAsync<string>(new CommandDefinition(
-            "SELECT [name] FROM sys.columns WHERE [object_id] = OBJECT_ID(@table)",
-            new { table = QuoteTable(table) },
-            cancellationToken: ct))];
+        TestDatabase.GuardAsync<string[]>(connection, "read the catalog columns", async () =>
+            [.. await connection.QueryAsync<string>(new CommandDefinition(
+                "SELECT [name] FROM sys.columns WHERE [object_id] = OBJECT_ID(@table)",
+                new { table = QuoteTable(table) },
+                cancellationToken: ct))], ct);
 
     // An exact match wins; otherwise exactly one catalog name may match ignoring case, as the store resolves it.
     private static string CatalogSpelling(IReadOnlyList<string> catalog, string name, string kind)

@@ -19,8 +19,8 @@ namespace EpiInfo.Api.Tests.Infrastructure;
 /// <see cref="FormDefinition.UnsupportedCheckCode"/>.
 /// </param>
 /// <param name="Program">
-/// The raw check-code text. <c>GetCheckCodeAsync</c> returns it unchanged unless it is null, empty or
-/// whitespace-only, in which case it returns null.
+/// The raw check-code text. <c>GetCheckCodeAsync</c> returns exact in-limit text, null for missing or in-limit
+/// blank text, and an overlength prefix for an oversized program.
 /// </param>
 /// <param name="Records">The records the store starts with, in <c>UniqueKey</c> order (keys 1, 2, 3, ...).</param>
 public sealed record FakeForm(FormDefinition Definition, string? Program, IReadOnlyList<FakeRecordSeed> Records)
@@ -575,6 +575,11 @@ public sealed class FakeDataStore : IDataStore
             lock (gate)
             {
                 var program = FormOf(viewId).Program;
+                if (program is { Length: > CheckCodeLimits.MaxProgramLength })
+                {
+                    return program[..(CheckCodeLimits.MaxProgramLength + 1)];
+                }
+
                 return string.IsNullOrWhiteSpace(program) ? null : program;
             }
         });

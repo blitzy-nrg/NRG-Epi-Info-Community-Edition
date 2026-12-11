@@ -11,6 +11,7 @@ using EpiInfo.Domain.Permissions;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -840,6 +841,117 @@ public sealed class SecurityTests
         AssertFailureDetailsLogged(host.Logs, LogLevel.Warning, hasSqlError: true);
     }
 
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public async Task Direct_sql_open_failures_do_not_report_connection_settings(bool openOnly, bool returnsValue)
+    {
+        var marker = $"credential-{Guid.NewGuid():N}";
+        var database = TestDatabase.ClosedPort(marker);
+        const string RunOperation = "read a fixture value";
+
+        async Task OpenAndDisposeAsync()
+        {
+            await using var connection = await database.OpenAsync();
+        }
+
+        Func<Task> work = (openOnly, returnsValue) switch
+        {
+            (true, _) => OpenAndDisposeAsync,
+            (_, true) => () => database.RunAsync(RunOperation, static _ => Task.FromResult(1)),
+            _ => () => database.RunAsync(RunOperation, static _ => Task.CompletedTask),
+        };
+        var failure = await Record.ExceptionAsync(work);
+
+        Assert.True(failure is DirectSqlException, "Expected a report-safe direct SQL exception.");
+        Assert.True(failure.InnerException is null, "The diagnostic attaches the original exception.");
+        var diagnostic = failure.Message;
+        foreach (var forbidden in new[] { marker, "Server=", "Data Source=", "Password", "User ID", database.ConnectionString })
+        {
+            Assert.False(diagnostic.Contains(forbidden, StringComparison.OrdinalIgnoreCase),
+                "The diagnostic contains connection settings.");
+        }
+
+        // RunAsync preserves the inner OpenAsync diagnostic rather than renaming the step that actually failed.
+        Assert.StartsWith("Direct SQL could not open a connection (SQL_HOST=127.0.0.1,1; SqlException ", diagnostic,
+            StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public async Task Direct_sql_guards_keep_only_safe_failures(bool synchronous, bool returnsValue)
+    {
+        using var connection = new SqlConnection(TestDatabase.ClosedPortConnectionString(Guid.NewGuid().ToString("N")));
+        const string Operation = "read a fixture value";
+        const string Sentinel = "direct SQL exception sentinel";
+        var original = new InvalidOperationException(Sentinel, new Exception(Sentinel));
+        original.Data["test marker"] = Sentinel;
+
+        var failure = await CatchGuardFailureAsync(connection, Operation, original, synchronous, returnsValue);
+
+        Assert.True(failure is DirectSqlException, "Expected a report-safe direct SQL exception.");
+        Assert.True(failure.InnerException is null, "The diagnostic attaches the original exception.");
+        Assert.False(failure.Data.Contains("test marker"));
+        Assert.False(failure.ToString().Contains(Sentinel, StringComparison.Ordinal), "The diagnostic contains the sentinel.");
+        Assert.Equal("Direct SQL could not read a fixture value (SQL_HOST=127.0.0.1,1; InvalidOperationException)",
+            failure.Message);
+
+        var assertion = Assert.IsAssignableFrom<Xunit.Sdk.XunitException>(
+            Record.Exception(() => Assert.Fail("A fixture assertion failed.")));
+        Exception[] unchanged =
+        [
+            assertion,
+            new DirectSqlException("An inner SQL operation failed."),
+            new OperationCanceledException(),
+            new TaskCanceledException(),
+        ];
+        foreach (var error in unchanged)
+        {
+            Assert.Same(error, await CatchGuardFailureAsync(connection, Operation, error, synchronous, returnsValue));
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Direct_sql_async_guards_preserve_cancellation_when_work_throws_another_failure(bool returnsValue)
+    {
+        using var connection = new SqlConnection(TestDatabase.ClosedPortConnectionString(Guid.NewGuid().ToString("N")));
+        const string Operation = "read a fixture value";
+        const string Sentinel = "canceled direct SQL sentinel";
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+
+        var failure = await CatchGuardFailureAsync(connection, Operation, new InvalidOperationException(Sentinel),
+            synchronous: false, returnsValue, cancellation.Token);
+
+        Assert.True(failure is OperationCanceledException, "Expected cancellation rather than a direct SQL failure.");
+        Assert.True(failure.InnerException is null, "Cancellation attaches the original exception.");
+        Assert.False(failure.Message.Contains(Sentinel, StringComparison.Ordinal), "Cancellation contains the sentinel.");
+        Assert.Contains(Operation, failure.Message, StringComparison.Ordinal);
+        Assert.Equal(cancellation.Token, ((OperationCanceledException)failure).CancellationToken);
+    }
+
+    private static Task<Exception?> CatchGuardFailureAsync(
+        SqlConnection connection, string operation, Exception failure, bool synchronous, bool returnsValue,
+        CancellationToken ct = default)
+    {
+        if (synchronous)
+        {
+            return Task.FromResult<Exception?>(Record.Exception(() =>
+            {
+                TestDatabase.Guard<int>(connection, operation, () => throw failure);
+            }));
+        }
+
+        return returnsValue
+            ? Record.ExceptionAsync(() => TestDatabase.GuardAsync(connection, operation, () => Task.FromException<int>(failure), ct))
+            : Record.ExceptionAsync(() => TestDatabase.GuardAsync(connection, operation, () => Task.FromException(failure), ct));
+    }
+
     [Fact]
     public async Task A_missing_connection_logs_none_without_changing_null_state()
     {
@@ -1357,6 +1469,95 @@ public sealed class SecurityTests
                 case JsonValueKind.String:
                     text.Append(element.GetString()).Append('\n');
                     break;
+            }
+        }
+    }
+}
+
+/// <summary>Runs proxy tests alone because they temporarily change the process-wide default HTTP proxy.</summary>
+[CollectionDefinition(ApiHostProxyCollection.Name, DisableParallelization = true)]
+public sealed class ApiHostProxyCollection
+{
+    internal const string Name = "ApiHost proxy";
+}
+
+/// <summary>Checks that the fixture's HTTP traffic reaches its own listener even when a proxy is configured.</summary>
+[Collection(ApiHostProxyCollection.Name)]
+public sealed class ApiHostProxyTests
+{
+    private const string ProxyMarkerHeader = "X-EpiInfo-Test-Proxy";
+    private const string ProxyMarkerValue = "intercepted";
+    private static readonly byte[] ProxyResponse = Encoding.ASCII.GetBytes(
+        $"HTTP/1.1 502 Bad Gateway\r\n{ProxyMarkerHeader}: {ProxyMarkerValue}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+
+    /// <summary>Proves the configured proxy intercepts ordinary loopback requests but receives none from the fixture.</summary>
+    [Fact]
+    public async Task The_fixture_client_reaches_its_listener_without_using_the_default_proxy()
+    {
+        const string formsPath = "api/forms";
+        var previousProxy = HttpClient.DefaultProxy;
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        listener.Start();
+        var acceptedConnections = 0;
+        var proxyTask = ServeProxyAsync();
+        try
+        {
+            var proxyAddress = new Uri($"http://{listener.LocalEndpoint}", UriKind.Absolute);
+            HttpClient.DefaultProxy = new WebProxy(proxyAddress) { BypassProxyOnLocal = false };
+            await using var host = await ApiHost.StartAsync(
+                new ApiHostOptions { DataStore = new FakeDataStore(FakeForms.Empty()) }, deadline.Token);
+
+            using var defaultClient = new HttpClient(new SocketsHttpHandler());
+            using var proxied = await defaultClient.GetAsync(new Uri(host.BaseAddress, formsPath), deadline.Token);
+            Assert.Equal(HttpStatusCode.BadGateway, proxied.StatusCode);
+            Assert.Equal(ProxyMarkerValue, Assert.Single(proxied.Headers.GetValues(ProxyMarkerHeader)));
+            var countAfterControl = Volatile.Read(ref acceptedConnections);
+            Assert.Equal(1, countAfterControl);
+
+            using var direct = await host.Client.GetAsync(formsPath, deadline.Token);
+            Assert.Equal(HttpStatusCode.OK, direct.StatusCode);
+            Assert.False(direct.Headers.Contains(ProxyMarkerHeader));
+            Assert.Equal(countAfterControl, Volatile.Read(ref acceptedConnections));
+            Assert.Equal(ContractHttp.JsonMediaType, direct.Content.Headers.ContentType?.MediaType);
+            using var body = JsonDocument.Parse(await direct.Content.ReadAsStringAsync(deadline.Token));
+            var form = Assert.Single(body.RootElement.EnumerateArray());
+            Assert.Equal(FakeForms.EmptyViewId, form.GetProperty("viewId").GetInt32());
+            Assert.Equal(FakeForms.EmptyFormName, form.GetProperty("name").GetString());
+        }
+        finally
+        {
+            HttpClient.DefaultProxy = previousProxy;
+            deadline.Cancel();
+            await proxyTask;
+        }
+
+        async Task ServeProxyAsync()
+        {
+            try
+            {
+                while (true)
+                {
+                    using var client = await listener.AcceptTcpClientAsync(deadline.Token);
+                    Interlocked.Increment(ref acceptedConnections);
+                    using var stream = client.GetStream();
+                    using var reader = new StreamReader(stream, Encoding.ASCII, leaveOpen: true);
+                    string? line;
+                    do
+                    {
+                        line = await reader.ReadLineAsync(deadline.Token);
+                    }
+                    while (!string.IsNullOrEmpty(line));
+
+                    if (line == string.Empty)
+                    {
+                        await stream.WriteAsync(ProxyResponse, deadline.Token);
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (deadline.IsCancellationRequested)
+            {
+                return;
             }
         }
     }

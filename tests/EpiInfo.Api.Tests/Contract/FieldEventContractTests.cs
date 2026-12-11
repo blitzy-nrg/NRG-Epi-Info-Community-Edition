@@ -29,8 +29,9 @@ namespace EpiInfo.Api.Tests.Contract;
 /// The typed field-event cases choose fields at run time from the definition of <see cref="FakeForms.Typed"/> by their field type.
 /// </para>
 /// <para>
-/// No test depends on check-code evaluation. A <see cref="RecordingInterpreter"/> captures what the service
-/// passes to the interpreter, and the assignment conversion test supplies its own effects.
+/// A <see cref="RecordingInterpreter"/> captures what the service passes to the interpreter. Assignment conversion
+/// tests can supply their own effects and diagnostics. Tests for program and evaluation limits use the real
+/// interpreter and verify the HTTP response and check-code log.
 /// </para>
 /// </remarks>
 public sealed class FieldEventContractTests
@@ -660,14 +661,200 @@ public sealed class FieldEventContractTests
         Assert.DoesNotContain(rejectedOperand, logs.AllText(), StringComparison.Ordinal);
     }
 
-    private sealed class StubAssignmentsInterpreter(IReadOnlyDictionary<string, object?> assignments) : CheckCodeInterpreter
+    private sealed class StubAssignmentsInterpreter(
+        IReadOnlyDictionary<string, object?> assignments,
+        IReadOnlyList<Diagnostic>? diagnostics = null) : CheckCodeInterpreter
     {
         public override FieldEventResponse Run(
             string formName,
             string? program,
             string eventName,
             string fieldName,
-            IReadOnlyDictionary<string, object?> values) => FieldEventResponse.Empty with { Assigned = assignments };
+            IReadOnlyDictionary<string, object?> values) => FieldEventResponse.Empty with
+            {
+                Assigned = assignments,
+                Diagnostics = diagnostics ?? [],
+            };
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Oversized_programs_return_one_redacted_warning_and_no_effects(bool blank)
+    {
+        const string ProgramMarker = "private-program-marker";
+        const string Message = "Check code is longer than 262144 UTF-16 code units; it was not analysed or run.";
+        var field = TypedField(FieldType.Text).Name;
+        var prefix = blank ? string.Empty : $"Field {field} After ENABLE {field} End-After End-Field\n// {ProgramMarker}";
+        var form = FakeForms.Typed().WithProgram(prefix.PadRight(CheckCodeLimits.MaxProgramLength + 5));
+        await using var host = await StartAsync(store: new FakeDataStore(form));
+
+        using var definition = await ContractHttp.SendAsync(host.Client, HttpMethod.Get, FormPath(form));
+        var definitionJson = await ReadJsonAsync(definition);
+        AssertBudgetWarning(Assert.Single(definitionJson.GetProperty("unsupportedCheckCode").EnumerateArray()), form.Definition.Name, Message);
+        AssertBudgetLog(Assert.Single(host.Logs.CheckCodeEntries), form.Definition.Name, Message);
+        Assert.DoesNotContain(ProgramMarker, definitionJson.GetRawText(), StringComparison.Ordinal);
+
+        using var fieldEvent = await PostFieldEventAsync(host, Body(Quote(FieldAfter), Quote(field), "{}"));
+        var eventJson = await ReadJsonAsync(fieldEvent);
+        AssertBudgetWarning(Assert.Single(eventJson.GetProperty("diagnostics").EnumerateArray()), form.Definition.Name, Message);
+        AssertNoFieldEventEffects(eventJson);
+        Assert.Equal(2, host.Logs.CheckCodeEntries.Count);
+        AssertBudgetLog(host.Logs.CheckCodeEntries[^1], form.Definition.Name, Message);
+        Assert.DoesNotContain(ProgramMarker, eventJson.GetRawText(), StringComparison.Ordinal);
+        Assert.DoesNotContain(ProgramMarker, host.Logs.AllText(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Definition_at_the_findings_limit_returns_and_logs_every_diagnostic()
+    {
+        const int Findings = CheckCodeLimits.MaxDiagnostics - 1;
+        var label = TypedField(FieldType.Label).Name;
+        var form = FakeForms.Typed().WithProgram($"Field {label}\nAfter\n"
+            + string.Concat(Enumerable.Repeat("HIDE X\n", Findings))
+            + "End-After\nEnd-Field");
+        await using var host = await StartAsync(store: new FakeDataStore(form));
+
+        using var definition = await ContractHttp.SendAsync(host.Client, HttpMethod.Get, FormPath(form));
+        var root = await ReadJsonAsync(definition);
+        var expected = Enumerable.Range(3, Findings)
+            .Select(line => HideWarning(form.Definition.Name, line))
+            .Append(new Diagnostic(DiagnosticSeverity.Warning, form.Definition.Name, 2, "After",
+                $"{label} (label) is not supported; its After block is not run."))
+            .ToArray();
+        AssertDiagnosticsAndLogs(expected, root.GetProperty("unsupportedCheckCode"), host.Logs.CheckCodeEntries);
+    }
+
+    [Fact]
+    public async Task Field_event_returns_and_logs_all_interpreter_diagnostics_and_conversion_errors()
+    {
+        var form = FakeForms.Typed();
+        var target = TypedField(FieldType.Number).Name;
+        var warnings = Enumerable.Range(3, CheckCodeLimits.MaxDiagnostics + 1)
+            .Select(line => HideWarning(form.Definition.Name, line))
+            .ToArray();
+        var interpreter = new StubAssignmentsInterpreter(
+            new Dictionary<string, object?> { [target] = "not a number" }, warnings);
+        await using var host = await StartAsync(interpreter, new FakeDataStore(form));
+
+        using var fieldEvent = await PostFieldEventAsync(host, Body(Quote(FieldAfter), Quote(target), "{}"));
+        var root = await ReadJsonAsync(fieldEvent);
+        Diagnostic[] expected = [.. warnings, new Diagnostic(DiagnosticSeverity.Error, form.Definition.Name, null,
+            "ASSIGN", $"The value assigned to {target} could not be converted to its field type.")];
+        AssertDiagnosticsAndLogs(expected, root.GetProperty("diagnostics"), host.Logs.CheckCodeEntries);
+        AssertNoFieldEventEffects(root);
+    }
+
+    [Fact]
+    public async Task Too_many_findings_and_sections_return_one_redacted_warning_per_endpoint()
+    {
+        const string ProgramMarker = "private-findings-marker";
+        const string Message =
+            "Check code has more than 4096 findings and event sections; they are not listed and it is not run.";
+        var field = TypedField(FieldType.Text).Name;
+        var label = TypedField(FieldType.Label).Name;
+        var form = FakeForms.Typed().WithProgram($"Field {field}\nAfter\n"
+            + string.Concat(Enumerable.Repeat("HIDE X\n", CheckCodeLimits.MaxDiagnostics - 1))
+            + $"ENABLE {field}\nDIALOG \"{ProgramMarker}\"\nEnd-After\nEnd-Field\n"
+            + $"Field {label} After End-After End-Field");
+        await using var host = await StartAsync(store: new FakeDataStore(form));
+
+        using var definition = await ContractHttp.SendAsync(host.Client, HttpMethod.Get, FormPath(form));
+        var definitionJson = await ReadJsonAsync(definition);
+        AssertBudgetWarning(Assert.Single(definitionJson.GetProperty("unsupportedCheckCode").EnumerateArray()),
+            form.Definition.Name, Message);
+        AssertBudgetLog(Assert.Single(host.Logs.CheckCodeEntries), form.Definition.Name, Message);
+        Assert.DoesNotContain(ProgramMarker, definitionJson.GetRawText(), StringComparison.Ordinal);
+
+        using var fieldEvent = await PostFieldEventAsync(host, Body(Quote(FieldAfter), Quote(field), "{}"));
+        var eventJson = await ReadJsonAsync(fieldEvent);
+        AssertBudgetWarning(Assert.Single(eventJson.GetProperty("diagnostics").EnumerateArray()), form.Definition.Name, Message);
+        AssertNoFieldEventEffects(eventJson);
+        Assert.Equal(2, host.Logs.CheckCodeEntries.Count);
+        AssertBudgetLog(host.Logs.CheckCodeEntries[^1], form.Definition.Name, Message);
+        Assert.DoesNotContain(ProgramMarker, eventJson.GetRawText(), StringComparison.Ordinal);
+        Assert.DoesNotContain(ProgramMarker, host.Logs.AllText(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Field_event_over_the_work_limit_returns_one_redacted_warning_and_no_effects()
+    {
+        const string ValueMarker = "private-operand-marker";
+        const string Message = "The field event exceeds the check-code evaluation work limit; it was not run.";
+        var field = TypedField(FieldType.Multiline).Name;
+        var program = $"Field {field}\nAfter\nENABLE {field}\n"
+            + string.Concat(Enumerable.Repeat($"IF {field} = \"short\" THEN ENABLE {field} END-IF\n", 20))
+            + "End-After\nEnd-Field";
+        var form = FakeForms.Typed().WithProgram(program);
+        var text = string.Concat(Enumerable.Repeat(ValueMarker, 900_000 / ValueMarker.Length));
+        var body = Body(Quote(FieldAfter), Quote(field), $"{{{Quote(field)}:{Quote(text)}}}");
+        Assert.True(body.Length < 1_048_576); // The body is ASCII, so its length is its UTF-8 byte count.
+        await using var host = await StartAsync(store: new FakeDataStore(form));
+
+        using var fieldEvent = await PostFieldEventAsync(host, body);
+        var root = await ReadJsonAsync(fieldEvent);
+        AssertBudgetWarning(Assert.Single(root.GetProperty("diagnostics").EnumerateArray()), form.Definition.Name, Message);
+        AssertNoFieldEventEffects(root);
+        AssertBudgetLog(Assert.Single(host.Logs.CheckCodeEntries), form.Definition.Name, Message);
+        Assert.DoesNotContain(ValueMarker, root.GetRawText(), StringComparison.Ordinal);
+        Assert.DoesNotContain(ValueMarker, host.Logs.AllText(), StringComparison.Ordinal);
+    }
+
+    private static Diagnostic HideWarning(string form, int line) =>
+        new(DiagnosticSeverity.Warning, form, line, "HIDE", "Command HIDE is not supported and was skipped.");
+
+    private static void AssertDiagnosticsAndLogs(
+        IReadOnlyList<Diagnostic> expected, JsonElement diagnostics, IReadOnlyList<CapturedLog> logs)
+    {
+        Assert.Equal(expected.Count, diagnostics.GetArrayLength());
+        Assert.Equal(expected.Count, logs.Count);
+        for (int i = 0; i < expected.Count; i++)
+        {
+            var item = expected[i];
+            var diagnostic = diagnostics[i];
+            var log = logs[i];
+            var severity = item.Severity.ToString().ToLowerInvariant();
+            Assert.Equal(severity, diagnostic.GetProperty("severity").GetString());
+            Assert.Equal(item.Form, diagnostic.GetProperty("form").GetString());
+            Assert.Equal(item.Line, diagnostic.GetProperty("line").Deserialize<int?>());
+            Assert.Equal(item.Command, diagnostic.GetProperty("command").GetString());
+            Assert.Equal(item.Message, diagnostic.GetProperty("message").GetString());
+            Assert.Equal(item.Severity == DiagnosticSeverity.Error ? LogLevel.Error : LogLevel.Warning, log.Level);
+            Assert.Equal(severity, log.State["Severity"]);
+            Assert.Equal(item.Form, log.State["Form"]);
+            Assert.Equal(item.Line?.ToString(System.Globalization.CultureInfo.InvariantCulture), log.State["Line"]);
+            Assert.Equal(item.Command, log.State["Command"]);
+            Assert.Equal(item.Message, log.State["DiagnosticMessage"]);
+        }
+    }
+
+    private static void AssertNoFieldEventEffects(JsonElement root)
+    {
+        foreach (string member in EmptyArrayMembers.Where(member => member != "diagnostics"))
+        {
+            Assert.Empty(root.GetProperty(member).EnumerateArray());
+        }
+
+        Assert.Empty(root.GetProperty("assigned").EnumerateObject());
+    }
+
+    private static void AssertBudgetWarning(JsonElement diagnostic, string form, string message)
+    {
+        Assert.Equal("warning", diagnostic.GetProperty("severity").GetString());
+        Assert.Equal(form, diagnostic.GetProperty("form").GetString());
+        Assert.Equal(JsonValueKind.Null, diagnostic.GetProperty("line").ValueKind);
+        Assert.Equal("CHECKCODE", diagnostic.GetProperty("command").GetString());
+        Assert.Equal(message, diagnostic.GetProperty("message").GetString());
+    }
+
+    private static void AssertBudgetLog(CapturedLog log, string form, string message)
+    {
+        Assert.Equal(LogLevel.Warning, log.Level);
+        Assert.Equal("warning", log.State["Severity"]);
+        Assert.Equal(form, log.State["Form"]);
+        Assert.Null(log.State["Line"]);
+        Assert.Equal("CHECKCODE", log.State["Command"]);
+        Assert.Equal(message, log.State["DiagnosticMessage"]);
     }
 
     public static TheoryData<bool, bool> FailingAnalysisCases() => new()

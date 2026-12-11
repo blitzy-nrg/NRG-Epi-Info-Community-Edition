@@ -841,12 +841,12 @@ public sealed class MetadataReaderTests : IDisposable
         return value.GetBoolean();
     }
 
-    private async Task<IReadOnlyList<T>> QueryAsync<T>(string sql, object? parameters = null)
-    {
-        await using var connection = await fixture.Database.OpenAsync(Ct);
-        var rows = await connection.QueryAsync<T>(new CommandDefinition(sql, parameters, cancellationToken: Ct));
-        return rows.AsList();
-    }
+    private Task<IReadOnlyList<T>> QueryAsync<T>(string sql, object? parameters = null) =>
+        fixture.Database.RunAsync<IReadOnlyList<T>>("read the metadata query results", async connection =>
+        {
+            var rows = await connection.QueryAsync<T>(new CommandDefinition(sql, parameters, cancellationToken: Ct));
+            return rows.AsList();
+        }, Ct);
 
     private async Task<FormMetadata> ReadFormMetadataAsync(int viewId)
     {
@@ -861,18 +861,20 @@ public sealed class MetadataReaderTests : IDisposable
     {
         var sql = $"SELECT {Quote(column)} FROM {Quote(Schema)}.{Quote(table)}";
 
-        await using var connection = await fixture.Database.OpenAsync(Ct);
-        await using var reader = await connection.ExecuteReaderAsync(new CommandDefinition(sql, cancellationToken: Ct));
-
-        var texts = new HashSet<string>(StringComparer.Ordinal);
-        while (await reader.ReadAsync(Ct))
+        return await fixture.Database.RunAsync("read the code texts", async connection =>
         {
-            texts.Add(await reader.IsDBNullAsync(0, Ct)
-                ? string.Empty
-                : Convert.ToString(reader.GetValue(0), CultureInfo.InvariantCulture) ?? string.Empty);
-        }
+            await using var reader = await connection.ExecuteReaderAsync(new CommandDefinition(sql, cancellationToken: Ct));
 
-        return texts;
+            var texts = new HashSet<string>(StringComparer.Ordinal);
+            while (await reader.ReadAsync(Ct))
+            {
+                texts.Add(await reader.IsDBNullAsync(0, Ct)
+                    ? string.Empty
+                    : Convert.ToString(reader.GetValue(0), CultureInfo.InvariantCulture) ?? string.Empty);
+            }
+
+            return texts;
+        }, Ct);
     }
 
     // The metaFields rows of one form's pages, with the catalog they are resolved against.

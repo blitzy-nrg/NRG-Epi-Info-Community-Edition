@@ -162,11 +162,13 @@ public sealed class ReadEquivalenceTests
         // Each SQL count is read immediately before the API count it is compared with; the serial collection keeps
         // every other writer out between the two.
         var status = Quote(tables.Base.Require(RecStatusColumn).Name);
-        var activeSql = await connection.ExecuteScalarAsync<int>(
-            new CommandDefinition($"SELECT COUNT(*) FROM {tables.Base.Reference} WHERE {status} = 1", cancellationToken: ct));
+        var activeSql = await TestDatabase.GuardAsync(connection, "count the active records",
+            () => connection.ExecuteScalarAsync<int>(new CommandDefinition(
+                $"SELECT COUNT(*) FROM {tables.Base.Reference} WHERE {status} = 1", cancellationToken: ct)), ct);
         var activeApi = await GetCountAsync(client, Invariant($"/api/forms/{viewId}/records/count"), ct);
-        var allSql = await connection.ExecuteScalarAsync<int>(
-            new CommandDefinition($"SELECT COUNT(*) FROM {tables.Base.Reference}", cancellationToken: ct));
+        var allSql = await TestDatabase.GuardAsync(connection, "count all records",
+            () => connection.ExecuteScalarAsync<int>(new CommandDefinition(
+                $"SELECT COUNT(*) FROM {tables.Base.Reference}", cancellationToken: ct)), ct);
         var allApi = await GetCountAsync(client, Invariant($"/api/forms/{viewId}/records/count?includeDeleted=true"), ct);
 
         Assert.True(activeApi == activeSql, $"{tables.FormName} count is {activeApi}; direct SQL counts {activeSql} rows with RecStatus = 1");
@@ -280,41 +282,42 @@ public sealed class ReadEquivalenceTests
 
     // The base table is metaViews.Name and each page table that name followed by its PageId, in metaPages.Position
     // order. Each name resolves to its catalog spelling, ordinally first and then ignoring case.
-    private async Task<FormTables> ReadFormTablesAsync(SqlConnection connection, string form, CancellationToken ct)
-    {
-        var viewId = fixture.ViewIds[form];
-        var name = await connection.QuerySingleAsync<string>(new CommandDefinition(
-            "SELECT [Name] FROM [dbo].[metaViews] WHERE [ViewId] = @viewId", new { viewId }, cancellationToken: ct));
-        var pageIds = await connection.QueryAsync<int>(new CommandDefinition(
-            "SELECT [PageId] FROM [dbo].[metaPages] WHERE [ViewId] = @viewId ORDER BY [Position], [PageId]",
-            new { viewId },
-            cancellationToken: ct));
-
-        var catalogRows = await connection.QueryAsync<(string TableName, string ColumnName, string TypeName)>(
-            new CommandDefinition(CatalogSql, cancellationToken: ct));
-        var catalog = catalogRows
-            .GroupBy(row => row.TableName, StringComparer.Ordinal)
-            .Select(group => new CatalogTable(
-                group.Key,
-                group.Select(row => new CatalogColumn(row.ColumnName, row.TypeName.ToLowerInvariant())).ToList()))
-            .ToList();
-
-        var baseTable = ResolveTable(catalog, name);
-        baseTable.Require(GlobalRecordIdColumn);
-        baseTable.Require(UniqueKeyColumn);
-        baseTable.Require(RecStatusColumn);
-
-        var pages = new List<PageTable>();
-        foreach (var pageId in pageIds)
+    private Task<FormTables> ReadFormTablesAsync(SqlConnection connection, string form, CancellationToken ct) =>
+        TestDatabase.GuardAsync(connection, "read the form tables", async () =>
         {
-            var pageTable = ResolveTable(catalog, name + pageId.ToString(CultureInfo.InvariantCulture));
-            pageTable.Require(GlobalRecordIdColumn);
-            pages.Add(new PageTable(pageId, pageTable));
-        }
+            var viewId = fixture.ViewIds[form];
+            var name = await connection.QuerySingleAsync<string>(new CommandDefinition(
+                "SELECT [Name] FROM [dbo].[metaViews] WHERE [ViewId] = @viewId", new { viewId }, cancellationToken: ct));
+            var pageIds = await connection.QueryAsync<int>(new CommandDefinition(
+                "SELECT [PageId] FROM [dbo].[metaPages] WHERE [ViewId] = @viewId ORDER BY [Position], [PageId]",
+                new { viewId },
+                cancellationToken: ct));
 
-        Assert.True(pages.Count > 0, $"metaPages holds no page for {name}");
-        return new FormTables(viewId, name, baseTable, pages);
-    }
+            var catalogRows = await connection.QueryAsync<(string TableName, string ColumnName, string TypeName)>(
+                new CommandDefinition(CatalogSql, cancellationToken: ct));
+            var catalog = catalogRows
+                .GroupBy(row => row.TableName, StringComparer.Ordinal)
+                .Select(group => new CatalogTable(
+                    group.Key,
+                    group.Select(row => new CatalogColumn(row.ColumnName, row.TypeName.ToLowerInvariant())).ToList()))
+                .ToList();
+
+            var baseTable = ResolveTable(catalog, name);
+            baseTable.Require(GlobalRecordIdColumn);
+            baseTable.Require(UniqueKeyColumn);
+            baseTable.Require(RecStatusColumn);
+
+            var pages = new List<PageTable>();
+            foreach (var pageId in pageIds)
+            {
+                var pageTable = ResolveTable(catalog, name + pageId.ToString(CultureInfo.InvariantCulture));
+                pageTable.Require(GlobalRecordIdColumn);
+                pages.Add(new PageTable(pageId, pageTable));
+            }
+
+            Assert.True(pages.Count > 0, $"metaPages holds no page for {name}");
+            return new FormTables(viewId, name, baseTable, pages);
+        }, ct);
 
     private static CatalogTable ResolveTable(IReadOnlyList<CatalogTable> catalog, string name)
     {
@@ -324,52 +327,53 @@ public sealed class ReadEquivalenceTests
     }
 
     // Derive the record field inventory independently of the definition, from paged metadata and the catalog.
-    private static async Task<IReadOnlyList<DataField>> ResolveDataFieldsAsync(
-        SqlConnection connection, FormTables tables, CancellationToken ct)
-    {
-        const string sql = """
-            SELECT f.[Name], t.[Name] AS [TypeName], f.[IsEncrypted], f.[PageId]
-            FROM [dbo].[metaFields] AS f
-            JOIN [dbo].[metaFieldTypes] AS t ON t.[FieldTypeId] = f.[FieldTypeId]
-            JOIN [dbo].[metaPages] AS p ON p.[PageId] = f.[PageId]
-            WHERE f.[ViewId] = @viewId AND f.[PageId] IS NOT NULL
-            ORDER BY p.[Position], p.[PageId], f.[TabIndex], f.[FieldId]
-            """;
-        var rows = await connection.QueryAsync<(string Name, string TypeName, bool? IsEncrypted, int PageId)>(
-            new CommandDefinition(sql, new { viewId = tables.ViewId }, cancellationToken: ct));
-
-        var pages = tables.Pages.ToDictionary(page => page.PageId);
-        var fields = new List<DataField>();
-
-        // Names are matched ignoring case, so two data fields differing only in case could not be told apart.
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var row in rows)
+    private static Task<IReadOnlyList<DataField>> ResolveDataFieldsAsync(
+        SqlConnection connection, FormTables tables, CancellationToken ct) =>
+        TestDatabase.GuardAsync<IReadOnlyList<DataField>>(connection, "read the data fields", async () =>
         {
-            Assert.True(
-                pages.TryGetValue(row.PageId, out var page),
-                $"metaFields names a page outside {tables.FormName} for field {row.Name}");
-            var column = page.Table.Find(row.Name);
-            var fieldType = ExpectedFieldType(row.TypeName, row.IsEncrypted, column);
-            if (NonDataFieldTypes.Contains(fieldType))
+            const string sql = """
+                SELECT f.[Name], t.[Name] AS [TypeName], f.[IsEncrypted], f.[PageId]
+                FROM [dbo].[metaFields] AS f
+                JOIN [dbo].[metaFieldTypes] AS t ON t.[FieldTypeId] = f.[FieldTypeId]
+                JOIN [dbo].[metaPages] AS p ON p.[PageId] = f.[PageId]
+                WHERE f.[ViewId] = @viewId AND f.[PageId] IS NOT NULL
+                ORDER BY p.[Position], p.[PageId], f.[TabIndex], f.[FieldId]
+                """;
+            var rows = await connection.QueryAsync<(string Name, string TypeName, bool? IsEncrypted, int PageId)>(
+                new CommandDefinition(sql, new { viewId = tables.ViewId }, cancellationToken: ct));
+
+            var pages = tables.Pages.ToDictionary(page => page.PageId);
+            var fields = new List<DataField>();
+
+            // Names are matched ignoring case, so two data fields differing only in case could not be told apart.
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var row in rows)
             {
-                continue;
+                Assert.True(
+                    pages.TryGetValue(row.PageId, out var page),
+                    $"metaFields names a page outside {tables.FormName} for field {row.Name}");
+                var column = page.Table.Find(row.Name);
+                var fieldType = ExpectedFieldType(row.TypeName, row.IsEncrypted, column);
+                if (NonDataFieldTypes.Contains(fieldType))
+                {
+                    continue;
+                }
+
+                Assert.True(seen.Add(row.Name), $"Data field {row.Name} appears more than once in metaFields for {tables.FormName}");
+                Assert.True(column is not null, $"Data field {row.Name} has no single column in [dbo].[{page.Table.Name}]");
+                Assert.True(
+                    MappedColumnTypes.Contains(column.TypeName),
+                    $"Data field {row.Name} is stored as {column.TypeName}, which this test maps to no JSON value");
+                Assert.True(
+                    column.TypeName != "datetime" || fieldType == DateFieldType,
+                    $"Data field {row.Name} of type {fieldType} is stored as datetime; only date fields are read from datetime");
+
+                fields.Add(new DataField(row.Name, fieldType, page, column));
             }
 
-            Assert.True(seen.Add(row.Name), $"Data field {row.Name} appears more than once in metaFields for {tables.FormName}");
-            Assert.True(column is not null, $"Data field {row.Name} has no single column in [dbo].[{page.Table.Name}]");
-            Assert.True(
-                MappedColumnTypes.Contains(column.TypeName),
-                $"Data field {row.Name} is stored as {column.TypeName}, which this test maps to no JSON value");
-            Assert.True(
-                column.TypeName != "datetime" || fieldType == DateFieldType,
-                $"Data field {row.Name} of type {fieldType} is stored as datetime; only date fields are read from datetime");
-
-            fields.Add(new DataField(row.Name, fieldType, page, column));
-        }
-
-        Assert.True(fields.Count > 0, $"SQL metadata for {tables.FormName} has no data field");
-        return fields;
-    }
+            Assert.True(fields.Count > 0, $"SQL metadata for {tables.FormName} has no data field");
+            return fields;
+        }, ct);
 
     // Apply the metadata type rules in order, without using the production mapper. A data type without a resolvable
     // backing column is unsupported, even when its metadata type has an alias.
@@ -457,51 +461,53 @@ public sealed class ReadEquivalenceTests
             $"duplicates [{string.Join(", ", duplicates)}]");
     }
 
-    private static async Task<FormSnapshot> ReadSnapshotAsync(
-        SqlConnection connection, FormTables tables, IReadOnlySet<string> ids, CancellationToken ct)
-    {
-        var baseRows = await ReadTableAsync(connection, tables.Base, ids, ct);
-        var pages = new Dictionary<int, TableSnapshot>();
-        foreach (var page in tables.Pages)
+    private static Task<FormSnapshot> ReadSnapshotAsync(
+        SqlConnection connection, FormTables tables, IReadOnlySet<string> ids, CancellationToken ct) =>
+        TestDatabase.GuardAsync(connection, "read the form snapshot", async () =>
         {
-            pages.Add(page.PageId, await ReadTableAsync(connection, page.Table, ids, ct));
-        }
+            var baseRows = await ReadTableAsync(connection, tables.Base, ids, ct);
+            var pages = new Dictionary<int, TableSnapshot>();
+            foreach (var page in tables.Pages)
+            {
+                pages.Add(page.PageId, await ReadTableAsync(connection, page.Table, ids, ct));
+            }
 
-        return new FormSnapshot(baseRows, pages);
-    }
+            return new FormSnapshot(baseRows, pages);
+        }, ct);
 
     // Read every column for the seeded ids in parameter batches, then filter ordinally because SQL matches ids
     // under the column's collation.
-    private static async Task<TableSnapshot> ReadTableAsync(
-        SqlConnection connection, CatalogTable table, IReadOnlySet<string> ids, CancellationToken ct)
-    {
-        // Keep each command well below SQL Server's 2,100-parameter limit.
-        const int SeedIdBatchSize = 500;
-        var idColumn = table.Require(GlobalRecordIdColumn).Name;
-        var columns = string.Join(", ", table.Columns.Select(column => Quote(column.Name)));
-        var sql = $"SELECT {columns} FROM {table.Reference} WHERE {Quote(idColumn)} IN @ids";
-        var kept = new Dictionary<string, IReadOnlyDictionary<string, object?>>(StringComparer.Ordinal);
-
-        foreach (var batch in ids.Chunk(SeedIdBatchSize))
+    private static Task<TableSnapshot> ReadTableAsync(
+        SqlConnection connection, CatalogTable table, IReadOnlySet<string> ids, CancellationToken ct) =>
+        TestDatabase.GuardAsync(connection, "read the stored table rows", async () =>
         {
-            // GlobalRecordId is nvarchar(255) on both the base and page tables.
-            var parameters = batch.Select(id => new DbString { Value = id, Length = 255 }).ToArray();
-            var rows = await connection.QueryAsync(new CommandDefinition(sql, new { ids = parameters }, cancellationToken: ct));
-            foreach (IDictionary<string, object?> row in rows)
+            // Keep each command well below SQL Server's 2,100-parameter limit.
+            const int SeedIdBatchSize = 500;
+            var idColumn = table.Require(GlobalRecordIdColumn).Name;
+            var columns = string.Join(", ", table.Columns.Select(column => Quote(column.Name)));
+            var sql = $"SELECT {columns} FROM {table.Reference} WHERE {Quote(idColumn)} IN @ids";
+            var kept = new Dictionary<string, IReadOnlyDictionary<string, object?>>(StringComparer.Ordinal);
+
+            foreach (var batch in ids.Chunk(SeedIdBatchSize))
             {
-                if (row[idColumn] is not string id || !ids.Contains(id))
+                // GlobalRecordId is nvarchar(255) on both the base and page tables.
+                var parameters = batch.Select(id => new DbString { Value = id, Length = 255 }).ToArray();
+                var rows = await connection.QueryAsync(new CommandDefinition(sql, new { ids = parameters }, cancellationToken: ct));
+                foreach (IDictionary<string, object?> row in rows)
                 {
-                    continue;
+                    if (row[idColumn] is not string id || !ids.Contains(id))
+                    {
+                        continue;
+                    }
+
+                    Assert.True(
+                        kept.TryAdd(id, new Dictionary<string, object?>(row, StringComparer.Ordinal)),
+                        $"[dbo].[{table.Name}] holds seeded record {id} more than once");
                 }
-
-                Assert.True(
-                    kept.TryAdd(id, new Dictionary<string, object?>(row, StringComparer.Ordinal)),
-                    $"[dbo].[{table.Name}] holds seeded record {id} more than once");
             }
-        }
 
-        return new TableSnapshot(table, kept);
-    }
+            return new TableSnapshot(table, kept);
+        }, ct);
 
     // AssertAllPresentAsync first checks membership in an OrdinalIgnoreCase set of stored ids. This assertion uses
     // ordinal snapshot keys to prove each seeded id is stored exactly as the seed scripts write it.

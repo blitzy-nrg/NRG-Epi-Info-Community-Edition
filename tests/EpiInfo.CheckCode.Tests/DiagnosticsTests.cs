@@ -7,8 +7,9 @@ namespace EpiInfo.CheckCode.Tests;
 /// Tests of the diagnostics the check-code interpreter reports through its public surface. <c>Analyze</c> reports
 /// every info and warning of the whole program, <c>Run</c> reports only the warnings of the sections it executes, one
 /// info per <c>GEOCODE</c> it skips there and every runtime error, and <c>ListBlocks</c> indexes accepted declared
-/// sections. Every diagnostic carries the form, the 1-based line and the command, so no construct is ever silently
-/// ignored, and no message or command ever carries a field value. Every case is database-free.
+/// sections. Every construct diagnostic carries the form, the 1-based line and the command, so no construct is ever
+/// silently ignored, and no message or command ever carries a field value. A program or field event over a limit
+/// instead gives one fixed warning with no line and no effects. Every case is database-free.
 /// </summary>
 /// <remarks>
 /// <c>Analyze</c> and <c>Run</c> are called through <see cref="ICheckCodeInterpreter"/>, so the cases hold for the
@@ -522,6 +523,147 @@ public sealed class DiagnosticsTests
             },
             concrete.ListBlocks(program));
     }
+
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(1, false)]
+    [InlineData(1, true)]
+    public void ProgramLengthBoundaryPreventsExecutionOfATruncatedPrefix(int excess, bool blank)
+    {
+        const string ProgramMarker = "program-text-marker";
+        string prefix = blank ? string.Empty : Lines("Field X", "After", "ENABLE X", "End-After", "End-Field", "// " + ProgramMarker);
+        string program = prefix.PadRight(CheckCodeLimits.MaxProgramLength + excess);
+        var diagnostics = Interpreter.Analyze(Synthetic, program);
+        var blocks = concrete.ListBlocks(program);
+        var response = Interpreter.Run(Synthetic, program, "FieldAfter", "X", Values(("X", null)));
+
+        if (excess == 0)
+        {
+            Assert.Empty(diagnostics);
+            Assert.Equal(new CheckCodeBlock("X", "After", 2), Assert.Single(blocks));
+            Assert.Equal("X", Assert.Single(response.Enabled));
+            Assert.Empty(response.Diagnostics);
+        }
+        else
+        {
+            var expected = new Diagnostic(DiagnosticSeverity.Warning, Synthetic, null, "CHECKCODE",
+                "Check code is longer than 262144 UTF-16 code units; it was not analysed or run.");
+            Assert.Equal(expected, Assert.Single(diagnostics));
+            Assert.Empty(blocks);
+            Assert.Equal(expected, Assert.Single(response.Diagnostics));
+            AssertNoEffect(response);
+            Assert.All(diagnostics.Concat(response.Diagnostics), diagnostic =>
+                Assert.DoesNotContain(ProgramMarker, diagnostic.Message, StringComparison.Ordinal));
+        }
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public void FindingsAndSectionsBoundaryReportsEverythingOrRejectsTheProgram(int excess)
+    {
+        int findings = CheckCodeLimits.MaxDiagnostics - 3 + excess;
+        string program = "Field X\nAfter\n"
+            + string.Concat(Enumerable.Repeat("HIDE X\n", findings))
+            + "ENABLE X\nEnd-After\nEnd-Field\nField Y Before End-Before\nClick End-Click End-Field";
+        var diagnostics = Interpreter.Analyze(Synthetic, program);
+        var blocks = concrete.ListBlocks(program);
+        var response = Interpreter.Run(Synthetic, program, "FieldAfter", "X", Values(("X", ValueSentinel)));
+
+        if (excess == 0)
+        {
+            var expected = Enumerable.Range(3, findings).Select(line =>
+                new Diagnostic(DiagnosticSeverity.Warning, Synthetic, line, "HIDE",
+                    "Command HIDE is not supported and was skipped."));
+            Assert.Equal(expected, diagnostics);
+            Assert.Equal(expected, response.Diagnostics);
+            Assert.Equal(
+                new[]
+                {
+                    new CheckCodeBlock("X", "After", 2),
+                    new CheckCodeBlock("Y", "Before", findings + 6),
+                    new CheckCodeBlock("Y", "Click", findings + 7),
+                },
+                blocks);
+            Assert.Equal("X", Assert.Single(response.Enabled));
+        }
+        else
+        {
+            var expected = new Diagnostic(DiagnosticSeverity.Warning, Synthetic, null, "CHECKCODE",
+                "Check code has more than 4096 findings and event sections; they are not listed and it is not run.");
+            Assert.Equal(expected, Assert.Single(diagnostics));
+            Assert.Empty(blocks);
+            Assert.Equal(expected, Assert.Single(response.Diagnostics));
+            AssertNoEffect(response);
+        }
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public void EventDiagnosticBoundaryReportsEveryErrorOrAbandonsTheEvent(int excess)
+    {
+        int errors = CheckCodeLimits.MaxDiagnostics + excess;
+        string program = "Field X\nAfter\nENABLE Y\n"
+            + string.Concat(Enumerable.Repeat("ENABLE Unknown\n", errors))
+            + "ENABLE X\nEnd-After\nEnd-Field";
+        var response = Interpreter.Run(Synthetic, program, "FieldAfter", "X", Values(("X", ValueSentinel), ("Y", null)));
+
+        if (excess == 0)
+        {
+            Assert.Equal(new[] { "Y", "X" }, response.Enabled);
+            Assert.Equal(Enumerable.Range(4, errors).Select(line =>
+                new Diagnostic(DiagnosticSeverity.Error, Synthetic, line, "ENABLE",
+                    "Field Unknown is not on this form; the statement was skipped.")), response.Diagnostics);
+        }
+        else
+        {
+            var expected = new Diagnostic(DiagnosticSeverity.Warning, Synthetic, null, "CHECKCODE",
+                "The field event would report more than 4096 check-code diagnostics; it was not run.");
+            Assert.Equal(expected, Assert.Single(response.Diagnostics));
+            AssertNoEffect(response);
+        }
+
+        AssertCarryNoValue(response.Diagnostics);
+    }
+
+    [Theory]
+    [InlineData(262_143, false)]
+    [InlineData(262_144, false)]
+    [InlineData(262_145, true)]
+    public void ProgramLimitCountsUtf16CodeUnits(int length, bool tooLong)
+    {
+        string program = new string(' ', length - 2) + "\U0001F642";
+        Assert.Equal(tooLong, CheckCodeLimits.IsTooLong(program));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    public void AbsentProgramIsNotTooLong(string? program) => Assert.False(CheckCodeLimits.IsTooLong(program));
+
+    [Theory]
+    [InlineData(nameof(CheckCodeLimits.ProgramTooLong))]
+    [InlineData(nameof(CheckCodeLimits.TooManyFindings))]
+    [InlineData(nameof(CheckCodeLimits.EventWorkExceeded))]
+    [InlineData(nameof(CheckCodeLimits.EventDiagnosticsExceeded))]
+    public void LimitWarningFactoriesRejectNullForm(string factoryName)
+    {
+        Func<string, Diagnostic> factory = factoryName switch
+        {
+            nameof(CheckCodeLimits.ProgramTooLong) => CheckCodeLimits.ProgramTooLong,
+            nameof(CheckCodeLimits.TooManyFindings) => CheckCodeLimits.TooManyFindings,
+            nameof(CheckCodeLimits.EventWorkExceeded) => CheckCodeLimits.EventWorkExceeded,
+            nameof(CheckCodeLimits.EventDiagnosticsExceeded) => CheckCodeLimits.EventDiagnosticsExceeded,
+            _ => throw new ArgumentOutOfRangeException(nameof(factoryName)),
+        };
+
+        Assert.Throws<ArgumentNullException>("form", () => factory(null!));
+    }
+
+    [Fact]
+    public void LargeFindingsAndSectionsCountsCannotOverflowTheLimitCheck() =>
+        Assert.True(CheckCodeLimits.HasTooManyFindings(int.MaxValue, int.MaxValue));
 
     private static string Lines(params string[] lines) => string.Join("\n", lines);
 

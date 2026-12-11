@@ -246,21 +246,24 @@ public sealed class NavigationAndSearchTests
 
             await runner.InTransactionAsync(IsolationLevel.Serializable, async transaction =>
             {
-                var key = await transaction.ExecuteScalarAsync<int>(
-                    $"{insert} OUTPUT INSERTED.{keyColumn} VALUES (@id, @status)",
-                    new DbParameters().Add("id", id, DbType.String, schema.GlobalRecordId.Capacity)
-                        .Add("status", (short)1, DbType.Int16));
+                var key = await TestDatabase.GuardAsync(transaction.Connection, "insert a base row and read its key", () =>
+                    transaction.ExecuteScalarAsync<int>(
+                        $"{insert} OUTPUT INSERTED.{keyColumn} VALUES (@id, @status)",
+                        new DbParameters().Add("id", id, DbType.String, schema.GlobalRecordId.Capacity)
+                            .Add("status", (short)1, DbType.Int16)), transaction.Token);
                 var record = await RecordReader.GetByIdAsync(transaction, loaded, variant);
                 Assert.NotNull(record);
                 Assert.Equal(id, record.GlobalRecordId);
                 Assert.Equal(key, record.UniqueKey);
                 Assert.Equal(1, record.RecStatus);
 
-                Assert.Equal(1, await transaction.ExecuteAsync(
-                    $"{insert} VALUES (@id, @status)",
-                    new DbParameters().Add("id", variant, DbType.String, schema.GlobalRecordId.Capacity)
-                        .Add("status", (short)0, DbType.Int16)));
-                var matches = await transaction.ExecuteScalarAsync<int>(count, new DbParameters().AddLookupText("id", id));
+                Assert.Equal(1, await TestDatabase.GuardAsync(transaction.Connection, "insert a second base row", () =>
+                    transaction.ExecuteAsync(
+                        $"{insert} VALUES (@id, @status)",
+                        new DbParameters().Add("id", variant, DbType.String, schema.GlobalRecordId.Capacity)
+                            .Add("status", (short)0, DbType.Int16)), transaction.Token));
+                var matches = await TestDatabase.GuardAsync(transaction.Connection, "count matching base rows", () =>
+                    transaction.ExecuteScalarAsync<int>(count, new DbParameters().AddLookupText("id", id)), transaction.Token);
                 Assert.Equal(2, matches);
 
                 foreach (var spelling in new[] { id, variant })
@@ -278,11 +281,11 @@ public sealed class NavigationAndSearchTests
             return (loaded, count);
         }, CancellationToken.None);
 
-        await using (var connection = await fixture.Database.OpenAsync())
+        await fixture.Database.RunAsync("count matching base rows", async connection =>
         {
             Assert.Equal(0, await connection.QuerySingleAsync<int>(new CommandDefinition(
                 countSql, Parameters(("id", id, DbType.String)))));
-        }
+        });
 
         Assert.Null(await session.WithConnectionAsync(
             runner => RecordReader.GetByIdAsync(runner, form, id), CancellationToken.None));
@@ -881,98 +884,100 @@ public sealed class NavigationAndSearchTests
         var tables = catalog.Keys.ToArray();
         var baseTable = CatalogSpelling(tables, formName, "Table");
 
-        await using var connection = await fixture.Database.OpenAsync();
-        using var metadata = await connection.QueryMultipleAsync(new CommandDefinition(
-            """
-            SELECT [PageId]
-            FROM [dbo].[metaPages]
-            WHERE [ViewId] = @viewId
-            ORDER BY [Position], [PageId];
-
-            SELECT f.[Name], f.[PageId], ft.[Name], f.[IsEncrypted]
-            FROM [dbo].[metaPages] AS p
-            JOIN [dbo].[metaFields] AS f ON f.[PageId] = p.[PageId] AND f.[ViewId] = p.[ViewId]
-            JOIN [dbo].[metaFieldTypes] AS ft ON ft.[FieldTypeId] = f.[FieldTypeId]
-            WHERE p.[ViewId] = @viewId
-            ORDER BY p.[Position], p.[PageId], CASE WHEN f.[TabIndex] IS NULL THEN 1 ELSE 0 END, f.[TabIndex], f.[FieldId];
-
-            SELECT t.[name], c.[name]
-            FROM sys.tables AS t
-            JOIN sys.columns AS c ON c.[object_id] = t.[object_id]
-            JOIN sys.types AS ty ON ty.[user_type_id] = c.[user_type_id]
-            WHERE t.[schema_id] = SCHEMA_ID(N'dbo') AND ty.[name] IN (N'char', N'nchar', N'varchar', N'nvarchar');
-            """,
-            new { viewId }));
-        var pageIds = await metadata.ReadAsync<int>();
-        var fieldRows = await metadata.ReadAsync<(string Name, int PageId, string TypeName, bool? IsEncrypted)>();
-        var characterColumns = (await metadata.ReadAsync<(string Table, string Column)>()).ToHashSet();
-
-        var pages = new List<PageTable>();
-        foreach (var pageId in pageIds)
+        return await fixture.Database.RunAsync("read the form metadata", async connection =>
         {
-            var table = FindCatalogName(tables, formName + pageId.ToString(CultureInfo.InvariantCulture));
-            if (table is not null)
-            {
-                pages.Add(new PageTable(pageId, table, Invariant($"p{pages.Count}"), catalog[table]));
-            }
-        }
+            using var metadata = await connection.QueryMultipleAsync(new CommandDefinition(
+                """
+                SELECT [PageId]
+                FROM [dbo].[metaPages]
+                WHERE [ViewId] = @viewId
+                ORDER BY [Position], [PageId];
 
-        var pageTables = pages.ToDictionary(page => page.PageId);
-        var pageFields = fieldRows.Select(row => (
-                row.Name, row.PageId, Type: row.TypeName.Replace(" ", string.Empty, StringComparison.Ordinal).ToUpperInvariant(),
-                row.IsEncrypted))
-            .Where(row => row.Type is not ("RECSTATUS" or "UNIQUEKEY" or "FOREIGNKEY" or "GLOBALRECORDID"))
-            .ToArray();
-        var sharedNames = pageFields.GroupBy(row => row.Name, StringComparer.OrdinalIgnoreCase)
-            .Where(group => group.Skip(1).Any())
-            .Select(group => group.Key)
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
-        string[] systemNames = ["UniqueKey", "RecStatus", "GlobalRecordId", "FKEY"];
-        var gridFields = new List<Form.GridField>();
-        foreach (var row in pageFields)
-        {
-            if (string.IsNullOrWhiteSpace(row.Name) || sharedNames.Contains(row.Name) ||
-                systemNames.Contains(row.Name, StringComparer.OrdinalIgnoreCase) ||
-                !pageTables.TryGetValue(row.PageId, out var page))
-            {
-                continue;
-            }
+                SELECT f.[Name], f.[PageId], ft.[Name], f.[IsEncrypted]
+                FROM [dbo].[metaPages] AS p
+                JOIN [dbo].[metaFields] AS f ON f.[PageId] = p.[PageId] AND f.[ViewId] = p.[ViewId]
+                JOIN [dbo].[metaFieldTypes] AS ft ON ft.[FieldTypeId] = f.[FieldTypeId]
+                WHERE p.[ViewId] = @viewId
+                ORDER BY p.[Position], p.[PageId], CASE WHEN f.[TabIndex] IS NULL THEN 1 ELSE 0 END, f.[TabIndex], f.[FieldId];
 
-            var column = FindCatalogName(page.Columns, row.Name);
-            if (column is not null && row.IsEncrypted != true &&
-                IsGridDataType(row.Type, characterColumns.Contains((page.Table, column))))
+                SELECT t.[name], c.[name]
+                FROM sys.tables AS t
+                JOIN sys.columns AS c ON c.[object_id] = t.[object_id]
+                JOIN sys.types AS ty ON ty.[user_type_id] = c.[user_type_id]
+                WHERE t.[schema_id] = SCHEMA_ID(N'dbo') AND ty.[name] IN (N'char', N'nchar', N'varchar', N'nvarchar');
+                """,
+                new { viewId }));
+            var pageIds = await metadata.ReadAsync<int>();
+            var fieldRows = await metadata.ReadAsync<(string Name, int PageId, string TypeName, bool? IsEncrypted)>();
+            var characterColumns = (await metadata.ReadAsync<(string Table, string Column)>()).ToHashSet();
+
+            var pages = new List<PageTable>();
+            foreach (var pageId in pageIds)
             {
-                gridFields.Add(new Form.GridField(row.Name, page.PageId, QuoteName(page.Alias) + "." + QuoteName(column)));
-                if (gridFields.Count == 8)
+                var table = FindCatalogName(tables, formName + pageId.ToString(CultureInfo.InvariantCulture));
+                if (table is not null)
                 {
-                    break;
+                    pages.Add(new PageTable(pageId, table, Invariant($"p{pages.Count}"), catalog[table]));
                 }
             }
-        }
 
-        Assert.NotEmpty(gridFields);
-        Assert.Equal(
-            gridFields.Select(field => field.Name),
-            definition.GetProperty("gridColumns").EnumerateArray().Select(column => column.GetString()));
-
-        var fields = new List<FieldInfo>();
-        foreach (var page in definition.GetProperty("pages").EnumerateArray())
-        {
-            foreach (var field in page.GetProperty("fields").EnumerateArray())
+            var pageTables = pages.ToDictionary(page => page.PageId);
+            var pageFields = fieldRows.Select(row => (
+                    row.Name, row.PageId, Type: row.TypeName.Replace(" ", string.Empty, StringComparison.Ordinal).ToUpperInvariant(),
+                    row.IsEncrypted))
+                .Where(row => row.Type is not ("RECSTATUS" or "UNIQUEKEY" or "FOREIGNKEY" or "GLOBALRECORDID"))
+                .ToArray();
+            var sharedNames = pageFields.GroupBy(row => row.Name, StringComparer.OrdinalIgnoreCase)
+                .Where(group => group.Skip(1).Any())
+                .Select(group => group.Key)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            string[] systemNames = ["UniqueKey", "RecStatus", "GlobalRecordId", "FKEY"];
+            var gridFields = new List<Form.GridField>();
+            foreach (var row in pageFields)
             {
-                var validation = field.GetProperty("validation");
-                var maxLength = validation.GetProperty("maxLength");
-                fields.Add(new FieldInfo(
-                    RequiredString(field, "name"),
-                    RequiredString(field, "fieldType"),
-                    field.GetProperty("pageId").GetInt32(),
-                    validation.GetProperty("readOnly").GetBoolean(),
-                    maxLength.ValueKind == JsonValueKind.Null ? null : maxLength.GetInt32(),
-                    validation.GetProperty("pattern").GetString()));
-            }
-        }
+                if (string.IsNullOrWhiteSpace(row.Name) || sharedNames.Contains(row.Name) ||
+                    systemNames.Contains(row.Name, StringComparer.OrdinalIgnoreCase) ||
+                    !pageTables.TryGetValue(row.PageId, out var page))
+                {
+                    continue;
+                }
 
-        return new Form(formName, viewId, baseTable, pages, fields, gridFields);
+                var column = FindCatalogName(page.Columns, row.Name);
+                if (column is not null && row.IsEncrypted != true &&
+                    IsGridDataType(row.Type, characterColumns.Contains((page.Table, column))))
+                {
+                    gridFields.Add(new Form.GridField(row.Name, page.PageId, QuoteName(page.Alias) + "." + QuoteName(column)));
+                    if (gridFields.Count == 8)
+                    {
+                        break;
+                    }
+                }
+            }
+
+            Assert.NotEmpty(gridFields);
+            Assert.Equal(
+                gridFields.Select(field => field.Name),
+                definition.GetProperty("gridColumns").EnumerateArray().Select(column => column.GetString()));
+
+            var fields = new List<FieldInfo>();
+            foreach (var page in definition.GetProperty("pages").EnumerateArray())
+            {
+                foreach (var field in page.GetProperty("fields").EnumerateArray())
+                {
+                    var validation = field.GetProperty("validation");
+                    var maxLength = validation.GetProperty("maxLength");
+                    fields.Add(new FieldInfo(
+                        RequiredString(field, "name"),
+                        RequiredString(field, "fieldType"),
+                        field.GetProperty("pageId").GetInt32(),
+                        validation.GetProperty("readOnly").GetBoolean(),
+                        maxLength.ValueKind == JsonValueKind.Null ? null : maxLength.GetInt32(),
+                        validation.GetProperty("pattern").GetString()));
+                }
+            }
+
+            return new Form(formName, viewId, baseTable, pages, fields, gridFields);
+        });
 
         static string? FindCatalogName(IReadOnlyList<string> names, string name)
         {
@@ -999,20 +1004,20 @@ public sealed class NavigationAndSearchTests
 
     // Every dbo table with its columns. Names are compared in C#, never in SQL, so the database collation cannot
     // decide a match.
-    private async Task<IReadOnlyDictionary<string, IReadOnlyList<string>>> ReadCatalogAsync()
-    {
-        await using var connection = await fixture.Database.OpenAsync();
-        var rows = await connection.QueryAsync<(string Table, string Column)>(new CommandDefinition(
-            "SELECT t.[name], c.[name] FROM sys.tables AS t " +
-            "JOIN sys.columns AS c ON c.[object_id] = t.[object_id] WHERE t.[schema_id] = SCHEMA_ID(N'dbo')"));
+    private Task<IReadOnlyDictionary<string, IReadOnlyList<string>>> ReadCatalogAsync() =>
+        fixture.Database.RunAsync<IReadOnlyDictionary<string, IReadOnlyList<string>>>("read the catalog columns", async connection =>
+        {
+            var rows = await connection.QueryAsync<(string Table, string Column)>(new CommandDefinition(
+                "SELECT t.[name], c.[name] FROM sys.tables AS t " +
+                "JOIN sys.columns AS c ON c.[object_id] = t.[object_id] WHERE t.[schema_id] = SCHEMA_ID(N'dbo')"));
 
-        return rows
-            .GroupBy(row => row.Table, StringComparer.Ordinal)
-            .ToDictionary(
-                group => group.Key,
-                group => (IReadOnlyList<string>)[.. group.Select(row => row.Column)],
-                StringComparer.Ordinal);
-    }
+            return rows
+                .GroupBy(row => row.Table, StringComparer.Ordinal)
+                .ToDictionary(
+                    group => group.Key,
+                    group => (IReadOnlyList<string>)[.. group.Select(row => row.Column)],
+                    StringComparer.Ordinal);
+        });
 
     private static string CatalogSpelling(IReadOnlyList<string> catalog, string name, string kind)
     {
@@ -1030,19 +1035,19 @@ public sealed class NavigationAndSearchTests
     }
 
     // Every base row of the form in UniqueKey order: the all-records set, and its active subset.
-    private async Task<OrderedKeys> ReadOrderedKeysAsync(Form form)
-    {
-        await using var connection = await fixture.Database.OpenAsync();
-        var stored = await connection.QueryAsync<(int UniqueKey, string GlobalRecordId, int RecStatus)>(
-            new CommandDefinition(
-                "SELECT [UniqueKey], [GlobalRecordId], CAST([RecStatus] AS int) " +
-                $"FROM {QualifiedTable(form.BaseTable)} ORDER BY [UniqueKey]"));
-        var rows = stored.Select(row => new KeyRow(row.UniqueKey, row.GlobalRecordId, row.RecStatus)).ToArray();
+    private Task<OrderedKeys> ReadOrderedKeysAsync(Form form) =>
+        fixture.Database.RunAsync("read the ordered keys", async connection =>
+        {
+            var stored = await connection.QueryAsync<(int UniqueKey, string GlobalRecordId, int RecStatus)>(
+                new CommandDefinition(
+                    "SELECT [UniqueKey], [GlobalRecordId], CAST([RecStatus] AS int) " +
+                    $"FROM {QualifiedTable(form.BaseTable)} ORDER BY [UniqueKey]"));
+            var rows = stored.Select(row => new KeyRow(row.UniqueKey, row.GlobalRecordId, row.RecStatus)).ToArray();
 
-        Assert.All(rows, row => Assert.True(
-            row.RecStatus is 0 or 1, $"Record {row.GlobalRecordId} has RecStatus {row.RecStatus}"));
-        return new OrderedKeys(rows, [.. rows.Where(row => row.RecStatus == 1)]);
-    }
+            Assert.All(rows, row => Assert.True(
+                row.RecStatus is 0 or 1, $"Record {row.GlobalRecordId} has RecStatus {row.RecStatus}"));
+            return new OrderedKeys(rows, [.. rows.Where(row => row.RecStatus == 1)]);
+        });
 
     // The 1-based ordinal of a record in a set ordered by UniqueKey.
     private static int Ordinal(IReadOnlyList<KeyRow> set, string globalRecordId)
@@ -1060,7 +1065,7 @@ public sealed class NavigationAndSearchTests
 
     // The records that satisfy the predicate over the base row LEFT JOINed to every page row, in UniqueKey order,
     // with the requested fields' stored values; the active set unless includeDeleted.
-    private async Task<IReadOnlyList<ExpectedRow>> QueryExpectedAsync(
+    private Task<IReadOnlyList<ExpectedRow>> QueryExpectedAsync(
         Form form,
         string predicate,
         DynamicParameters parameters,
@@ -1077,22 +1082,24 @@ public sealed class NavigationAndSearchTests
         var status = includeDeleted ? string.Empty : "[b].[RecStatus] = 1 AND ";
         var sql = $"SELECT {columns} FROM {form.From} WHERE {status}({predicate}) ORDER BY [b].[UniqueKey]";
 
-        await using var connection = await fixture.Database.OpenAsync();
-        await using var reader = await connection.ExecuteReaderAsync(new CommandDefinition(sql, parameters));
-
-        var rows = new List<ExpectedRow>();
-        while (await reader.ReadAsync())
+        return fixture.Database.RunAsync<IReadOnlyList<ExpectedRow>>("read the expected records", async connection =>
         {
-            var values = new object?[fields.Count];
-            for (var i = 0; i < values.Length; i++)
+            await using var reader = await connection.ExecuteReaderAsync(new CommandDefinition(sql, parameters));
+
+            var rows = new List<ExpectedRow>();
+            while (await reader.ReadAsync())
             {
-                values[i] = await reader.IsDBNullAsync(i + 1) ? null : reader.GetValue(i + 1);
+                var values = new object?[fields.Count];
+                for (var i = 0; i < values.Length; i++)
+                {
+                    values[i] = await reader.IsDBNullAsync(i + 1) ? null : reader.GetValue(i + 1);
+                }
+
+                rows.Add(new ExpectedRow(reader.GetString(0), values));
             }
 
-            rows.Add(new ExpectedRow(reader.GetString(0), values));
-        }
-
-        return rows;
+            return rows;
+        });
     }
 
     private async Task<IReadOnlyList<string>> ExpectedIdsAsync(
@@ -1100,13 +1107,15 @@ public sealed class NavigationAndSearchTests
         [.. (await QueryExpectedAsync(form, predicate, parameters, includeDeleted)).Select(row => row.Id)];
 
     // The non-null values of one field over the active records, in ascending order.
-    private async Task<IReadOnlyList<T>> OrderedValuesAsync<T>(Form form, string field)
+    private Task<IReadOnlyList<T>> OrderedValuesAsync<T>(Form form, string field)
     {
         var column = form.Column(field);
-        await using var connection = await fixture.Database.OpenAsync();
-        var values = await connection.QueryAsync<T>(new CommandDefinition(
-            $"SELECT {column} FROM {form.From} WHERE [b].[RecStatus] = 1 AND {column} IS NOT NULL ORDER BY {column}"));
-        return [.. values];
+        return fixture.Database.RunAsync<IReadOnlyList<T>>("read the ordered field values", async connection =>
+        {
+            var values = await connection.QueryAsync<T>(new CommandDefinition(
+                $"SELECT {column} FROM {form.From} WHERE [b].[RecStatus] = 1 AND {column} IS NOT NULL ORDER BY {column}"));
+            return [.. values];
+        });
     }
 
     // The lower median, so the operand is always a stored value.

@@ -136,7 +136,7 @@ public sealed class TransactionalSaveTests(IntegrationFixture fixture) : IDispos
         Assert.Equal<int?>(1, baseCount);
         Assert.Equal<int?>(1, firstPageCount);
 
-        await using (var connection = await _fixture.Database.OpenAsync(ct))
+        await _fixture.Database.RunAsync("count the rolled-back record's rows", async connection =>
         {
             foreach (var table in tables.AllTables)
             {
@@ -146,7 +146,7 @@ public sealed class TransactionalSaveTests(IntegrationFixture fixture) : IDispos
                     cancellationToken: ct));
                 Assert.True(remaining == 0, $"{table} holds {remaining} row(s) of the rolled-back record");
             }
-        }
+        }, ct);
 
         var after = await ReadSnapshotAsync(tables, ct);
         Assert.Equal(before.BaseCount, after.BaseCount);
@@ -250,15 +250,17 @@ public sealed class TransactionalSaveTests(IntegrationFixture fixture) : IDispos
 
             var connection = step.Transaction.Connection
                 ?? throw new InvalidOperationException("The write transaction has no connection.");
-            var stamps = connection.QuerySingle<(string? Logon, DateTime? Time)>(new CommandDefinition(
-                $"SELECT [LastSaveLogonName], [LastSaveTime] FROM {Quote(tables.BaseTable)} WHERE [GlobalRecordId] = @id",
-                new { id = step.GlobalRecordId }, step.Transaction));
+            var stamps = TestDatabase.Guard(connection, "read the save stamps in the write transaction", () =>
+                connection.QuerySingle<(string? Logon, DateTime? Time)>(new CommandDefinition(
+                    $"SELECT [LastSaveLogonName], [LastSaveTime] FROM {Quote(tables.BaseTable)} WHERE [GlobalRecordId] = @id",
+                    new { id = step.GlobalRecordId }, step.Transaction)));
             Assert.True(stamps.Logon is not null && stamps.Logon != LastSaveLogonSentinel
                 && stamps.Time is not null && stamps.Time != LastSaveTimeSentinel,
                 "Both last-save stamps must be updated in the transaction before the second page.");
-            var firstValue = connection.QuerySingle<string?>(new CommandDefinition(
-                $"SELECT {QuoteColumn(marker.Field)} FROM {Quote(firstPageTable)} WHERE [GlobalRecordId] = @id",
-                new { id = step.GlobalRecordId }, step.Transaction));
+            var firstValue = TestDatabase.Guard(connection, "read the first-page value in the write transaction", () =>
+                connection.QuerySingle<string?>(new CommandDefinition(
+                    $"SELECT {QuoteColumn(marker.Field)} FROM {Quote(firstPageTable)} WHERE [GlobalRecordId] = @id",
+                    new { id = step.GlobalRecordId }, step.Transaction)));
             Assert.True(Equals(updates[marker.Field], firstValue),
                 "The first-page value must be updated in the transaction before the second page.");
             throw forced;
@@ -336,12 +338,14 @@ public sealed class TransactionalSaveTests(IntegrationFixture fixture) : IDispos
             Assert.NotNull(recordId);
             Assert.Empty(audit);
 
-            await using var connection = await _fixture.Database.OpenAsync(ct);
-            foreach (var table in tables.AllTables)
+            await _fixture.Database.RunAsync("count the cancelled record's rows", async connection =>
             {
-                Assert.Equal(0, await connection.ExecuteScalarAsync<int>(new CommandDefinition(
-                    $"SELECT COUNT(*) FROM {Quote(table)} WHERE [GlobalRecordId] = @id", new { id = recordId })));
-            }
+                foreach (var table in tables.AllTables)
+                {
+                    Assert.Equal(0, await connection.ExecuteScalarAsync<int>(new CommandDefinition(
+                        $"SELECT COUNT(*) FROM {Quote(table)} WHERE [GlobalRecordId] = @id", new { id = recordId })));
+                }
+            }, ct);
         }
         catch (Exception failure)
         {
@@ -515,10 +519,12 @@ public sealed class TransactionalSaveTests(IntegrationFixture fixture) : IDispos
                 Assert.True(failure is null,
                     $"Expected an acknowledged commit after cancellation; got {failure?.GetType().Name}.");
                 Assert.Equal(1, rows);
-                await using var connection = await _fixture.Database.OpenAsync(ct);
-                Assert.Equal((short)0, await connection.QuerySingleAsync<short>(new CommandDefinition(
-                    $"SELECT [RecStatus] FROM {Quote(tables.BaseTable)} WHERE [GlobalRecordId] = @id",
-                    new { id = record.GlobalRecordId })));
+                await _fixture.Database.RunAsync("read the committed record's status", async connection =>
+                {
+                    Assert.Equal((short)0, await connection.QuerySingleAsync<short>(new CommandDefinition(
+                        $"SELECT [RecStatus] FROM {Quote(tables.BaseTable)} WHERE [GlobalRecordId] = @id",
+                        new { id = record.GlobalRecordId })));
+                }, ct);
             }
             finally
             {
@@ -908,8 +914,9 @@ public sealed class TransactionalSaveTests(IntegrationFixture fixture) : IDispos
         var id = marked[0][0];
         Assert.True(marked.All(ids => string.Equals(ids[0], id, StringComparison.Ordinal)),
             "The marked page rows do not share one record id.");
-        var statuses = (await connection.QueryAsync<short>(new CommandDefinition(
-            $"SELECT [RecStatus] FROM {Quote(probe.Tables.BaseTable)} WHERE [GlobalRecordId] = @id", new { id }))).ToArray();
+        var statuses = await TestDatabase.GuardAsync(connection, "read the marked record's status", async () =>
+            (await connection.QueryAsync<short>(new CommandDefinition(
+                $"SELECT [RecStatus] FROM {Quote(probe.Tables.BaseTable)} WHERE [GlobalRecordId] = @id", new { id }))).ToArray());
         Assert.True(statuses.Length == 1 && statuses[0] == 1, "The marked record does not have one active base row.");
         var after = await ReadSnapshotAsync(probe.Tables, CancellationToken.None);
         Assert.True(after.BaseCount == probe.Before.BaseCount + 1, "The base table did not gain exactly one row.");
@@ -923,8 +930,9 @@ public sealed class TransactionalSaveTests(IntegrationFixture fixture) : IDispos
 
         foreach (var page in probe.Tables.Pages)
         {
-            var count = await connection.ExecuteScalarAsync<int>(new CommandDefinition(
-                $"SELECT COUNT(*) FROM {Quote(page.Table)} WHERE [GlobalRecordId] = @id", new { id }));
+            var count = await TestDatabase.GuardAsync(connection, "count the marked page rows", () =>
+                connection.ExecuteScalarAsync<int>(new CommandDefinition(
+                    $"SELECT COUNT(*) FROM {Quote(page.Table)} WHERE [GlobalRecordId] = @id", new { id })));
             Assert.True(count == 1, "A page does not have exactly one row for the marked record.");
         }
 
@@ -1004,28 +1012,30 @@ public sealed class TransactionalSaveTests(IntegrationFixture fixture) : IDispos
             var page = tables.Pages[i];
             var field = WritableTextField(PageOf(form, page.PageId), marker.Length, i == 0 ? FirstPageField : null);
             fields.Add(field, marker);
-            var catalog = await connection.QueryAsync<string>(new CommandDefinition(
-                "SELECT [name] FROM sys.columns WHERE [object_id] = OBJECT_ID(@table)",
-                new { table = Quote(page.Table) }, cancellationToken: ct));
-            columns[i] = CatalogSpelling(catalog.AsList(), field);
+            var catalog = await TestDatabase.GuardAsync(connection, "read the page's column catalog", async () =>
+                (await connection.QueryAsync<string>(new CommandDefinition(
+                    "SELECT [name] FROM sys.columns WHERE [object_id] = OBJECT_ID(@table)",
+                    new { table = Quote(page.Table) }, cancellationToken: ct))).AsList(), ct);
+            columns[i] = CatalogSpelling(catalog, field);
         }
 
         return new HttpSaveProbe(tables, await ReadSnapshotAsync(tables, ct), marker, fields, columns);
     }
 
-    private static async Task<string[][]> ReadHttpSaveMarkersAsync(SqlConnection connection, HttpSaveProbe probe)
-    {
-        var marked = new string[probe.Tables.Pages.Count][];
-        for (var i = 0; i < marked.Length; i++)
+    private static Task<string[][]> ReadHttpSaveMarkersAsync(SqlConnection connection, HttpSaveProbe probe) =>
+        TestDatabase.GuardAsync(connection, "find the marked page records", async () =>
         {
-            var table = Quote(probe.Tables.Pages[i].Table);
-            var column = $"[{probe.MarkerColumns[i].Replace("]", "]]", StringComparison.Ordinal)}]";
-            marked[i] = (await connection.QueryAsync<string>(new CommandDefinition(
-                $"SELECT [GlobalRecordId] FROM {table} WHERE {column} = @marker", new { marker = probe.Marker }))).ToArray();
-        }
+            var marked = new string[probe.Tables.Pages.Count][];
+            for (var i = 0; i < marked.Length; i++)
+            {
+                var table = Quote(probe.Tables.Pages[i].Table);
+                var column = $"[{probe.MarkerColumns[i].Replace("]", "]]", StringComparison.Ordinal)}]";
+                marked[i] = (await connection.QueryAsync<string>(new CommandDefinition(
+                    $"SELECT [GlobalRecordId] FROM {table} WHERE {column} = @marker", new { marker = probe.Marker }))).ToArray();
+            }
 
-        return marked;
-    }
+            return marked;
+        });
 
     private static async Task PostAndAssertHttpSaveFailureAsync(ApiHost host, HttpSaveProbe probe, bool unknown, CancellationToken ct)
     {
@@ -1085,18 +1095,20 @@ public sealed class TransactionalSaveTests(IntegrationFixture fixture) : IDispos
         const string countSql = "SELECT COUNT(*) FROM [dbo].[CaseReport]";
         const string rowsSql = "SELECT [UniqueKey] FROM [dbo].[CaseReport] ORDER BY [UniqueKey]";
 
-        await CreateSession().WithConnectionAsync(async runner =>
-        {
-            var available = await runner.ExecuteScalarAsync<int>(countSql);
-            Assert.True(available > maxRows);
+        var ct = CancellationToken.None;
+        await CreateSession().WithConnectionAsync(runner =>
+            TestDatabase.GuardAsync(runner.Connection, "read the bounded rows", async () =>
+            {
+                var available = await runner.ExecuteScalarAsync<int>(countSql);
+                Assert.True(available > maxRows);
 
-            var rows = await runner.QueryRowsAsync(rowsSql, maxRows: maxRows);
-            Assert.Equal(maxRows, rows.Count);
-            Assert.Equal(1, await runner.ExecuteScalarAsync<int>("SELECT 1"));
+                var rows = await runner.QueryRowsAsync(rowsSql, maxRows: maxRows);
+                Assert.Equal(maxRows, rows.Count);
+                Assert.Equal(1, await runner.ExecuteScalarAsync<int>("SELECT 1"));
 
-            await Assert.ThrowsAsync<ArgumentOutOfRangeException>(
-                "maxRows", () => runner.QueryRowsAsync(rowsSql, maxRows: 0));
-        }, CancellationToken.None);
+                await Assert.ThrowsAsync<ArgumentOutOfRangeException>(
+                    "maxRows", () => runner.QueryRowsAsync(rowsSql, maxRows: 0));
+            }, ct), ct);
     }
 
     [Theory]
@@ -1137,60 +1149,59 @@ public sealed class TransactionalSaveTests(IntegrationFixture fixture) : IDispos
 
     // The base table is metaViews.Name and each page table metaViews.Name + PageId, in Position, then PageId,
     // order, each resolved to its catalog spelling the way the store resolves it.
-    private async Task<FormTables> ReadFormTablesAsync(CancellationToken ct)
-    {
-        await using var connection = await _fixture.Database.OpenAsync(ct);
+    private Task<FormTables> ReadFormTablesAsync(CancellationToken ct) =>
+        _fixture.Database.RunAsync("read the form tables", async connection =>
+        {
+            // Names are compared here, not in SQL, so the database collation cannot decide the match.
+            var views = await connection.QueryAsync<(int ViewId, string Name)>(new CommandDefinition(
+                "SELECT [ViewId], [Name] FROM [dbo].[metaViews]", cancellationToken: ct));
+            var view = Assert.Single(views, row => string.Equals(row.Name, SavedForm, StringComparison.Ordinal));
 
-        // Names are compared here, not in SQL, so the database collation cannot decide the match.
-        var views = await connection.QueryAsync<(int ViewId, string Name)>(new CommandDefinition(
-            "SELECT [ViewId], [Name] FROM [dbo].[metaViews]", cancellationToken: ct));
-        var view = Assert.Single(views, row => string.Equals(row.Name, SavedForm, StringComparison.Ordinal));
+            var pages = await connection.QueryAsync<(int PageId, int Position)>(new CommandDefinition(
+                "SELECT [PageId], [Position] FROM [dbo].[metaPages] WHERE [ViewId] = @viewId ORDER BY [Position], [PageId]",
+                new { viewId = view.ViewId },
+                cancellationToken: ct));
 
-        var pages = await connection.QueryAsync<(int PageId, int Position)>(new CommandDefinition(
-            "SELECT [PageId], [Position] FROM [dbo].[metaPages] WHERE [ViewId] = @viewId ORDER BY [Position], [PageId]",
-            new { viewId = view.ViewId },
-            cancellationToken: ct));
+            var catalog = (await connection.QueryAsync<string>(new CommandDefinition(
+                "SELECT [name] FROM sys.tables WHERE [schema_id] = SCHEMA_ID(N'dbo')", cancellationToken: ct))).ToArray();
 
-        var catalog = (await connection.QueryAsync<string>(new CommandDefinition(
-            "SELECT [name] FROM sys.tables WHERE [schema_id] = SCHEMA_ID(N'dbo')", cancellationToken: ct))).ToArray();
-
-        return new FormTables(
-            view.ViewId,
-            CatalogSpelling(catalog, view.Name),
-            [.. pages.Select(page => new PageTable(
-                page.PageId,
-                CatalogSpelling(catalog, view.Name + page.PageId.ToString(CultureInfo.InvariantCulture))))]);
-    }
+            return new FormTables(
+                view.ViewId,
+                CatalogSpelling(catalog, view.Name),
+                [.. pages.Select(page => new PageTable(
+                    page.PageId,
+                    CatalogSpelling(catalog, view.Name + page.PageId.ToString(CultureInfo.InvariantCulture))))]);
+        }, ct);
 
     // An exact match wins; otherwise exactly one table may match ignoring case.
     private static string CatalogSpelling(IReadOnlyList<string> catalog, string name) =>
         catalog.FirstOrDefault(table => string.Equals(table, name, StringComparison.Ordinal))
         ?? Assert.Single(catalog, table => string.Equals(table, name, StringComparison.OrdinalIgnoreCase));
 
-    private async Task<Snapshot> ReadSnapshotAsync(FormTables tables, CancellationToken ct)
-    {
-        await using var connection = await _fixture.Database.OpenAsync(ct);
-
-        var baseCount = await connection.ExecuteScalarAsync<int>(new CommandDefinition(
-            $"SELECT COUNT(*) FROM {Quote(tables.BaseTable)}", cancellationToken: ct));
-
-        var ids = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
-        foreach (var table in tables.AllTables)
+    private Task<Snapshot> ReadSnapshotAsync(FormTables tables, CancellationToken ct) =>
+        _fixture.Database.RunAsync("read the form's record snapshot", async connection =>
         {
-            var rows = await connection.QueryAsync<string>(new CommandDefinition(
-                $"SELECT [GlobalRecordId] FROM {Quote(table)}", cancellationToken: ct));
-            ids.Add(table, new HashSet<string>(rows, StringComparer.Ordinal));
-        }
+            var baseCount = await connection.ExecuteScalarAsync<int>(new CommandDefinition(
+                $"SELECT COUNT(*) FROM {Quote(tables.BaseTable)}", cancellationToken: ct));
 
-        return new Snapshot(baseCount, ids);
-    }
+            var ids = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+            foreach (var table in tables.AllTables)
+            {
+                var rows = await connection.QueryAsync<string>(new CommandDefinition(
+                    $"SELECT [GlobalRecordId] FROM {Quote(table)}", cancellationToken: ct));
+                ids.Add(table, new HashSet<string>(rows, StringComparer.Ordinal));
+            }
+
+            return new Snapshot(baseCount, ids);
+        }, ct);
 
     private static int CountInTransaction(
         SqlConnection connection, SqlTransaction transaction, string table, string globalRecordId) =>
-        connection.ExecuteScalar<int>(new CommandDefinition(
-            $"SELECT COUNT(*) FROM {Quote(table)} WHERE [GlobalRecordId] = @id",
-            new { id = globalRecordId },
-            transaction));
+        TestDatabase.Guard(connection, "count the record's rows in the write transaction", () =>
+            connection.ExecuteScalar<int>(new CommandDefinition(
+                $"SELECT COUNT(*) FROM {Quote(table)} WHERE [GlobalRecordId] = @id",
+                new { id = globalRecordId },
+                transaction)));
 
     private static async Task<(IReadOnlyDictionary<string, object?> Values, RecordMarker Marker)> MarkedValuesAsync(
         SqlServerDataStore store, FormTables tables, bool bothPages = false)
@@ -1246,23 +1257,25 @@ public sealed class TransactionalSaveTests(IntegrationFixture fixture) : IDispos
         var previousIds = before.Ids[tables.BaseTable];
         Assert.True(!previousIds.Contains(recordId), ownershipFailure);
 
-        await using var connection = await _fixture.Database.OpenAsync(ct);
-        var rows = (await connection.QueryAsync<(string Id, int UniqueKey, short RecStatus)>(new CommandDefinition(
-            $"SELECT [GlobalRecordId], [UniqueKey], [RecStatus] FROM {Quote(tables.BaseTable)} WHERE [GlobalRecordId] = @id",
-            new { id = recordId }, cancellationToken: ct))).AsList();
-        if (rows.Count == 0)
+        return await _fixture.Database.RunAsync<OwnedRecord?>("check ownership of the stored record", async connection =>
         {
-            return null;
-        }
+            var rows = (await connection.QueryAsync<(string Id, int UniqueKey, short RecStatus)>(new CommandDefinition(
+                $"SELECT [GlobalRecordId], [UniqueKey], [RecStatus] FROM {Quote(tables.BaseTable)} WHERE [GlobalRecordId] = @id",
+                new { id = recordId }, cancellationToken: ct))).AsList();
+            if (rows.Count == 0)
+            {
+                return null;
+            }
 
-        // Compare the stored id too, so an id alias under the SQL collation cannot bypass the baseline.
-        Assert.True(rows.Count == 1 && string.Equals(rows[0].Id, recordId, StringComparison.Ordinal), ownershipFailure);
-        var row = rows[0];
-        var markers = (await connection.QueryAsync<string?>(new CommandDefinition(
-            $"SELECT {QuoteColumn(marker.Field)} FROM {Quote(tables.Pages[0].Table)} WHERE [GlobalRecordId] = @id",
-            new { id = recordId }, cancellationToken: ct))).AsList();
-        Assert.True(markers.Count == 1 && string.Equals(markers[0], marker.Value, StringComparison.Ordinal), ownershipFailure);
-        return new OwnedRecord(row.UniqueKey, row.RecStatus);
+            // Compare the stored id too, so an id alias under the SQL collation cannot bypass the baseline.
+            Assert.True(rows.Count == 1 && string.Equals(rows[0].Id, recordId, StringComparison.Ordinal), ownershipFailure);
+            var row = rows[0];
+            var markers = (await connection.QueryAsync<string?>(new CommandDefinition(
+                $"SELECT {QuoteColumn(marker.Field)} FROM {Quote(tables.Pages[0].Table)} WHERE [GlobalRecordId] = @id",
+                new { id = recordId }, cancellationToken: ct))).AsList();
+            Assert.True(markers.Count == 1 && string.Equals(markers[0], marker.Value, StringComparison.Ordinal), ownershipFailure);
+            return new OwnedRecord(row.UniqueKey, row.RecStatus);
+        }, ct);
     }
 
     private static string QuoteColumn(string column) => $"[{column.Replace("]", "]]", StringComparison.Ordinal)}]";
@@ -1270,47 +1283,47 @@ public sealed class TransactionalSaveTests(IntegrationFixture fixture) : IDispos
     private const string LastSaveLogonSentinel = "it-last-save-sentinel";
     private static readonly DateTime LastSaveTimeSentinel = new(2001, 2, 3, 4, 5, 6);
 
-    private async Task SetLastSaveSentinelsAsync(
-        FormTables tables, string id, OwnedRecord owned, bool softDelete, CancellationToken ct)
-    {
-        await using var connection = await _fixture.Database.OpenAsync(ct);
-        var statusAssignment = softDelete ? "[RecStatus] = @deleted, " : string.Empty;
-        var rows = await connection.ExecuteAsync(new CommandDefinition(
-            $"UPDATE {Quote(tables.BaseTable)} SET {statusAssignment}[LastSaveLogonName] = @logon, [LastSaveTime] = @time "
-            + "WHERE [GlobalRecordId] = @id AND [UniqueKey] = @key",
-            new { id, key = owned.UniqueKey, deleted = (short)0, logon = LastSaveLogonSentinel, time = LastSaveTimeSentinel },
-            cancellationToken: ct));
-        Assert.Equal(1, rows);
-    }
-
-    private async Task<IReadOnlyList<RowSnapshot>> ReadStoredRowsAsync(FormTables tables, string id, CancellationToken ct)
-    {
-        await using var connection = await _fixture.Database.OpenAsync(ct);
-        var snapshot = new List<RowSnapshot>();
-        foreach (var table in tables.AllTables)
+    private Task SetLastSaveSentinelsAsync(
+        FormTables tables, string id, OwnedRecord owned, bool softDelete, CancellationToken ct) =>
+        _fixture.Database.RunAsync("set the stored record's save stamps", async connection =>
         {
-            var qualified = Quote(table);
-            var columns = (await connection.QueryAsync<string>(new CommandDefinition(
-                "SELECT [name] FROM sys.columns WHERE [object_id] = OBJECT_ID(@table) ORDER BY [column_id]",
-                new { table = qualified }, cancellationToken: ct))).AsList();
-            Assert.True(columns.Count > 0, "The catalog did not contain the recorded table's columns.");
-            var projection = string.Join(", ", columns.Select(QuoteColumn));
-            await using var reader = await connection.ExecuteReaderAsync(new CommandDefinition(
-                $"SELECT {projection} FROM {qualified} WHERE [GlobalRecordId] = @id",
-                new { id }, cancellationToken: ct));
-            Assert.True(await reader.ReadAsync(ct), "The snapshot is missing a base or page row.");
-            var cells = new Dictionary<string, object?>(StringComparer.Ordinal);
-            for (var i = 0; i < columns.Count; i++)
+            var statusAssignment = softDelete ? "[RecStatus] = @deleted, " : string.Empty;
+            var rows = await connection.ExecuteAsync(new CommandDefinition(
+                $"UPDATE {Quote(tables.BaseTable)} SET {statusAssignment}[LastSaveLogonName] = @logon, [LastSaveTime] = @time "
+                + "WHERE [GlobalRecordId] = @id AND [UniqueKey] = @key",
+                new { id, key = owned.UniqueKey, deleted = (short)0, logon = LastSaveLogonSentinel, time = LastSaveTimeSentinel },
+                cancellationToken: ct));
+            Assert.Equal(1, rows);
+        }, ct);
+
+    private Task<IReadOnlyList<RowSnapshot>> ReadStoredRowsAsync(FormTables tables, string id, CancellationToken ct) =>
+        _fixture.Database.RunAsync<IReadOnlyList<RowSnapshot>>("read the stored record rows", async connection =>
+        {
+            var snapshot = new List<RowSnapshot>();
+            foreach (var table in tables.AllTables)
             {
-                cells.Add(columns[i], reader.IsDBNull(i) ? null : reader.GetValue(i));
+                var qualified = Quote(table);
+                var columns = (await connection.QueryAsync<string>(new CommandDefinition(
+                    "SELECT [name] FROM sys.columns WHERE [object_id] = OBJECT_ID(@table) ORDER BY [column_id]",
+                    new { table = qualified }, cancellationToken: ct))).AsList();
+                Assert.True(columns.Count > 0, "The catalog did not contain the recorded table's columns.");
+                var projection = string.Join(", ", columns.Select(QuoteColumn));
+                await using var reader = await connection.ExecuteReaderAsync(new CommandDefinition(
+                    $"SELECT {projection} FROM {qualified} WHERE [GlobalRecordId] = @id",
+                    new { id }, cancellationToken: ct));
+                Assert.True(await reader.ReadAsync(ct), "The snapshot is missing a base or page row.");
+                var cells = new Dictionary<string, object?>(StringComparer.Ordinal);
+                for (var i = 0; i < columns.Count; i++)
+                {
+                    cells.Add(columns[i], reader.IsDBNull(i) ? null : reader.GetValue(i));
+                }
+
+                Assert.False(await reader.ReadAsync(ct), "The snapshot has duplicate base or page rows.");
+                snapshot.Add(new RowSnapshot(table, cells));
             }
 
-            Assert.False(await reader.ReadAsync(ct), "The snapshot has duplicate base or page rows.");
-            snapshot.Add(new RowSnapshot(table, cells));
-        }
-
-        return snapshot;
-    }
+            return snapshot;
+        }, ct);
 
     private static void AssertLastSaveSentinels(RowSnapshot row, short expectedStatus)
     {

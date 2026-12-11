@@ -81,7 +81,11 @@ public interface IDataStore
     /// <summary>Reads the form's check-code program from <c>metaViews.CheckCode</c>.</summary>
     /// <param name="viewId">The <c>metaViews.ViewId</c> of the form.</param>
     /// <param name="ct">Cancels the call.</param>
-    /// <returns>The program text as stored, or null when the form has no program.</returns>
+    /// <returns>
+    /// The exact text within <see cref="CheckCodeLimits.MaxProgramLength"/>, or null for missing or in-limit blank text.
+    /// Oversized text is represented by its first <see cref="CheckCodeLimits.MaxProgramLength"/> plus one UTF-16 code
+    /// units, even if blank. The interpreter rejects this prefix without running it.
+    /// </returns>
     /// <exception cref="EpiInfo.Domain.Exceptions.FormNotFoundException"><paramref name="viewId"/> is not in <c>metaViews</c>.</exception>
     /// <exception cref="EpiInfo.Domain.Exceptions.DataStoreUnavailableException">The database cannot serve the call.</exception>
     Task<string?> GetCheckCodeAsync(int viewId, CancellationToken ct);              // null when the form has no program

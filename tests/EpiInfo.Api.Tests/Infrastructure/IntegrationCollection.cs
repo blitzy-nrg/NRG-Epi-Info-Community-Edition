@@ -84,7 +84,7 @@ public sealed class IntegrationFixture
         }
         catch (Exception e)
         {
-            throw Unavailable(TestDatabase.HostLabel(resolved.DataSource), Describe(e));
+            throw Unavailable(TestDatabase.HostLabel(resolved.DataSource), TestDatabase.DescribeFailure(e));
         }
 
         if (check.Failures.Count > 0)
@@ -137,12 +137,6 @@ public sealed class IntegrationFixture
         return new IdentityCheck(failures,
             failures.Count == 0 ? ids.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase) : EmptyViewIds);
     }
-
-    // SqlClient messages can quote object names or values, so only the exception type and the SQL Server error
-    // number are reported, and the original exception is not attached as InnerException, whose message xUnit
-    // would print.
-    private static string Describe(Exception e) =>
-        e is SqlException sql ? $"{nameof(SqlException)} {sql.Number}" : e.GetType().Name;
 
     private static InvalidOperationException Unavailable(string hostLabel, string reason) =>
         new($"SQL Server at SQL_HOST={hostLabel} is unreachable, is not EpiRehearsal, or EpiRehearsal is not loaded ({reason})");

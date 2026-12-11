@@ -95,6 +95,96 @@ public sealed record FieldEventResponse(
         Array.Empty<Diagnostic>());
 }
 
+/// <summary>Shared limits for reading, analysing and running check code.</summary>
+public static class CheckCodeLimits
+{
+    /// <summary>The maximum program length in UTF-16 code units.</summary>
+    public const int MaxProgramLength = 262_144;
+
+    /// <summary>
+    /// The most diagnostics reported for an admitted program's analysis or one field event. A program whose parse
+    /// findings plus event sections exceed this limit is not analysed or run. Sections count because the form
+    /// definition can add one warning per section. A field event whose run would exceed the limit is not run.
+    /// </summary>
+    public const int MaxDiagnostics = 4_096;
+
+    /// <summary>
+    /// The work units one field event may use. Each executed statement and each evaluated operand value (identifier
+    /// value, string literal, missing or false) costs one unit. Text operands also cost their UTF-16 length. Values
+    /// are charged before use to bound work such as trimming, conversion, parsing and comparison.
+    /// </summary>
+    public const int MaxEvaluationWork = 16_777_216;
+
+    /// <summary>The diagnostic command when the warning applies to the program as a whole.</summary>
+    public const string Command = "CHECKCODE";
+
+    /// <summary>The fixed message for a program that exceeds the length limit.</summary>
+    public const string ProgramTooLongMessage =
+        "Check code is longer than 262144 UTF-16 code units; it was not analysed or run.";
+
+    /// <summary>The fixed message for a program that exceeds the combined findings and sections limit.</summary>
+    public const string TooManyFindingsMessage =
+        "Check code has more than 4096 findings and event sections; they are not listed and it is not run.";
+
+    /// <summary>The fixed message for a field event that exceeds the evaluation work limit.</summary>
+    public const string EventWorkExceededMessage =
+        "The field event exceeds the check-code evaluation work limit; it was not run.";
+
+    /// <summary>The fixed message for a field event that would exceed the diagnostics limit.</summary>
+    public const string EventDiagnosticsExceededMessage =
+        "The field event would report more than 4096 check-code diagnostics; it was not run.";
+
+    /// <summary>Determines whether <paramref name="program"/> exceeds the length limit, including whitespace.</summary>
+    public static bool IsTooLong(string? program) => program is { Length: > MaxProgramLength };
+
+    /// <summary>Determines whether the parse findings and event sections together exceed the limit.</summary>
+    public static bool HasTooManyFindings(int findings, int sections) => (long)findings + sections > MaxDiagnostics;
+
+    /// <summary>Returns the only warning for an oversized program, without quoting its text.</summary>
+    /// <param name="form">The form whose program was rejected.</param>
+    /// <returns>A program-level warning with no source line.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="form"/> is null.</exception>
+    public static Diagnostic ProgramTooLong(string form)
+    {
+        ArgumentNullException.ThrowIfNull(form);
+
+        return new(DiagnosticSeverity.Warning, form, null, Command, ProgramTooLongMessage);
+    }
+
+    /// <summary>Returns the only warning for a program with too many findings and event sections.</summary>
+    /// <param name="form">The form whose program was rejected.</param>
+    /// <returns>A program-level warning with no source line.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="form"/> is null.</exception>
+    public static Diagnostic TooManyFindings(string form)
+    {
+        ArgumentNullException.ThrowIfNull(form);
+
+        return new(DiagnosticSeverity.Warning, form, null, Command, TooManyFindingsMessage);
+    }
+
+    /// <summary>Returns the only warning for an event that exceeds the evaluation work limit.</summary>
+    /// <param name="form">The form whose event was abandoned.</param>
+    /// <returns>An event-level warning with no source line.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="form"/> is null.</exception>
+    public static Diagnostic EventWorkExceeded(string form)
+    {
+        ArgumentNullException.ThrowIfNull(form);
+
+        return new(DiagnosticSeverity.Warning, form, null, Command, EventWorkExceededMessage);
+    }
+
+    /// <summary>Returns the only warning for an event that would exceed the diagnostics limit.</summary>
+    /// <param name="form">The form whose event was abandoned.</param>
+    /// <returns>An event-level warning with no source line.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="form"/> is null.</exception>
+    public static Diagnostic EventDiagnosticsExceeded(string form)
+    {
+        ArgumentNullException.ThrowIfNull(form);
+
+        return new(DiagnosticSeverity.Warning, form, null, Command, EventDiagnosticsExceededMessage);
+    }
+}
+
 /// <summary>The one place that matches and produces the wire names of <see cref="FieldEventName"/>.</summary>
 public static class FieldEventNames
 {

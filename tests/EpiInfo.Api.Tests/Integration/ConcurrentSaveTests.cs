@@ -669,25 +669,35 @@ public sealed class ConcurrentSaveTests
         {
             // Let both PUTs finish the service's validation pre-read before either can take its exclusive row lock.
             // This SQL transaction only holds the form lock and releases it on disposal; it writes no rows.
-            await using var gate = (SqlTransaction)await connection.BeginTransactionAsync(ct);
-            var acquired = await connection.ExecuteScalarAsync<int>(new CommandDefinition(
-                RecordWriter.AppLockStatement, new { res = resource }, gate, ProbeTimeoutSeconds, cancellationToken: ct));
-            Assert.True(acquired >= 0, $"Round {plan.Round}: the test could not hold the form lock before sending the PUTs");
-            puts = Task.WhenAll(
-                UpdateAsync(client, path, f2, f3, plan.A, $"PUT A of round {plan.Round}", ct),
-                UpdateAsync(client, path, f2, f3, plan.B, $"PUT B of round {plan.Round}", ct));
-
-            // Neither exclusive request can complete while the gate owns the form lock.
-            var elapsed = Stopwatch.StartNew();
-            while (elapsed.Elapsed < HoldBudget && !puts.IsCompleted && commands.Failure is null)
+            var gate = (SqlTransaction)await TestDatabase.GuardAsync(connection, "begin the form lock transaction",
+                () => connection.BeginTransactionAsync(ct).AsTask(), ct);
+            try
             {
-                if (commands.CountAppLockWaiters(connection) == 2)
-                {
-                    bothWaiting = true;
-                    break;
-                }
+                var acquired = await TestDatabase.GuardAsync(connection, "acquire the form lock",
+                    () => connection.ExecuteScalarAsync<int>(new CommandDefinition(
+                        RecordWriter.AppLockStatement, new { res = resource }, gate, ProbeTimeoutSeconds, cancellationToken: ct)), ct);
+                Assert.True(acquired >= 0, $"Round {plan.Round}: the test could not hold the form lock before sending the PUTs");
+                puts = Task.WhenAll(
+                    UpdateAsync(client, path, f2, f3, plan.A, $"PUT A of round {plan.Round}", ct),
+                    UpdateAsync(client, path, f2, f3, plan.B, $"PUT B of round {plan.Round}", ct));
 
-                await Task.Delay(PollInterval, ct);
+                // Neither exclusive request can complete while the gate owns the form lock.
+                var elapsed = Stopwatch.StartNew();
+                while (elapsed.Elapsed < HoldBudget && !puts.IsCompleted && commands.Failure is null)
+                {
+                    if (commands.CountAppLockWaiters(connection) == 2)
+                    {
+                        bothWaiting = true;
+                        break;
+                    }
+
+                    await Task.Delay(PollInterval, ct);
+                }
+            }
+            finally
+            {
+                await TestDatabase.GuardAsync(connection, "dispose the form lock transaction",
+                    () => gate.DisposeAsync().AsTask(), ct);
             }
         }
         finally
@@ -940,16 +950,14 @@ public sealed class ConcurrentSaveTests
         && field.Pattern is null
         && (field.MaxLength is null || field.MaxLength >= LongestValueLength);
 
-    private async Task<Dictionary<string, string[]>> ReadCatalogAsync(CancellationToken ct)
-    {
-        await using var connection = await fixture.Database.OpenAsync(ct);
-        return (await connection.QueryAsync<(string TableName, string ColumnName)>(new CommandDefinition(
+    private Task<Dictionary<string, string[]>> ReadCatalogAsync(CancellationToken ct) =>
+        fixture.Database.RunAsync("read the table catalog", async connection =>
+            (await connection.QueryAsync<(string TableName, string ColumnName)>(new CommandDefinition(
                 "SELECT t.[name] AS [TableName], c.[name] AS [ColumnName] FROM sys.tables AS t " +
                 "JOIN sys.columns AS c ON c.[object_id] = t.[object_id] WHERE t.[schema_id] = SCHEMA_ID(N'dbo')",
                 cancellationToken: ct)))
             .GroupBy(row => row.TableName, StringComparer.Ordinal)
-            .ToDictionary(group => group.Key, group => group.Select(row => row.ColumnName).ToArray(), StringComparer.Ordinal);
-    }
+            .ToDictionary(group => group.Key, group => group.Select(row => row.ColumnName).ToArray(), StringComparer.Ordinal), ct);
 
     private static string ResolvePageTable(IEnumerable<string> tableNames, FormInfo form, PageInfo page) =>
         CatalogSpelling(tableNames, form.Name + page.PageId.ToString(CultureInfo.InvariantCulture), "table");
@@ -1001,44 +1009,49 @@ public sealed class ConcurrentSaveTests
 
     private static Task<(string? F2, string? F3, DateTime? LastSaveTime)> ReadStoredRowAsync(
         SqlConnection connection, StoredRowQuery stored, string id, CancellationToken ct) =>
-        connection.QuerySingleAsync<(string?, string?, DateTime?)>(new CommandDefinition(stored.Sql, new { id }, cancellationToken: ct));
+        TestDatabase.GuardAsync(connection, "read the stored row",
+            () => connection.QuerySingleAsync<(string?, string?, DateTime?)>(
+                new CommandDefinition(stored.Sql, new { id }, cancellationToken: ct)), ct);
 
-    private static async Task<ActiveKey[]> ReadActiveKeysAsync(SqlConnection connection, StoredRowQuery stored, CancellationToken ct) =>
-        (await connection.QueryAsync<ActiveKey>(new CommandDefinition(stored.ActiveKeysSql, cancellationToken: ct))).ToArray();
+    private static Task<ActiveKey[]> ReadActiveKeysAsync(SqlConnection connection, StoredRowQuery stored, CancellationToken ct) =>
+        TestDatabase.GuardAsync(connection, "read the active keys", async () =>
+            (await connection.QueryAsync<ActiveKey>(new CommandDefinition(stored.ActiveKeysSql, cancellationToken: ct))).ToArray(), ct);
 
-    private static async Task<OwnershipKeys> ReadOwnershipKeysAsync(
-        SqlConnection connection, StoredRowQuery stored, CancellationToken ct)
-    {
-        // Keep every row so the comparison also catches unexpected duplicates; SQL orders the base by its primary key.
-        var baseKeys = await connection.QueryAsync<(string GlobalRecordId, int UniqueKey)>(new CommandDefinition(
-            stored.BaseKeysSql, cancellationToken: ct));
-        return new OwnershipKeys(baseKeys.ToArray(), await ReadPageIdsAsync(stored.FirstPageIdsSql),
-            await ReadPageIdsAsync(stored.SecondPageIdsSql));
+    private static Task<OwnershipKeys> ReadOwnershipKeysAsync(
+        SqlConnection connection, StoredRowQuery stored, CancellationToken ct) =>
+        TestDatabase.GuardAsync(connection, "read the ownership keys", async () =>
+        {
+            // Keep every row so the comparison also catches unexpected duplicates; SQL orders the base by its primary key.
+            var baseKeys = await connection.QueryAsync<(string GlobalRecordId, int UniqueKey)>(new CommandDefinition(
+                stored.BaseKeysSql, cancellationToken: ct));
+            return new OwnershipKeys(baseKeys.ToArray(), await ReadPageIdsAsync(stored.FirstPageIdsSql),
+                await ReadPageIdsAsync(stored.SecondPageIdsSql));
 
-        async Task<string[]> ReadPageIdsAsync(string sql) =>
-            (await connection.QueryAsync<string>(new CommandDefinition(sql, cancellationToken: ct)))
-                .Order(StringComparer.Ordinal).ToArray();
-    }
+            async Task<string[]> ReadPageIdsAsync(string sql) =>
+                (await connection.QueryAsync<string>(new CommandDefinition(sql, cancellationToken: ct)))
+                    .Order(StringComparer.Ordinal).ToArray();
+        }, ct);
 
     private static bool IsOnlyNewPageKey(string[] before, string[] after, string id) =>
         !before.Contains(id, StringComparer.Ordinal)
         && after.SequenceEqual(before.Append(id).Order(StringComparer.Ordinal), StringComparer.Ordinal);
 
-    private static async Task<UpdateBaseline> ReadUpdateBaselineAsync(
-        SqlConnection connection, StoredRowQuery stored, string id, string marker, CancellationToken ct)
-    {
-        var position = await connection.QuerySingleOrDefaultAsync<ActivePosition>(new CommandDefinition(
-            stored.OwnedPositionSql, new { id, marker }, cancellationToken: ct));
-        Assert.True(position is not null, "The active record with the test's marker was not found by SQL");
-        var keys = await ReadActiveKeysAsync(connection, stored, ct);
-        var matches = keys.Where(key => key.GlobalRecordId == id).Take(2).ToArray();
-        Assert.True(matches.Length == 1, "SQL did not find exactly one active row for the owned id");
-        var searchKey = matches[0];
-        Assert.Equal(position.Position, searchKey.Position);
-        Assert.Equal(position.UniqueKey, searchKey.UniqueKey);
-        Assert.Equal(position.Count, keys.Length);
-        return new UpdateBaseline(position, searchKey.Position, await ReadStoredRowAsync(connection, stored, id, ct));
-    }
+    private static Task<UpdateBaseline> ReadUpdateBaselineAsync(
+        SqlConnection connection, StoredRowQuery stored, string id, string marker, CancellationToken ct) =>
+        TestDatabase.GuardAsync(connection, "read the update baseline", async () =>
+        {
+            var position = await connection.QuerySingleOrDefaultAsync<ActivePosition>(new CommandDefinition(
+                stored.OwnedPositionSql, new { id, marker }, cancellationToken: ct));
+            Assert.True(position is not null, "The active record with the test's marker was not found by SQL");
+            var keys = await ReadActiveKeysAsync(connection, stored, ct);
+            var matches = keys.Where(key => key.GlobalRecordId == id).Take(2).ToArray();
+            Assert.True(matches.Length == 1, "SQL did not find exactly one active row for the owned id");
+            var searchKey = matches[0];
+            Assert.Equal(position.Position, searchKey.Position);
+            Assert.Equal(position.UniqueKey, searchKey.UniqueKey);
+            Assert.Equal(position.Count, keys.Length);
+            return new UpdateBaseline(position, searchKey.Position, await ReadStoredRowAsync(connection, stored, id, ct));
+        }, ct);
 
     private static string CatalogSpelling(IEnumerable<string> names, string wanted, string kind)
     {

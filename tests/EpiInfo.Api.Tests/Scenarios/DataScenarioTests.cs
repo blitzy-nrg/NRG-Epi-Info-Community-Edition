@@ -300,10 +300,13 @@ internal static class ScenarioApi
     {
         ArgumentNullException.ThrowIfNull(connection);
 
-        var names = (await connection.QueryAsync<string>(new CommandDefinition(
-            "SELECT [Name] FROM [dbo].[metaViews] WHERE [ViewId] = @viewId", new { viewId }, cancellationToken: ct))).ToList();
-        Assert.True(names.Count == 1, $"metaViews holds {names.Count} rows with ViewId {viewId}; expected one");
-        return names[0];
+        return await TestDatabase.GuardAsync(connection, "read the form name", async () =>
+        {
+            var names = (await connection.QueryAsync<string>(new CommandDefinition(
+                "SELECT [Name] FROM [dbo].[metaViews] WHERE [ViewId] = @viewId", new { viewId }, cancellationToken: ct))).ToList();
+            Assert.True(names.Count == 1, $"metaViews holds {names.Count} rows with ViewId {viewId}; expected one");
+            return names[0];
+        }, ct);
     }
 
     /// <summary>
@@ -345,13 +348,16 @@ internal static class ScenarioApi
         ArgumentNullException.ThrowIfNull(connection);
         ArgumentNullException.ThrowIfNull(formName);
 
-        var pageIds = await connection.QueryAsync<int>(new CommandDefinition(
-            "SELECT [PageId] FROM [dbo].[metaPages] WHERE [ViewId] = @viewId ORDER BY [Position], [PageId]",
-            new { viewId },
-            cancellationToken: ct));
-        var tables = pageIds.Select(pageId => formName + pageId.ToString(CultureInfo.InvariantCulture)).ToList();
-        Assert.True(tables.Count > 0, $"metaPages holds no page for {formName} (ViewId {viewId})");
-        return tables.AsReadOnly();
+        return await TestDatabase.GuardAsync(connection, "read the page tables", async () =>
+        {
+            var pageIds = await connection.QueryAsync<int>(new CommandDefinition(
+                "SELECT [PageId] FROM [dbo].[metaPages] WHERE [ViewId] = @viewId ORDER BY [Position], [PageId]",
+                new { viewId },
+                cancellationToken: ct));
+            var tables = pageIds.Select(pageId => formName + pageId.ToString(CultureInfo.InvariantCulture)).ToList();
+            Assert.True(tables.Count > 0, $"metaPages holds no page for {formName} (ViewId {viewId})");
+            return tables.AsReadOnly();
+        }, ct);
     }
 
     /// <summary>
@@ -366,27 +372,30 @@ internal static class ScenarioApi
         ArgumentNullException.ThrowIfNull(table);
         ArgumentNullException.ThrowIfNull(globalRecordId);
 
-        var rows = await connection.QueryAsync(new CommandDefinition(
-            $"SELECT * FROM [dbo].{Quote(table)} WHERE [GlobalRecordId] = @id",
-            new { id = globalRecordId },
-            cancellationToken: ct));
-
-        var read = new List<IReadOnlyDictionary<string, object?>>();
-        foreach (IDictionary<string, object?> row in rows)
+        return await TestDatabase.GuardAsync(connection, "read the scenario record", async () =>
         {
-            var columns = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
-            foreach (var (column, value) in row)
+            var rows = await connection.QueryAsync(new CommandDefinition(
+                $"SELECT * FROM [dbo].{Quote(table)} WHERE [GlobalRecordId] = @id",
+                new { id = globalRecordId },
+                cancellationToken: ct));
+
+            var read = new List<IReadOnlyDictionary<string, object?>>();
+            foreach (IDictionary<string, object?> row in rows)
             {
-                Assert.True(
-                    columns.TryAdd(column, value is DBNull ? null : value),
-                    $"[dbo].{Quote(table)} has two columns named {column} ignoring case");
+                var columns = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
+                foreach (var (column, value) in row)
+                {
+                    Assert.True(
+                        columns.TryAdd(column, value is DBNull ? null : value),
+                        $"[dbo].{Quote(table)} has two columns named {column} ignoring case");
+                }
+
+                read.Add(columns.AsReadOnly());
             }
 
-            read.Add(columns.AsReadOnly());
-        }
-
-        Assert.True(read.Count <= 1, $"[dbo].{Quote(table)} holds {read.Count} rows for record {globalRecordId}");
-        return read.Count == 0 ? null : read[0];
+            Assert.True(read.Count <= 1, $"[dbo].{Quote(table)} holds {read.Count} rows for record {globalRecordId}");
+            return read.Count == 0 ? null : read[0];
+        }, ct);
     }
 
     /// <summary>True when both rows are absent, or both hold the same columns with equal values.</summary>
@@ -705,9 +714,10 @@ public sealed class DataScenarioTests : IAsyncLifetime
         IReadOnlyList<string> tables = [baseTable, .. await ScenarioApi.PageTablesAsync(connection, viewId, baseTable, ct)];
 
         var seededIds = SeededRows.For(form).Select(row => row.GlobalRecordId).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var seededKeys = (await connection.QueryAsync<(int UniqueKey, string GlobalRecordId)>(new CommandDefinition(
+        var seededKeys = (await TestDatabase.GuardAsync(connection, "read the seeded record keys", () =>
+            connection.QueryAsync<(int UniqueKey, string GlobalRecordId)>(new CommandDefinition(
                 $"SELECT [UniqueKey], [GlobalRecordId] FROM [dbo].{ScenarioApi.Quote(baseTable)} ORDER BY [UniqueKey]",
-                cancellationToken: ct)))
+                cancellationToken: ct)), ct))
             .Where(row => seededIds.Contains(row.GlobalRecordId))
             .ToList();
         Assert.True(
@@ -783,9 +793,10 @@ public sealed class DataScenarioTests : IAsyncLifetime
         var deletedIds = SeededRows.Deleted(form).Select(row => row.GlobalRecordId).ToHashSet(StringComparer.OrdinalIgnoreCase);
         Assert.True(deletedIds.Count > 0, $"{label}: the seed scripts hold no soft-deleted {form} record");
 
-        var candidates = (await connection.QueryAsync<(int UniqueKey, string GlobalRecordId, short RecStatus)>(new CommandDefinition(
+        var candidates = (await TestDatabase.GuardAsync(connection, "read the deleted record candidates", () =>
+            connection.QueryAsync<(int UniqueKey, string GlobalRecordId, short RecStatus)>(new CommandDefinition(
                 $"SELECT [UniqueKey], [GlobalRecordId], [RecStatus] FROM [dbo].{quotedBase} ORDER BY [UniqueKey]",
-                cancellationToken: ct)))
+                cancellationToken: ct)), ct))
             .Where(row => deletedIds.Contains(row.GlobalRecordId))
             .ToList();
         Assert.True(candidates.Count > 0, $"{label}: [dbo].{quotedBase} holds none of the seeded soft-deleted records");
@@ -1043,8 +1054,9 @@ public sealed class DataScenarioTests : IAsyncLifetime
         return CellSeparator.Split(inner).Select(cell => cell.Trim()).ToList();
     }
 
-    private static async Task<int> CountAsync(SqlConnection connection, string sql, object? parameters, CancellationToken ct) =>
-        await connection.ExecuteScalarAsync<int>(new CommandDefinition(sql, parameters, cancellationToken: ct));
+    private static Task<int> CountAsync(SqlConnection connection, string sql, object? parameters, CancellationToken ct) =>
+        TestDatabase.GuardAsync(connection, "count the scenario rows", () =>
+            connection.ExecuteScalarAsync<int>(new CommandDefinition(sql, parameters, cancellationToken: ct)), ct);
 
     private static string RecordPath(int viewId, string globalRecordId) =>
         Invariant($"/api/forms/{viewId}/records/{Uri.EscapeDataString(globalRecordId)}");

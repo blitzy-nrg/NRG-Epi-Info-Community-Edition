@@ -22,10 +22,10 @@ public sealed record CheckCodeBlock(string Field, string Event, int Line);
 /// </summary>
 /// <remarks>
 /// <para>
-/// A shared cache maps each nonblank program string instance to its immutable parse result without keeping the
-/// string alive. The interpreter holds no evaluation state: <see cref="Run"/> builds a fresh context from that
-/// call's arguments. One instance is safe to share across concurrent requests, and a call's result never depends
-/// on an earlier call.
+/// A shared cache maps each nonblank program string within the length limit to its immutable parse result without
+/// keeping the string alive. The interpreter holds no evaluation state: <see cref="Run"/> builds a fresh context
+/// from that call's arguments. One instance is safe to share across concurrent requests, and a call's result
+/// never depends on an earlier call.
 /// </para>
 /// <para>
 /// The members are virtual so that a test host can substitute a subclass, for example one that throws, without
@@ -38,14 +38,23 @@ public class CheckCodeInterpreter : ICheckCodeInterpreter
 
     /// <inheritdoc />
     /// <remarks>
-    /// Returns the parse findings of the whole program in line order: a warning for each construct that is skipped and
-    /// one info for each <c>GEOCODE</c>. Parsing never throws, so no program text makes this call throw, and it never
-    /// reports an error: errors arise only while a section runs.
+    /// For programs within the limits, returns the parse findings of the whole program in line order: a warning for
+    /// each construct that is skipped and one info for each <c>GEOCODE</c>. Parsing never throws, so no program text
+    /// makes this call throw, and it never reports an error: errors arise only while a section runs.
+    /// A program longer than <see cref="CheckCodeLimits.MaxProgramLength"/> yields only
+    /// <see cref="CheckCodeLimits.ProgramTooLong"/> without being parsed, and one whose findings and event sections
+    /// together exceed <see cref="CheckCodeLimits.MaxDiagnostics"/> yields only
+    /// <see cref="CheckCodeLimits.TooManyFindings"/>.
     /// </remarks>
     /// <exception cref="ArgumentNullException"><paramref name="formName"/> is null.</exception>
     public virtual IReadOnlyList<Diagnostic> Analyze(string formName, string? program)
     {
         ArgumentNullException.ThrowIfNull(formName);
+
+        if (CheckCodeLimits.IsTooLong(program))
+        {
+            return [CheckCodeLimits.ProgramTooLong(formName)];
+        }
 
         if (string.IsNullOrWhiteSpace(program))
         {
@@ -53,14 +62,17 @@ public class CheckCodeInterpreter : ICheckCodeInterpreter
         }
 
         ParsedProgram parsed = GetParsedProgram(program);
-        return parsed.Diagnostics.Select(diagnostic => diagnostic.ToDiagnostic(formName)).ToArray();
+        return HasTooManyFindings(parsed)
+            ? [CheckCodeLimits.TooManyFindings(formName)]
+            : parsed.Diagnostics.Select(diagnostic => diagnostic.ToDiagnostic(formName)).ToArray();
     }
 
     /// <inheritdoc />
     /// <remarks>
     /// <c>FieldBefore</c>, <c>FieldAfter</c> and <c>FieldClick</c> select the <c>Before</c>, <c>After</c> and
-    /// <c>Click</c> sections. A null or blank program, like a field with no matching block, gives
-    /// <see cref="FieldEventResponse.Empty"/>.
+    /// <c>Click</c> sections. A null or in-limit blank program, like a field with no matching block, gives
+    /// <see cref="FieldEventResponse.Empty"/>. A program or event that exceeds a limit yields only one fixed warning
+    /// and no effects. An event that stays within the limits returns all of its diagnostics.
     /// </remarks>
     /// <exception cref="ArgumentNullException">
     /// <paramref name="formName"/>, <paramref name="eventName"/>, <paramref name="fieldName"/> or
@@ -89,12 +101,23 @@ public class CheckCodeInterpreter : ICheckCodeInterpreter
                 nameof(eventName));
         }
 
+        if (CheckCodeLimits.IsTooLong(program))
+        {
+            return FieldEventResponse.Empty with { Diagnostics = [CheckCodeLimits.ProgramTooLong(formName)] };
+        }
+
         if (string.IsNullOrWhiteSpace(program))
         {
             return FieldEventResponse.Empty;
         }
 
-        return Evaluator.Run(GetParsedProgram(program), formName, SectionKeyword(fieldEvent), fieldName, values);
+        ParsedProgram parsed = GetParsedProgram(program);
+        if (HasTooManyFindings(parsed))
+        {
+            return FieldEventResponse.Empty with { Diagnostics = [CheckCodeLimits.TooManyFindings(formName)] };
+        }
+
+        return Evaluator.Run(parsed, formName, SectionKeyword(fieldEvent), fieldName, values);
     }
 
     /// <summary>
@@ -106,18 +129,22 @@ public class CheckCodeInterpreter : ICheckCodeInterpreter
     /// button's <c>Click</c> section. Parsing never throws, so no program text makes this call throw.
     /// </remarks>
     /// <param name="program">The <c>metaViews.CheckCode</c> text, or null when the form has no program.</param>
-    /// <returns>The sections; an empty list for a null or blank program.</returns>
+    /// <returns>The sections; an empty list for a null, blank or rejected program.</returns>
     public virtual IReadOnlyList<CheckCodeBlock> ListBlocks(string? program)
     {
-        if (string.IsNullOrWhiteSpace(program))
+        if (CheckCodeLimits.IsTooLong(program) || string.IsNullOrWhiteSpace(program))
         {
             return Array.Empty<CheckCodeBlock>();
         }
 
-        return GetParsedProgram(program).Blocks
-            .Select(block => new CheckCodeBlock(block.Field, block.Event, block.Line))
-            .ToArray();
+        ParsedProgram parsed = GetParsedProgram(program);
+        return HasTooManyFindings(parsed)
+            ? Array.Empty<CheckCodeBlock>()
+            : parsed.Blocks.Select(block => new CheckCodeBlock(block.Field, block.Event, block.Line)).ToArray();
     }
+
+    private static bool HasTooManyFindings(ParsedProgram program) =>
+        CheckCodeLimits.HasTooManyFindings(program.Diagnostics.Count, program.Blocks.Count);
 
     private static ParsedProgram GetParsedProgram(string program) =>
         ParsedPrograms.GetValue(program, static text => Parser.Parse(text));

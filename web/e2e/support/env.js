@@ -95,6 +95,18 @@ function hostLabel(value) {
     ? value : redactedHostLabel;
 }
 
+/** Returns only a validated SQL_HOST label from probe stderr, or a safe label for the configured data source. */
+export function sqlHostLabel(stderr) {
+  const token = typeof stderr === 'string'
+    ? /(?:^|[ \t\r\n])SQL_HOST=(\(redacted: not a SQL host value\)|[^ \t\r\n]+)(?=[ \t\r\n]|$)/u.exec(stderr)?.[1]
+    : undefined;
+  // An exact match preserves a valid endpoint or the probe's fixed redaction marker, never other child output.
+  if (token !== undefined && hostLabel(token) === token) return token;
+  // SQL_HOST is only the data source if we build the connection string; we never parse the explicit setting.
+  return process.env.ConnectionStrings__EpiInfo === undefined
+    ? hostLabel(sqlHost) : '(redacted: data source of ConnectionStrings__EpiInfo)';
+}
+
 // Encloses a connection-string value in double quotes and doubles each embedded double quote, the form
 // SqlConnectionStringBuilder writes and the README's cs_quote helper produces, so ';', '\'' and '"' in the
 // secret are read literally.
@@ -207,4 +219,65 @@ export function apiEnvironment(port = apiPort, clientDistPath) {
  */
 export function probeEnvironment() {
   return { ...process.env, ConnectionStrings__EpiInfo: requireConnectionString() };
+}
+
+/** Classifies a probe failure from its exit status, signal or spawn error code, not its message. */
+export function probeFailureCategory(error, timeoutMs) {
+  if (error.code === 'ETIMEDOUT') {
+    return `timed out after ${timeoutMs / 1000} s`;
+  }
+  if (error.code === 'ENOENT') {
+    return 'dotnet could not be started';
+  }
+  switch (error.status) {
+    case 1: return 'usage/configuration error';
+    case 2: return 'SQL Server unreachable or login refused';
+    case 3: return 'wrong database or rehearsal metadata not loaded';
+    case 4: return 'query failure';
+    default: return typeof error.signal === 'string' && /^SIG[A-Z0-9]+$/.test(error.signal)
+      ? `stopped by ${error.signal}` : 'unexpected exit';
+  }
+}
+
+/** Describes a probe failure and its validated SQL_HOST label without relaying child output. */
+export function probeFailure(error, timeoutMs) {
+  return `${probeFailureCategory(error, timeoutMs)} (SQL_HOST=${sqlHostLabel(error.stderr)})`;
+}
+
+/** Signals only the probe's POSIX process group; ESRCH means no members remain. */
+export function signalProbeGroup(pid, signal) {
+  try {
+    process.kill(-pid, signal);
+    return true;
+  } catch (error) {
+    if (error.code === 'ESRCH') {
+      return false;
+    }
+    throw error;
+  }
+}
+
+/** Allows up to 2 s for each signal to take effect without busy-waiting. */
+export function stopProbeTree(pid) {
+  if (!signalProbeGroup(pid, 0)) {
+    return true;
+  }
+  const sleeper = new Int32Array(new SharedArrayBuffer(4));
+  for (const signal of ['SIGTERM', 'SIGKILL']) {
+    if (!signalProbeGroup(pid, signal)) {
+      return true;
+    }
+    const deadline = performance.now() + 2_000;
+    while (signalProbeGroup(pid, 0)) {
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) {
+        break;
+      }
+      Atomics.wait(sleeper, 0, 0, Math.min(100, remaining));
+    }
+    if (!signalProbeGroup(pid, 0)) {
+      return true;
+    }
+  }
+  return false;
 }

@@ -179,7 +179,7 @@ public sealed class ApiHost : IAsyncDisposable
         Logs = logs;
         Addresses = addresses;
         BaseAddress = new Uri(addresses[0].EndsWith('/') ? addresses[0] : addresses[0] + "/", UriKind.Absolute);
-        Client = new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false }) { BaseAddress = BaseAddress };
+        Client = new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false, UseProxy = false }) { BaseAddress = BaseAddress };
     }
 
     /// <summary>Every address the server reports listening on, each <c>http://127.0.0.1:&lt;port&gt;</c>.</summary>
@@ -188,7 +188,10 @@ public sealed class ApiHost : IAsyncDisposable
     /// <summary>The first listening address with a trailing slash, <c>http://127.0.0.1:&lt;port&gt;/</c>.</summary>
     public Uri BaseAddress { get; }
 
-    /// <summary>A client that returns redirects unchanged, with <see cref="BaseAddress"/> and disposed with the host.</summary>
+    /// <summary>
+    /// Connects directly to the host's listener at <see cref="BaseAddress"/>, never through a configured or ambient proxy,
+    /// and returns redirects unchanged. The client is disposed with the host.
+    /// </summary>
     public HttpClient Client { get; }
 
     /// <summary>Describes an HTTP response media type without quoting arbitrary header text.</summary>

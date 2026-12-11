@@ -7,6 +7,7 @@ using EpiInfo.Api.Tests.Infrastructure;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Xunit;
 
 namespace EpiInfo.Api.Tests.Contract;
@@ -18,10 +19,9 @@ namespace EpiInfo.Api.Tests.Contract;
 /// the directory nothing is registered and the API still starts. No test needs a database.
 /// </summary>
 /// <remarks>
-/// Each test gets its own dist directory under the system temporary directory, never under the repository, so no
-/// test creates <c>web/dist</c>. Besides the client, the directory holds decoy files at <c>api/x.txt</c>,
-/// <c>openapi/v1.json</c> and <c>health</c>: a reserved path that served one of them, or <c>index.html</c>, would
-/// show its marker in the body.
+/// Each test gets a temporary fixture outside the repository, with its own dist directory and room for link
+/// targets outside the dist tree. Besides the client, dist holds marker files at <c>api/x.txt</c>,
+/// <c>openapi/v1.json</c> and <c>health</c> to detect a reserved path being served from disk.
 /// </remarks>
 public sealed class ClientHostingTests : IAsyncLifetime
 {
@@ -41,7 +41,14 @@ public sealed class ClientHostingTests : IAsyncLifetime
 
     private static readonly string[] HealthMembers = ["status"];
 
+    private const string SymbolicLinkSkipReason =
+        "Cannot create symbolic links in the temp directory. On Windows this requires Developer Mode or SeCreateSymbolicLinkPrivilege.";
+
+    private static readonly Lazy<bool> CanCreateSymbolicLink = new(ProbeSymbolicLinkSupport);
+
     private readonly string runId = Guid.NewGuid().ToString("N");
+
+    private readonly string fixtureRoot;
 
     private readonly string dist;
 
@@ -49,8 +56,13 @@ public sealed class ClientHostingTests : IAsyncLifetime
 
     public ClientHostingTests()
     {
-        dist = Path.Combine(Path.GetTempPath(), DistDirectoryPrefix + runId);
+        fixtureRoot = Path.Combine(Path.GetTempPath(), DistDirectoryPrefix + runId);
+        dist = Path.Combine(fixtureRoot, "dist");
     }
+
+    private string OutsideDist => Path.Combine(fixtureRoot, "outside");
+
+    private string RejectedFileMarker => "rejected-file-" + runId;
 
     private string IndexMarker => "index-" + runId;
 
@@ -77,7 +89,7 @@ public sealed class ClientHostingTests : IAsyncLifetime
 
     /// <summary>
     /// Writes the client and the decoys, then starts the API over a fake store. If setup fails, attempts to delete
-    /// the dist directory before rethrowing the setup exception with any cleanup failure type attached.
+    /// the temporary fixture before rethrowing the setup exception with any cleanup failure type attached.
     /// </summary>
     public async Task InitializeAsync()
     {
@@ -89,11 +101,7 @@ public sealed class ClientHostingTests : IAsyncLifetime
             await WriteDistFileAsync($"{{\"reserved\":\"{ReservedOpenApiMarker}\"}}", "openapi", "v1.json");
             await WriteDistFileAsync(ReservedHealthPrefix + runId, "health");
 
-            host = await ApiHost.StartAsync(new ApiHostOptions
-            {
-                DataStore = new FakeDataStore(),
-                Settings = new Dictionary<string, string?> { [ClientAssets.DistPathKey] = dist },
-            });
+            host = await StartClientHostAsync(dist);
         }
         catch (Exception failure)
         {
@@ -103,7 +111,7 @@ public sealed class ClientHostingTests : IAsyncLifetime
     }
 
     /// <summary>
-    /// Clears the host reference and disposes the host before attempting to delete the dist directory, even if
+    /// Clears the host reference and disposes the host before deleting the temporary fixture, even if
     /// disposal fails. If both fail, rethrows the host failure with the cleanup failure type attached.
     /// </summary>
     public async Task DisposeAsync()
@@ -289,6 +297,148 @@ public sealed class ClientHostingTests : IAsyncLifetime
         Assert.DoesNotContain(IndexMarker, body, StringComparison.Ordinal);
     }
 
+    [SymbolicLinkTheory]
+    [InlineData("leak.json", null)]
+    [InlineData("linked", "payload.json")]
+    [InlineData("linked", "index.html")]
+    public async Task Links_added_to_dist_cannot_serve_outside_files(string linkName, string? fileName)
+    {
+        var target = await WriteOutsideFileAsync(fileName ?? linkName);
+        var link = Path.Combine(dist, linkName);
+        if (fileName is null)
+        {
+            File.CreateSymbolicLink(link, target);
+        }
+        else
+        {
+            Directory.CreateSymbolicLink(link, OutsideDist);
+        }
+
+        await AssertClientFileNotServedAsync(Host, fileName is null ? $"/{linkName}" : $"/{linkName}/{fileName}");
+    }
+
+    [SymbolicLinkFact]
+    public async Task A_link_added_to_dist_cannot_serve_a_reserved_file()
+    {
+        Directory.CreateSymbolicLink(Path.Combine(dist, "alias"), Path.Combine(dist, "api"));
+
+        await AssertClientFileNotServedAsync(Host, "/alias/x.txt");
+    }
+
+    [SymbolicLinkTheory]
+    [InlineData("/")]
+    [InlineData("/index.html")]
+    [InlineData("/forms/1")]
+    public async Task A_linked_index_is_not_served_as_a_default_file_static_file_or_fallback(string path)
+    {
+        var target = await WriteOutsideFileAsync("index.html");
+        var index = Path.Combine(dist, "index.html");
+        File.Delete(index);
+        File.CreateSymbolicLink(index, target);
+
+        await AssertClientFileNotServedAsync(Host, path);
+    }
+
+    [SymbolicLinkTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_linked_dist_root_disables_client_hosting_but_keeps_the_api_healthy(bool trailingSeparator)
+    {
+        await WriteOutsideFileAsync("index.html");
+        var link = Path.Combine(fixtureRoot, "linked-dist");
+        Directory.CreateSymbolicLink(link, OutsideDist);
+        await using var linked = await ApiHost.StartAsync(new ApiHostOptions
+        {
+            DataStore = new FakeDataStore(),
+            Settings = new Dictionary<string, string?>
+            {
+                [ClientAssets.DistPathKey] = trailingSeparator ? link + Path.DirectorySeparatorChar : link,
+            },
+        });
+
+        using var health = await GetAsync(linked, "/health");
+        AssertHealthy(health, await health.Content.ReadAsStringAsync());
+        await AssertClientFileNotServedAsync(linked, "/");
+
+        var warning = Assert.Single(linked.Logs.InCategory("EpiInfo.Api.Hosting"));
+        Assert.Equal(LogLevel.Warning, warning.Level);
+        Assert.Equal("Client assets directory is a link or reparse point; only the API is served.", warning.Message);
+    }
+
+    [SymbolicLinkFact]
+    public async Task A_dist_root_replaced_with_a_link_cannot_serve_outside_files()
+    {
+        using var initial = await GetAsync(Host, "/");
+        Assert.Equal(StatusCodes.Status200OK, (int)initial.StatusCode);
+        Assert.Contains(IndexMarker, await initial.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+
+        await WriteOutsideFileAsync("index.html");
+        Directory.Move(dist, Path.Combine(fixtureRoot, "original-dist"));
+        Directory.CreateSymbolicLink(dist, OutsideDist);
+
+        await AssertClientFileNotServedAsync(Host, "/");
+    }
+
+    [SymbolicLinkFact]
+    public async Task A_dist_parent_replaced_after_startup_cannot_serve_another_dist()
+    {
+        var parent = Path.Combine(fixtureRoot, "parent");
+        var nestedDist = Path.Combine(parent, "dist");
+        await WriteClientAsync(nestedDist, IndexHtml, AssetMarker);
+        await using var nested = await StartClientHostAsync(nestedDist);
+        using (var initial = await GetAsync(nested, "/"))
+        {
+            Assert.Equal(StatusCodes.Status200OK, (int)initial.StatusCode);
+            Assert.Contains(IndexMarker, await initial.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+        }
+
+        var other = Path.Combine(fixtureRoot, "other");
+        await WriteClientAsync(Path.Combine(other, "dist"), RejectedFileMarker, RejectedFileMarker);
+        Directory.Move(parent, Path.Combine(fixtureRoot, "original-parent"));
+        Directory.CreateSymbolicLink(parent, other);
+
+        foreach (var path in new[] { "/", "/index.html", "/assets/app.js" })
+        {
+            await AssertClientFileNotServedAsync(nested, path);
+        }
+    }
+
+    [SymbolicLinkFact]
+    public async Task A_dist_parent_link_at_startup_serves_the_client_from_the_real_directory()
+    {
+        var parent = Path.Combine(fixtureRoot, "real-parent");
+        await WriteClientAsync(Path.Combine(parent, "dist"), IndexHtml, AssetMarker);
+        var link = Path.Combine(fixtureRoot, "linked-parent");
+        Directory.CreateSymbolicLink(link, Path.GetFileName(parent));
+        await using var linked = await StartClientHostAsync(Path.Combine(link, "dist"));
+        Directory.Delete(link);
+
+        using var root = await GetAsync(linked, "/");
+        Assert.Equal(StatusCodes.Status200OK, (int)root.StatusCode);
+        Assert.Contains(IndexMarker, await root.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+
+        using var asset = await GetAsync(linked, "/assets/app.js");
+        Assert.Equal(StatusCodes.Status200OK, (int)asset.StatusCode);
+        Assert.Contains(AssetMarker, await asset.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("/x%5C..%5Capi%5Cx.txt")]
+    [InlineData("/api./x.txt")]
+    [InlineData("/api%20/x.txt")]
+    [InlineData("/OPENAP~1/v1.json")]
+    [InlineData("/api::$INDEX_ALLOCATION/x.txt")]
+    public async Task Ambiguous_asset_paths_do_not_serve_reserved_files(string path)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            // Such names can be literal files here; put one in place so rejection does not depend on it being absent.
+            await WriteDistFileAsync(RejectedFileMarker, Uri.UnescapeDataString(path[1..]).Split('/'));
+        }
+
+        await AssertClientFileNotServedAsync(Host, path);
+    }
+
     [Theory]
     [InlineData("/api/x.txt")]
     [InlineData("/api/nope")]
@@ -407,6 +557,62 @@ public sealed class ClientHostingTests : IAsyncLifetime
         await ProblemAssert.AssertProblemAsync(api, StatusCodes.Status404NotFound, "not_found");
     }
 
+    private static bool ProbeSymbolicLinkSupport()
+    {
+        var directory = Directory.CreateTempSubdirectory(DistDirectoryPrefix);
+        try
+        {
+            var target = Path.Combine(directory.FullName, "target");
+            File.WriteAllText(target, string.Empty);
+            File.CreateSymbolicLink(Path.Combine(directory.FullName, "link"), target);
+            return true;
+        }
+        catch (Exception failure) when (failure is UnauthorizedAccessException or IOException)
+        {
+            return false;
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    private sealed class SymbolicLinkFactAttribute : FactAttribute
+    {
+        public SymbolicLinkFactAttribute()
+        {
+            if (!CanCreateSymbolicLink.Value)
+            {
+                Skip = SymbolicLinkSkipReason;
+            }
+        }
+    }
+
+    private sealed class SymbolicLinkTheoryAttribute : TheoryAttribute
+    {
+        public SymbolicLinkTheoryAttribute()
+        {
+            if (!CanCreateSymbolicLink.Value)
+            {
+                Skip = SymbolicLinkSkipReason;
+            }
+        }
+    }
+
+    private static Task<ApiHost> StartClientHostAsync(string clientDist) =>
+        ApiHost.StartAsync(new ApiHostOptions
+        {
+            DataStore = new FakeDataStore(),
+            Settings = new Dictionary<string, string?> { [ClientAssets.DistPathKey] = clientDist },
+        });
+
+    private static async Task WriteClientAsync(string clientDist, string index, string asset)
+    {
+        var assets = Directory.CreateDirectory(Path.Combine(clientDist, "assets"));
+        await File.WriteAllTextAsync(Path.Combine(clientDist, "index.html"), index);
+        await File.WriteAllTextAsync(Path.Combine(assets.FullName, "app.js"), asset);
+    }
+
     private static Task<HttpResponseMessage> GetAsync(ApiHost target, string path) =>
         ContractHttp.SendAsync(target.Client, HttpMethod.Get, path);
 
@@ -454,6 +660,24 @@ public sealed class ClientHostingTests : IAsyncLifetime
         Assert.DoesNotContain(ReservedHealthPrefix, body, StringComparison.Ordinal);
     }
 
+    private async Task AssertClientFileNotServedAsync(ApiHost target, string path)
+    {
+        using var response = await GetAsync(target, path);
+        var body = await response.Content.ReadAsStringAsync();
+
+        Assert.Equal(StatusCodes.Status404NotFound, (int)response.StatusCode);
+        Assert.DoesNotContain(RejectedFileMarker, body, StringComparison.Ordinal);
+        AssertNeitherClientNorDecoy(body);
+    }
+
+    private async Task<string> WriteOutsideFileAsync(string name)
+    {
+        Directory.CreateDirectory(OutsideDist);
+        var target = Path.Combine(OutsideDist, name);
+        await File.WriteAllTextAsync(target, RejectedFileMarker);
+        return target;
+    }
+
     private async Task WriteDistFileAsync(string content, params string[] segments)
     {
         var path = Path.Combine([dist, .. segments]);
@@ -490,9 +714,9 @@ public sealed class ClientHostingTests : IAsyncLifetime
 
     private void DeleteDistIfPresent()
     {
-        if (Directory.Exists(dist))
+        if (Directory.Exists(fixtureRoot))
         {
-            Directory.Delete(dist, recursive: true);
+            Directory.Delete(fixtureRoot, recursive: true);
         }
     }
 }

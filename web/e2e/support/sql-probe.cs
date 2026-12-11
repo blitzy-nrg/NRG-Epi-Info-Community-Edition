@@ -7,17 +7,18 @@
 //   dotnet run e2e/support/sql-probe.cs -- <table> <globalRecordId>
 // and read the last non-empty stdout line, because dotnet run may print build output first.
 //
-// --identity prints DB_NAME() and exits 0 only for exact EpiRehearsal, CaseReport and FoodHistory names
-// with no case-insensitive duplicates of either form, matching IntegrationCollection.cs.
-// <table> <globalRecordId> prints a single-line JSON object for one match in an allowlisted table, or null
-// for no match. Multiple matches produce only a stderr diagnostic and exit 4.
+// --identity prints DB_NAME() as soon as it is read, or nothing if that query fails. It exits 0 only for
+// exact EpiRehearsal, CaseReport and FoodHistory names with no case-insensitive duplicates of either form,
+// matching IntegrationCollection.cs.
+// <table> <globalRecordId> checks the same identity on the open connection before reading an allowlisted
+// table. It prints one single-line JSON object for a match or null for no match, and no stdout on an identity
+// failure or duplicate matches.
 //
 // Exit codes: 0 success, 1 usage or configuration, 2 server unreachable or login refused, 3 wrong database
 // or rehearsal metadata not loaded, 4 query failure (including duplicate matches) or unexpected failure.
 //
-// The connection string is read only from ConnectionStrings__EpiInfo. Open failures use a diagnostic label
-// that redacts any data source that does not look like a host. Exception messages can quote values or object
-// names and are never printed.
+// The connection string is read only from ConnectionStrings__EpiInfo. Database failures use a diagnostic
+// SQL_HOST label that redacts anything that does not look like a host. Exception messages are never printed.
 //
 // PublishAot=false: file-based apps default to native AOT, whose trim and AOT analyzers warn on Dapper's reflection.
 
@@ -59,7 +60,7 @@ if (!identityMode && (table is null || globalRecordId is null))
 var connectionString = Environment.GetEnvironmentVariable("ConnectionStrings__EpiInfo");
 if (string.IsNullOrWhiteSpace(connectionString))
 {
-    Console.Error.WriteLine("ConnectionStrings__EpiInfo is not set.");
+    Console.Error.WriteLine($"ConnectionStrings__EpiInfo is not set: SQL_HOST={ConfiguredHostLabel()}");
     return 1;
 }
 
@@ -77,7 +78,7 @@ catch (Exception)
 
 if (builder is null || string.IsNullOrWhiteSpace(builder.DataSource))
 {
-    Console.Error.WriteLine("ConnectionStrings__EpiInfo is not a valid SQL Server connection string.");
+    Console.Error.WriteLine($"ConnectionStrings__EpiInfo is not a valid SQL Server connection string: SQL_HOST={ConfiguredHostLabel()}");
     return 1;
 }
 
@@ -102,17 +103,24 @@ try
         return 2;
     }
 
-    if (identityMode)
+    var exitCode = await VerifyIdentityAsync(connection, hostLabel, printName: identityMode);
+    if (identityMode || exitCode != 0)
     {
-        return await PrintIdentityAsync(connection);
+        return exitCode;
     }
 
-    return await PrintRowAsync(connection, table!, globalRecordId!);
+    return await PrintRowAsync(connection, table!, globalRecordId!, hostLabel);
 }
 catch (Exception e)
 {
-    Console.Error.WriteLine($"Probe failed ({e.GetType().Name})");
+    Console.Error.WriteLine($"Probe failed ({e.GetType().Name}): SQL_HOST={hostLabel}");
     return 4;
+}
+
+static string ConfiguredHostLabel()
+{
+    var host = Environment.GetEnvironmentVariable("SQL_HOST");
+    return HostLabel(string.IsNullOrWhiteSpace(host) ? "localhost,1433" : host);
 }
 
 // Mirrors tests/EpiInfo.Api.Tests/Infrastructure/TestDatabase.cs and env.js; update all three together.
@@ -127,7 +135,7 @@ static string HostLabel(string? value)
         ? value : RedactedHostLabel;
 }
 
-static async Task<int> PrintIdentityAsync(SqlConnection connection)
+static async Task<int> VerifyIdentityAsync(SqlConnection connection, string hostLabel, bool printName)
 {
     string? name;
     try
@@ -137,14 +145,19 @@ static async Task<int> PrintIdentityAsync(SqlConnection connection)
     }
     catch (SqlException e)
     {
-        Console.Error.WriteLine($"Query failed (SqlException {e.Number})");
+        Console.Error.WriteLine($"Query failed (SqlException {e.Number}): SQL_HOST={hostLabel}");
         return 4;
     }
 
-    Console.Out.WriteLine(name ?? string.Empty);
-    Console.Out.Flush();
+    if (printName)
+    {
+        Console.Out.WriteLine(name ?? string.Empty);
+        Console.Out.Flush();
+    }
+
     if (!string.Equals(name, ExpectedDatabase, StringComparison.Ordinal))
     {
+        Console.Error.WriteLine($"Probe database is not {ExpectedDatabase}: SQL_HOST={hostLabel}");
         return 3;
     }
 
@@ -158,12 +171,12 @@ static async Task<int> PrintIdentityAsync(SqlConnection connection)
     }
     catch (SqlException e) when (e.Number == 208)
     {
-        Console.Error.WriteLine($"{ExpectedDatabase} is not loaded: metaViews is missing (SqlException {e.Number})");
+        Console.Error.WriteLine($"{ExpectedDatabase} is not loaded: metaViews is missing (SqlException {e.Number}); SQL_HOST={hostLabel}");
         return 3;
     }
     catch (SqlException e)
     {
-        Console.Error.WriteLine($"Query failed (SqlException {e.Number})");
+        Console.Error.WriteLine($"Query failed (SqlException {e.Number}): SQL_HOST={hostLabel}");
         return 4;
     }
 
@@ -172,13 +185,13 @@ static async Task<int> PrintIdentityAsync(SqlConnection connection)
         var matches = names.Where(candidate => string.Equals(candidate, form, StringComparison.OrdinalIgnoreCase)).ToArray();
         if (matches.Length > 1)
         {
-            Console.Error.WriteLine($"{ExpectedDatabase} is not loaded: metaViews holds {form} more than once");
+            Console.Error.WriteLine($"{ExpectedDatabase} is not loaded: metaViews holds {form} more than once; SQL_HOST={hostLabel}");
             return 3;
         }
 
         if (matches.Length == 0 || !string.Equals(matches[0], form, StringComparison.Ordinal))
         {
-            Console.Error.WriteLine($"{ExpectedDatabase} is not loaded: metaViews lacks {form}");
+            Console.Error.WriteLine($"{ExpectedDatabase} is not loaded: metaViews lacks {form}; SQL_HOST={hostLabel}");
             return 3;
         }
     }
@@ -186,7 +199,7 @@ static async Task<int> PrintIdentityAsync(SqlConnection connection)
     return 0;
 }
 
-static async Task<int> PrintRowAsync(SqlConnection connection, string table, string globalRecordId)
+static async Task<int> PrintRowAsync(SqlConnection connection, string table, string globalRecordId, string hostLabel)
 {
     var parameters = new DynamicParameters();
     parameters.Add("id", globalRecordId, DbType.String, size: GlobalRecordIdMaxLength);
@@ -200,13 +213,13 @@ static async Task<int> PrintRowAsync(SqlConnection connection, string table, str
     }
     catch (SqlException e)
     {
-        Console.Error.WriteLine($"Query failed (SqlException {e.Number})");
+        Console.Error.WriteLine($"Query failed (SqlException {e.Number}): SQL_HOST={hostLabel}");
         return 4;
     }
 
     if (results.Count > 1)
     {
-        Console.Error.WriteLine($"Query failed: {table} holds more than one row with that GlobalRecordId");
+        Console.Error.WriteLine($"Query failed: {table} holds more than one row with that GlobalRecordId; SQL_HOST={hostLabel}");
         return 4;
     }
 

@@ -43,6 +43,60 @@ public sealed class SqlSafetyTests(IntegrationFixture fixture)
 
     private readonly IntegrationFixture _fixture = fixture;
 
+    [Theory]
+    [InlineData(true, 245)]
+    [InlineData(false, 208)]
+    public async Task DirectSqlCommandFailuresDoNotReportValuesOrObjectNames(bool conversion, int number)
+    {
+        var marker = $"sqlmarker_{Guid.NewGuid():N}";
+        var failure = await Record.ExceptionAsync(() => _fixture.Database.RunAsync("run the negative control", async connection =>
+        {
+            await using var command = connection.CreateCommand();
+            if (conversion)
+            {
+                command.CommandText = "SELECT CAST(@value AS int)";
+                command.Parameters.Add("@value", SqlDbType.NVarChar, marker.Length).Value = marker;
+            }
+            else
+            {
+                // The identifier is generated here, not supplied by a caller, and is intentionally absent from the catalog.
+                command.CommandText = $"SELECT 1 FROM [dbo].{Quote(marker)}";
+            }
+
+            return await command.ExecuteScalarAsync();
+        }));
+
+        AssertDirectSqlFailure(failure, "run the negative control", number, marker);
+    }
+
+    [Fact]
+    public async Task DirectSqlOpenDoesNotReportRejectedLoginDetails()
+    {
+        var marker = $"loginmarker_{Guid.NewGuid():N}";
+        var database = _fixture.Database.WithUnknownLogin(marker);
+        var failure = await Record.ExceptionAsync(async () =>
+        {
+            await using var connection = await database.OpenAsync();
+        });
+
+        var error = AssertDirectSqlFailure(failure, "open a connection", 18456, marker);
+        Assert.False(error.Message.Contains("Login failed", StringComparison.OrdinalIgnoreCase)
+            || error.Message.Contains("'sa'", StringComparison.OrdinalIgnoreCase),
+            "The diagnostic contains provider login text or a login identity.");
+    }
+
+    private DirectSqlException AssertDirectSqlFailure(Exception? failure, string operation, int number, string marker)
+    {
+        // A failing redaction test must not send the rejected value or provider exception to the report either.
+        Assert.True(failure is DirectSqlException, "Expected a report-safe direct SQL exception.");
+        Assert.True(failure.InnerException is null, "The diagnostic attaches the original exception.");
+        Assert.False(failure.Message.Contains(marker, StringComparison.Ordinal), "The diagnostic contains the marker.");
+        var host = TestDatabase.HostLabel(_fixture.Database.DataSource);
+        Assert.True(string.Equals($"Direct SQL could not {operation} (SQL_HOST={host}; SqlException {number})",
+            failure.Message, StringComparison.Ordinal), "The diagnostic must contain only the operation, host and SQL error number.");
+        return (DirectSqlException)failure;
+    }
+
     /// <summary>
     /// A value holding <c>'</c> and <c>;--</c> is stored and returned exactly as sent, and an equality search on it
     /// finds only the record created by the test. The broad <c>*;--*</c> search returns the same IDs as direct SQL
@@ -303,44 +357,43 @@ public sealed class SqlSafetyTests(IntegrationFixture fixture)
 
     // The base table is metaViews.Name, the field's page table metaViews.Name + metaFields.PageId, and its column
     // metaFields.Name, each resolved to its catalog spelling the way the store resolves it.
-    private async Task<PhysicalField> ResolvePhysicalFieldAsync(int viewId, string fieldName, CancellationToken ct)
-    {
-        await using var connection = await _fixture.Database.OpenAsync(ct);
+    private Task<PhysicalField> ResolvePhysicalFieldAsync(int viewId, string fieldName, CancellationToken ct) =>
+        _fixture.Database.RunAsync("resolve the physical field", async connection =>
+        {
+            var viewName = await connection.QuerySingleAsync<string>(new CommandDefinition(
+                "SELECT [Name] FROM [dbo].[metaViews] WHERE [ViewId] = @viewId",
+                new { viewId },
+                cancellationToken: ct));
 
-        var viewName = await connection.QuerySingleAsync<string>(new CommandDefinition(
-            "SELECT [Name] FROM [dbo].[metaViews] WHERE [ViewId] = @viewId",
-            new { viewId },
-            cancellationToken: ct));
+            // Names are compared here, not in SQL, so the database collation cannot decide the match.
+            var metaFields = await connection.QueryAsync<(string Name, int? PageId)>(new CommandDefinition(
+                "SELECT [Name], [PageId] FROM [dbo].[metaFields] WHERE [ViewId] = @viewId",
+                new { viewId },
+                cancellationToken: ct));
+            var metaField = Assert.Single(
+                metaFields,
+                row => string.Equals(row.Name, fieldName, StringComparison.OrdinalIgnoreCase));
+            var pageId = Assert.NotNull(metaField.PageId);
 
-        // Names are compared here, not in SQL, so the database collation cannot decide the match.
-        var metaFields = await connection.QueryAsync<(string Name, int? PageId)>(new CommandDefinition(
-            "SELECT [Name], [PageId] FROM [dbo].[metaFields] WHERE [ViewId] = @viewId",
-            new { viewId },
-            cancellationToken: ct));
-        var metaField = Assert.Single(
-            metaFields,
-            row => string.Equals(row.Name, fieldName, StringComparison.OrdinalIgnoreCase));
-        var pageId = Assert.NotNull(metaField.PageId);
+            var tables = (await connection.QueryAsync<(int ObjectId, string Name)>(new CommandDefinition(
+                "SELECT [object_id], [name] FROM sys.tables WHERE [schema_id] = SCHEMA_ID(N'dbo')",
+                cancellationToken: ct))).ToArray();
+            var tableNames = tables.Select(table => table.Name).ToArray();
+            var baseTable = CatalogSpelling(tableNames, viewName);
+            var pageTable = CatalogSpelling(tableNames, viewName + pageId.ToString(CultureInfo.InvariantCulture));
 
-        var tables = (await connection.QueryAsync<(int ObjectId, string Name)>(new CommandDefinition(
-            "SELECT [object_id], [name] FROM sys.tables WHERE [schema_id] = SCHEMA_ID(N'dbo')",
-            cancellationToken: ct))).ToArray();
-        var tableNames = tables.Select(table => table.Name).ToArray();
-        var baseTable = CatalogSpelling(tableNames, viewName);
-        var pageTable = CatalogSpelling(tableNames, viewName + pageId.ToString(CultureInfo.InvariantCulture));
+            var baseColumns = await ColumnsAsync(connection, ObjectIdOf(tables, baseTable), ct);
+            var pageColumns = await ColumnsAsync(connection, ObjectIdOf(tables, pageTable), ct);
 
-        var baseColumns = await ColumnsAsync(connection, ObjectIdOf(tables, baseTable), ct);
-        var pageColumns = await ColumnsAsync(connection, ObjectIdOf(tables, pageTable), ct);
-
-        return new PhysicalField(
-            baseTable,
-            pageTable,
-            CatalogSpelling(baseColumns, "UniqueKey"),
-            CatalogSpelling(baseColumns, "RecStatus"),
-            CatalogSpelling(baseColumns, "GlobalRecordId"),
-            CatalogSpelling(pageColumns, "GlobalRecordId"),
-            CatalogSpelling(pageColumns, metaField.Name));
-    }
+            return new PhysicalField(
+                baseTable,
+                pageTable,
+                CatalogSpelling(baseColumns, "UniqueKey"),
+                CatalogSpelling(baseColumns, "RecStatus"),
+                CatalogSpelling(baseColumns, "GlobalRecordId"),
+                CatalogSpelling(pageColumns, "GlobalRecordId"),
+                CatalogSpelling(pageColumns, metaField.Name));
+        }, ct);
 
     private static async Task<string[]> ColumnsAsync(SqlConnection connection, int objectId, CancellationToken ct) =>
         [.. await connection.QueryAsync<string>(new CommandDefinition(
@@ -351,55 +404,54 @@ public sealed class SqlSafetyTests(IntegrationFixture fixture)
     private static int ObjectIdOf(IEnumerable<(int ObjectId, string Name)> tables, string catalogName) =>
         Assert.Single(tables, table => string.Equals(table.Name, catalogName, StringComparison.Ordinal)).ObjectId;
 
-    private async Task<HashSet<(int UniqueKey, string GlobalRecordId)>> ReadBaseKeysAsync(
-        PhysicalField physical, CancellationToken ct)
-    {
-        await using var connection = await _fixture.Database.OpenAsync(ct);
-        var keys = await connection.QueryAsync<(int UniqueKey, string GlobalRecordId)>(new CommandDefinition(
-            $"SELECT {Quote(physical.UniqueKey)}, {Quote(physical.BaseGlobalRecordId)} FROM {physical.BaseRef}",
-            cancellationToken: ct));
-        return keys.ToHashSet();
-    }
+    private Task<HashSet<(int UniqueKey, string GlobalRecordId)>> ReadBaseKeysAsync(
+        PhysicalField physical, CancellationToken ct) =>
+        _fixture.Database.RunAsync("read the base record keys", async connection =>
+        {
+            var keys = await connection.QueryAsync<(int UniqueKey, string GlobalRecordId)>(new CommandDefinition(
+                $"SELECT {Quote(physical.UniqueKey)}, {Quote(physical.BaseGlobalRecordId)} FROM {physical.BaseRef}",
+                cancellationToken: ct));
+            return keys.ToHashSet();
+        }, ct);
 
     // The base row's status and the page row's column, both keyed by the record's GlobalRecordId.
-    private async Task<(int RecStatus, string? Value)> ReadStoredAsync(
-        PhysicalField physical, string globalRecordId, CancellationToken ct)
-    {
-        await using var connection = await _fixture.Database.OpenAsync(ct);
+    private Task<(int RecStatus, string? Value)> ReadStoredAsync(
+        PhysicalField physical, string globalRecordId, CancellationToken ct) =>
+        _fixture.Database.RunAsync("read the stored record", async connection =>
+        {
+            var statuses = await connection.QueryAsync<int>(new CommandDefinition(
+                $"SELECT CAST(b.{Quote(physical.RecStatus)} AS int) FROM {physical.BaseRef} AS b " +
+                $"WHERE b.{Quote(physical.BaseGlobalRecordId)} = @id",
+                KeyParameter(globalRecordId),
+                cancellationToken: ct));
 
-        var statuses = await connection.QueryAsync<int>(new CommandDefinition(
-            $"SELECT CAST(b.{Quote(physical.RecStatus)} AS int) FROM {physical.BaseRef} AS b " +
-            $"WHERE b.{Quote(physical.BaseGlobalRecordId)} = @id",
-            KeyParameter(globalRecordId),
-            cancellationToken: ct));
+            var values = await connection.QueryAsync<string?>(new CommandDefinition(
+                $"SELECT p.{Quote(physical.Field)} FROM {physical.PageRef} AS p " +
+                $"WHERE p.{Quote(physical.PageGlobalRecordId)} = @id",
+                KeyParameter(globalRecordId),
+                cancellationToken: ct));
 
-        var values = await connection.QueryAsync<string?>(new CommandDefinition(
-            $"SELECT p.{Quote(physical.Field)} FROM {physical.PageRef} AS p " +
-            $"WHERE p.{Quote(physical.PageGlobalRecordId)} = @id",
-            KeyParameter(globalRecordId),
-            cancellationToken: ct));
-
-        return (Assert.Single(statuses), Assert.Single(values));
-    }
+            return (Assert.Single(statuses), Assert.Single(values));
+        }, ct);
 
     // The active records whose field matches the pattern, in UniqueKey order, over the same left join of the base
     // table to the page table that a search over the field reads.
-    private async Task<IReadOnlyList<string>> ReadLikeMatchesAsync(
-        PhysicalField physical, string pattern, CancellationToken ct)
-    {
-        var parameters = new DynamicParameters();
-        parameters.Add("pattern", pattern, DbType.String, size: -1);
+    private Task<IReadOnlyList<string>> ReadLikeMatchesAsync(
+        PhysicalField physical, string pattern, CancellationToken ct) =>
+        _fixture.Database.RunAsync<IReadOnlyList<string>>("read the matching record identifiers", async connection =>
+        {
+            var parameters = new DynamicParameters();
+            parameters.Add("pattern", pattern, DbType.String, size: -1);
 
-        await using var connection = await _fixture.Database.OpenAsync(ct);
-        var ids = await connection.QueryAsync<string>(new CommandDefinition(
-            $"SELECT b.{Quote(physical.BaseGlobalRecordId)} FROM {physical.BaseRef} AS b " +
-            $"LEFT JOIN {physical.PageRef} AS p ON p.{Quote(physical.PageGlobalRecordId)} = b.{Quote(physical.BaseGlobalRecordId)} " +
-            $"WHERE b.{Quote(physical.RecStatus)} = 1 AND p.{Quote(physical.Field)} LIKE @pattern " +
-            $"ORDER BY b.{Quote(physical.UniqueKey)}",
-            parameters,
-            cancellationToken: ct));
-        return [.. ids];
-    }
+            var ids = await connection.QueryAsync<string>(new CommandDefinition(
+                $"SELECT b.{Quote(physical.BaseGlobalRecordId)} FROM {physical.BaseRef} AS b " +
+                $"LEFT JOIN {physical.PageRef} AS p ON p.{Quote(physical.PageGlobalRecordId)} = b.{Quote(physical.BaseGlobalRecordId)} " +
+                $"WHERE b.{Quote(physical.RecStatus)} = 1 AND p.{Quote(physical.Field)} LIKE @pattern " +
+                $"ORDER BY b.{Quote(physical.UniqueKey)}",
+                parameters,
+                cancellationToken: ct));
+            return [.. ids];
+        }, ct);
 
     private static DynamicParameters KeyParameter(string globalRecordId)
     {

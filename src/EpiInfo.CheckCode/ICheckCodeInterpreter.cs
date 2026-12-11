@@ -12,7 +12,11 @@ namespace EpiInfo.CheckCode;
 /// from an earlier call: as in legacy, it uses the current culture to parse numeric text in comparisons and
 /// <c>EPIWEEK</c> date text. That date parsing uses the host clock for a missing year or date and the host's local time
 /// zone for an explicit offset. The API registers one singleton instance, so implementations must hold no mutable
-/// evaluation state and be safe to call concurrently.
+/// evaluation state and be safe to call concurrently. A program is rejected if it exceeds
+/// <see cref="CheckCodeLimits.MaxProgramLength"/> or its findings and event sections together exceed
+/// <see cref="CheckCodeLimits.MaxDiagnostics"/>. A field event is abandoned if it would exceed
+/// <see cref="CheckCodeLimits.MaxEvaluationWork"/> or <see cref="CheckCodeLimits.MaxDiagnostics"/>.
+/// Each rejection returns only one fixed warning and no effects.
 /// </remarks>
 public interface ICheckCodeInterpreter
 {
@@ -27,7 +31,7 @@ public interface ICheckCodeInterpreter
     /// The <see cref="DiagnosticSeverity.Info"/> and <see cref="DiagnosticSeverity.Warning"/> diagnostics: a warning
     /// for each unsupported command, function or syntax, and one info for each <c>GEOCODE</c>. Each
     /// <see cref="Diagnostic.Line"/> is 1-based in <paramref name="program"/>, or null when no source line applies.
-    /// A null or blank program gives an empty list.
+    /// A null or in-limit blank program gives an empty list. A rejected program gives only the limit warning.
     /// </returns>
     IReadOnlyList<Diagnostic> Analyze(string formName, string? program);
 
@@ -63,7 +67,8 @@ public interface ICheckCodeInterpreter
     /// <paramref name="values"/> key. <see cref="FieldEventResponse.Assigned"/> holds CLR values, null for
     /// <c>(.)</c>, which the API converts to the target field's JSON scalar.
     /// <see cref="FieldEventResponse.Diagnostics"/> holds the warnings of the executed sections, one info for each
-    /// <c>GEOCODE</c> skipped there, and every runtime error.
+    /// <c>GEOCODE</c> skipped there, and every runtime error. A rejected program or event returns only its limit
+    /// warning and no effects.
     /// </returns>
     FieldEventResponse Run(string formName, string? program, string eventName, string fieldName, IReadOnlyDictionary<string, object?> values);
 }

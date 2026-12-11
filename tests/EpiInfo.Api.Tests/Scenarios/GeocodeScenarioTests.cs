@@ -319,18 +319,18 @@ public sealed class GeocodeScenarioTests : IAsyncLifetime
     }
 
     // The program of the form, read directly from metaViews.CheckCode, and the 1-based line of its GEOCODE statement.
-    private async Task<(string Program, int GeocodeLine)> ReadProgramAsync(int viewId, CancellationToken ct)
-    {
-        await using var connection = await fixture.Database.OpenAsync(ct);
-        var program = await ScenarioApi.ReadProgramAsync(connection, viewId, ct);
-        Assert.False(
-            string.IsNullOrWhiteSpace(program),
-            $"{Label()}: metaViews.CheckCode of {scenario.Form} (ViewId {viewId}) holds no program");
+    private Task<(string Program, int GeocodeLine)> ReadProgramAsync(int viewId, CancellationToken ct) =>
+        fixture.Database.RunAsync("read the check-code program", async connection =>
+        {
+            var program = await ScenarioApi.ReadProgramAsync(connection, viewId, ct);
+            Assert.False(
+                string.IsNullOrWhiteSpace(program),
+                $"{Label()}: metaViews.CheckCode of {scenario.Form} (ViewId {viewId}) holds no program");
 
-        var geocodeLine = ScenarioApi.LineOf(
-            program, line => line.Contains(GeocodeCommand, StringComparison.OrdinalIgnoreCase));
-        return (program, geocodeLine);
-    }
+            var geocodeLine = ScenarioApi.LineOf(
+                program, line => line.Contains(GeocodeCommand, StringComparison.OrdinalIgnoreCase));
+            return (program, geocodeLine);
+        }, ct);
 
     // A given value as the interpreter receives it: the CLR type of its column family for a JSON scalar.
     private static object? ClrValue(string name, JsonElement value, string label) => value.ValueKind switch

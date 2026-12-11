@@ -24,7 +24,7 @@ namespace EpiInfo.Data;
 /// Each member runs on one connection. When needed, form metadata is read on that connection outside any
 /// transaction; the record reader or writer opens its own transaction when needed. <see cref="GetFormAsync"/>
 /// needs legal-values options, while record operations need only the structure and <see cref="GetCheckCodeAsync"/>
-/// reads just the program. Table and column names come from the resolved form metadata.
+/// reads just the program, with a server-side length bound. Table and column names come from the resolved form metadata.
 /// </para>
 /// <para>
 /// Failures are not caught here. An unknown form raises <c>FormNotFoundException</c> and a missing base table

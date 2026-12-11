@@ -242,12 +242,9 @@ public sealed class CheckCodeScenarioTests : IAsyncLifetime
         var foodHistoryId = await ScenarioApi.ViewIdAsync(client, FoodHistoryForm, ct);
         var foodHistory = await ScenarioApi.GetDefinitionAsync(client, foodHistoryId, ct);
 
-        string program;
-        await using (var connection = await fixture.Database.OpenAsync(ct))
-        {
-            program = await ScenarioApi.ReadProgramAsync(connection, foodHistoryId, ct)
-                ?? throw new XunitException($"metaViews.CheckCode holds no program for {FoodHistoryForm}");
-        }
+        var program = await fixture.Database.RunAsync("read the check-code program", async connection =>
+            await ScenarioApi.ReadProgramAsync(connection, foodHistoryId, ct)
+                ?? throw new XunitException($"metaViews.CheckCode holds no program for {FoodHistoryForm}"), ct);
 
         // Every line number comes from the stored program, so a reformatted seed moves the expectation with it.
         var geocodeLine = ScenarioApi.LineOf(program, line => line.Contains(GeocodeCommand, StringComparison.OrdinalIgnoreCase));

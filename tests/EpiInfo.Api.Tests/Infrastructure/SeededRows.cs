@@ -78,7 +78,8 @@ public static class SeededRows
         var expected = For(table);
 
         var command = new CommandDefinition($"SELECT [GlobalRecordId] FROM [dbo].[{table}]", cancellationToken: ct);
-        var storedIds = await connection.QueryAsync<string?>(command);
+        var storedIds = await TestDatabase.GuardAsync(connection, "read the seeded ids",
+            () => connection.QueryAsync<string?>(command), ct);
         var stored = new HashSet<string>(storedIds.OfType<string>(), StringComparer.OrdinalIgnoreCase);
 
         foreach (var row in expected)
