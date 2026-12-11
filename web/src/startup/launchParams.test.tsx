@@ -993,6 +993,40 @@ describe('App workspace', () => {
 });
 
 describe('App workspace: Records toggle', () => {
+  afterEach(() => {
+    document.documentElement.scrollTop = 0;
+  });
+
+  it.each([
+    { action: 'Records', scrollTop: 400, expectedScrollTop: 0 },
+    { action: 'Open', scrollTop: 157, expectedScrollTop: 0 },
+    { action: 'Next record', scrollTop: 400, expectedScrollTop: 400 },
+  ])('leaves document scroll at $expectedScrollTop after clicking $action', async ({ action, scrollTop, expectedScrollTop }) => {
+    render(<App search="?view=CaseReport" />);
+    await expectCaseReportAt('[1] of 5');
+
+    let trigger: HTMLElement;
+    if (action === 'Open') {
+      fireEvent.click(screen.getByRole('button', { name: 'Records' }));
+      const row = await screen.findByRole('row', { name: 'Name 2 Open' });
+      trigger = within(row).getByRole('button', { name: 'Open' });
+    } else {
+      trigger = screen.getByRole('button', { name: action });
+    }
+
+    document.documentElement.scrollTop = scrollTop;
+    fireEvent.click(trigger);
+
+    if (action === 'Records') {
+      await screen.findByRole('searchbox', { name: 'Search records' });
+      expect(screen.getByRole('checkbox', { name: 'Show deleted records' })).toBeTruthy();
+    } else {
+      await expectCaseReportAt('[2] of 5');
+      expect(shownLastName()).toBe('Name 2');
+    }
+    expect(document.documentElement.scrollTop).toBe(expectedScrollTop);
+  });
+
   it.each([
     { outcome: 'succeeds', reply: () => json(200, recordDto(rows[2], caseReport)), name: 'Name 3', position: 3 },
     {

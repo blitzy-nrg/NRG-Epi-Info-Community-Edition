@@ -310,6 +310,14 @@ function WorkspaceSession({ definition, headingRef, initialPosition, onClose }: 
   const { state, actions } = useRecordSession(definition, { initialPosition });
   const fieldEvents = useEditorFieldEvents(definition, state, actions, headingRef);
   const [view, setView] = useState<WorkspaceView>('editor');
+  const lastView = useRef(view);
+  useLayoutEffect(() => {
+    if (lastView.current !== view) {
+      // The scroll offset belongs to the previous pane; keeping it can hide the new pane's start under the sticky top bar.
+      lastView.current = view;
+      (document.scrollingElement ?? document.documentElement).scrollTop = 0;
+    }
+  }, [view]);
   const [findOpen, setFindOpen] = useState(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [draftExit, setDraftExit] = useState<DraftExit | null>(null);
